@@ -8,6 +8,7 @@ import '../../core/dates.dart';
 import '../../core/services.dart';
 import '../../core/utils.dart';
 import '../../data/models/item.dart';
+import '../widgets/common.dart';
 
 /// تب «بیشتر»: پشتیبان‌گیری، بازیابی، سطل بازیافت و امنیت.
 class SettingsScreen extends StatefulWidget {
@@ -147,9 +148,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
       return;
     }
 
-    await showModalBottomSheet<void>(
-      context: context,
-      builder: (sheetContext) => SafeArea(
+    await showSoftSheet<void>(
+      context,
+      (sheetContext) => SafeArea(
         child: ListView(
           shrinkWrap: true,
           children: [
@@ -360,11 +361,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   /// گزارش مصرف فضا به تفکیک نوع فایل.
   Future<void> _showStorage() async {
-    await showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: Colors.transparent,
-      isScrollControlled: true,
-      builder: (_) => const _StorageSheet(),
+    await showSoftSheet<void>(
+      context,
+      (_) => const _StorageSheet(),
+      rounded: false,
     );
     await _loadStorage();
   }
@@ -377,10 +377,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _openTrash() async {
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      builder: (_) => const _TrashSheet(),
+    await showSoftSheet<void>(
+      context,
+      (_) => const _TrashSheet(),
+      rounded: false,
     );
   }
 }

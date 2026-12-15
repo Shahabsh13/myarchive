@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 
 import '../../core/services.dart';
+import '../../core/theme.dart';
 import '../../services/assistant/assistant_engine.dart';
 import '../screens/file_preview_sheet.dart';
 import '../screens/item_editor_screen.dart';
+import 'common.dart';
 
 /// پنل دستیار: ورودی متنی یا صوتی، پاسخ کوتاه و کارت‌های قابل لمس.
 ///
@@ -13,11 +15,10 @@ class AssistantSheet extends StatefulWidget {
   const AssistantSheet({super.key});
 
   static Future<void> show(BuildContext context) {
-    return showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (_) => const AssistantSheet(),
+    return showSoftSheet<void>(
+      context,
+      (_) => const AssistantSheet(),
+      rounded: false,
     );
   }
 
@@ -166,7 +167,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
         builder: (context, sheetController) {
           return Container(
             decoration: const BoxDecoration(
-              color: Color(0xFFFBFAF7),
+              color: AppTheme.surface,
               borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
             ),
             child: Column(
@@ -243,7 +244,13 @@ class _AssistantSheetState extends State<AssistantSheet> {
                     ),
                   ),
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 16),
+                  // نوار ناوبری گوشی نباید روی کادر نوشتن بیفتد.
+                  padding: EdgeInsets.fromLTRB(
+                    12,
+                    8,
+                    12,
+                    16 + MediaQuery.viewPaddingOf(context).bottom,
+                  ),
                   child: Row(
                     children: [
                       Expanded(
@@ -295,13 +302,11 @@ class _AssistantSheetState extends State<AssistantSheet> {
           maxWidth: MediaQuery.of(context).size.width * 0.82,
         ),
         decoration: BoxDecoration(
-          color: message.isUser
-              ? Theme.of(context).colorScheme.primary
-              : Colors.white,
+          color: message.isUser ? AppTheme.primary : AppTheme.surface,
           borderRadius: BorderRadius.circular(14),
           border: message.isUser
               ? null
-              : Border.all(color: const Color(0xFFEDEBE5)),
+              : Border.all(color: AppTheme.border),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -311,7 +316,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
               style: TextStyle(
                 fontSize: 13,
                 height: 1.7,
-                color: message.isUser ? Colors.white : const Color(0xFF1B1D24),
+                color: message.isUser ? Colors.white : AppTheme.ink,
               ),
             ),
             for (var i = 0; i < message.cards.length; i++)
@@ -323,9 +328,9 @@ class _AssistantSheetState extends State<AssistantSheet> {
                   child: Container(
                     padding: const EdgeInsets.all(10),
                     decoration: BoxDecoration(
-                      color: const Color(0xFFFBFAF7),
+                      color: AppTheme.cream,
                       borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: const Color(0xFFEDEBE5)),
+                      border: Border.all(color: AppTheme.border),
                     ),
                     child: Row(
                       children: [
@@ -357,7 +362,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
                                   overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(
                                     fontSize: 11,
-                                    color: Color(0xFF8A8F9C),
+                                    color: AppTheme.subtle,
                                   ),
                                 ),
                             ],

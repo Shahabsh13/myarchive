@@ -13,6 +13,23 @@ class AppTheme {
   static const Color border = Color(0xFFE9DCC4);
   static const Color ink = Color(0xFF1E2B24);
   static const Color subtle = Color(0xFF7B8A80);
+  static const Color sky = Color(0xFF3E7CA6);
+  static const Color spice = Color(0xFFB06E4C);
+
+  /// سایهٔ نرم کارت‌ها؛ خط حاشیهٔ خشک را جایگزین می‌کند.
+  static const List<BoxShadow> cardShadow = [
+    BoxShadow(color: Color(0x140E2418), blurRadius: 18, offset: Offset(0, 6)),
+  ];
+
+  /// قاب مشترک کارت‌ها.
+  static BoxDecoration card({Color? border, double radius = 20}) {
+    return BoxDecoration(
+      color: surface,
+      borderRadius: BorderRadius.circular(radius),
+      border: border == null ? null : Border.all(color: border),
+      boxShadow: cardShadow,
+    );
+  }
 
   static ThemeData light() {
     final scheme = ColorScheme.fromSeed(
@@ -68,6 +85,59 @@ class AppTheme {
         surfaceTintColor: Colors.transparent,
         elevation: 10,
         height: 68,
+      ),
+      filledButtonTheme: FilledButtonThemeData(
+        style: FilledButton.styleFrom(
+          minimumSize: const Size(64, 48),
+          padding: const EdgeInsets.symmetric(horizontal: 20),
+          backgroundColor: primary,
+          foregroundColor: Colors.white,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+          ),
+          textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+        ),
+      ),
+      elevatedButtonTheme: ElevatedButtonThemeData(
+        style: ElevatedButton.styleFrom(
+          minimumSize: const Size(64, 48),
+          padding: const EdgeInsets.symmetric(horizontal: 20),
+          backgroundColor: primary,
+          foregroundColor: Colors.white,
+          elevation: 2,
+          shadowColor: const Color(0x661F4D3B),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+          ),
+          textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+        ),
+      ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: OutlinedButton.styleFrom(
+          minimumSize: const Size(64, 48),
+          padding: const EdgeInsets.symmetric(horizontal: 20),
+          foregroundColor: primary,
+          side: const BorderSide(color: Color(0x801F4D3B)),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+          ),
+          textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+        ),
+      ),
+      textButtonTheme: TextButtonThemeData(
+        style: TextButton.styleFrom(
+          foregroundColor: primary,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+          ),
+        ),
+      ),
+      iconButtonTheme: IconButtonThemeData(
+        style: IconButton.styleFrom(
+          backgroundColor: primarySoft,
+          foregroundColor: primary,
+          highlightColor: const Color(0x1A1F4D3B),
+        ),
       ),
       floatingActionButtonTheme: const FloatingActionButtonThemeData(
         backgroundColor: primary,

@@ -5,6 +5,7 @@ import '../../core/occasions.dart';
 import '../../core/services.dart';
 import '../../data/models/task.dart';
 import '../screens/item_editor_screen.dart';
+import 'common.dart';
 import 'task_tile.dart';
 
 /// تقویم شمسی با کارهای هر روز.
@@ -15,11 +16,10 @@ class CalendarSheet extends StatefulWidget {
   const CalendarSheet({super.key});
 
   static Future<void> show(BuildContext context) {
-    return showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (_) => const CalendarSheet(),
+    return showSoftSheet<void>(
+      context,
+      (_) => const CalendarSheet(),
+      rounded: false,
     );
   }
 

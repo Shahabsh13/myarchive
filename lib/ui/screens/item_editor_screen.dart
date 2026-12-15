@@ -8,6 +8,7 @@ import 'package:share_plus/share_plus.dart';
 import '../../core/dates.dart';
 import '../../core/repeat.dart';
 import '../../core/services.dart';
+import '../../core/theme.dart';
 import '../../core/utils.dart';
 import '../../data/models/block.dart';
 import '../../data/models/item.dart';
@@ -55,6 +56,8 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
   bool _pinned = false;
 
   final Map<String, GlobalKey> _blockKeys = {};
+  final Map<String, FocusNode> _focusNodes = {};
+  String? _activeId;
   String? _highlightedId;
   bool _focusHandled = false;
 
@@ -77,7 +80,22 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     for (final controller in _controllers.values) {
       controller.dispose();
     }
+    for (final node in _focusNodes.values) {
+      node.dispose();
+    }
     super.dispose();
+  }
+
+  FocusNode _focusFor(Block block) {
+    return _focusNodes.putIfAbsent(block.id, () {
+      final node = FocusNode();
+      node.addListener(() {
+        if (node.hasFocus && mounted && _activeId != block.id) {
+          setState(() => _activeId = block.id);
+        }
+      });
+      return node;
+    });
   }
 
   Future<void> _load() async {
@@ -279,7 +297,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     _pushHistory();
     setState(() {
       if (kind == BlockKind.sheet) {
-        _blocks.add(
+        _insertNearActive(
           _newBlock(
             kind,
             data: {
@@ -293,11 +311,26 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
           ),
         );
       } else if (kind == BlockKind.sketch) {
-        _blocks.add(_newBlock(kind, data: {'strokes': <List<double>>[]}));
+        _insertNearActive(
+          _newBlock(kind, data: {'strokes': <List<double>>[]}),
+        );
       } else {
-        _blocks.add(_newBlock(kind));
+        _insertNearActive(_newBlock(kind));
       }
     });
+  }
+
+  /// بلوک تازه را درست بعد از بلوکی می‌گذارد که در آن هستی.
+  ///
+  /// این طور ویس یا فایل زیر همان متن می‌آید، نه در انتهای سند.
+  void _insertNearActive(Block block) {
+    final active = _activeId;
+    var index = _blocks.length;
+    if (active != null) {
+      final position = _blocks.indexWhere((b) => b.id == active);
+      if (position != -1) index = position + 1;
+    }
+    _blocks.insert(index, block);
   }
 
   Future<void> _addFileBlock() async {
@@ -316,7 +349,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     if (!mounted) return;
     _pushHistory();
     setState(() {
-      _blocks.add(
+      _insertNearActive(
         _newBlock(
           BlockKind.file,
           data: {
@@ -376,7 +409,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
 
     _pushHistory();
     setState(() {
-      _blocks.add(
+      _insertNearActive(
         _newBlock(
           BlockKind.link,
           data: {'url': uri.toString(), 'title': uri.host},
@@ -387,19 +420,14 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
   }
 
   Future<void> _addVoiceBlock() async {
-    final result = await showModalBottomSheet<
+    final result = await showSoftSheet<
       ({String path, int durationMs, List<double> levels})
-    >(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (_) => const _VoiceRecordSheet(),
-    );
+    >(context, (_) => const _VoiceRecordSheet(), rounded: false);
     if (result == null) return;
 
     _pushHistory();
     setState(() {
-      _blocks.add(
+      _insertNearActive(
         _newBlock(
           BlockKind.voice,
           data: {
@@ -473,10 +501,9 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
 
   /// انتخاب قاعدهٔ تکرار در یک شیت کوچک. `null` یعنی کاربر رد کرد.
   Future<String?> _pickRepeat(String current) async {
-    return showModalBottomSheet<String>(
-      context: context,
-      backgroundColor: Colors.transparent,
-      builder: (sheetContext) => Container(
+    return showSoftSheet<String>(
+      context,
+      (sheetContext) => Container(
         decoration: const BoxDecoration(
           color: Color(0xFFFBFAF7),
           borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
@@ -512,6 +539,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
           ),
         ),
       ),
+      rounded: false,
     );
   }
 
@@ -536,8 +564,12 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
 
   void _deleteBlock(Block block) {
     _pushHistory();
-    setState(() => _blocks.removeWhere((b) => b.id == block.id));
+    setState(() {
+      _blocks.removeWhere((b) => b.id == block.id);
+      if (_activeId == block.id) _activeId = null;
+    });
     _controllers.remove(block.id)?.dispose();
+    _focusNodes.remove(block.id)?.dispose();
     _blockKeys.remove(block.id);
   }
 
@@ -547,9 +579,9 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
   }
 
   Future<void> _showMenu() async {
-    await showModalBottomSheet<void>(
-      context: context,
-      builder: (sheetContext) => SafeArea(
+    await showSoftSheet<void>(
+      context,
+      (sheetContext) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -607,9 +639,9 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
   Future<void> _moveToProject() async {
     final projects = await Services.projects.all();
     if (!mounted) return;
-    final selected = await showModalBottomSheet<String?>(
-      context: context,
-      builder: (sheetContext) => SafeArea(
+    final selected = await showSoftSheet<String?>(
+      context,
+      (sheetContext) => SafeArea(
         child: ListView(
           shrinkWrap: true,
           children: [
@@ -732,6 +764,10 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                                     child: BlockEditorTile(
                                       block: block,
                                       highlighted: _highlightedId == block.id,
+                                      selected: _activeId == block.id,
+                                      onSelect: () => setState(
+                                        () => _activeId = block.id,
+                                      ),
                                       handle: ReorderableDragStartListener(
                                         index: index,
                                         child: const Icon(
@@ -744,6 +780,11 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                                           block.kind == BlockKind.text ||
                                               block.kind == BlockKind.task
                                           ? _controllerFor(block)
+                                          : null,
+                                      focusNode:
+                                          block.kind == BlockKind.text ||
+                                              block.kind == BlockKind.task
+                                          ? _focusFor(block)
                                           : null,
                                       task: _tasks[block.id],
                                       onTextChanged: (value) => _updateBlock(
@@ -816,35 +857,47 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
 
     return SafeArea(
       top: false,
-      child: Container(
-        decoration: const BoxDecoration(
-          color: Colors.white,
-          border: Border(top: BorderSide(color: Color(0xFFEDEBE5))),
-        ),
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-          children: [
-            for (final tool in tools)
-              InkWell(
-                borderRadius: BorderRadius.circular(12),
-                onTap: tool.onTap,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 6,
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(tool.icon, size: 20),
-                      const SizedBox(height: 3),
-                      Text(tool.label, style: const TextStyle(fontSize: 10.5)),
-                    ],
+      minimum: const EdgeInsets.only(bottom: 14),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: Container(
+          decoration: BoxDecoration(
+            color: AppTheme.surface,
+            borderRadius: BorderRadius.circular(28),
+            border: Border.all(color: const Color(0xFFEDEBE5)),
+            boxShadow: [
+              BoxShadow(
+                color: AppTheme.primary.withOpacity(0.12),
+                blurRadius: 18,
+                offset: const Offset(0, 6),
+              ),
+            ],
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+            children: [
+              for (final tool in tools)
+                InkWell(
+                  borderRadius: BorderRadius.circular(14),
+                  onTap: tool.onTap,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 6,
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(tool.icon, size: 20),
+                        const SizedBox(height: 3),
+                        Text(tool.label, style: const TextStyle(fontSize: 10.5)),
+                      ],
+                    ),
                   ),
                 ),
-              ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -934,7 +987,9 @@ class _VoiceRecordSheetState extends State<_VoiceRecordSheet> {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
+    return SafeArea(
+      top: false,
+      child: Container(
       decoration: const BoxDecoration(
         color: Color(0xFFFBFAF7),
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
@@ -986,6 +1041,7 @@ class _VoiceRecordSheetState extends State<_VoiceRecordSheet> {
             ),
           ],
         ],
+      ),
       ),
     );
   }

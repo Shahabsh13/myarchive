@@ -8,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../../core/dates.dart';
 import '../../../core/repeat.dart';
 import '../../../core/services.dart';
+import '../../../core/theme.dart';
 import '../../../data/models/block.dart';
 import '../../../data/models/file_record.dart';
 import '../../../data/models/task.dart';
@@ -30,6 +31,9 @@ class BlockEditorTile extends StatelessWidget {
     this.readOnly = false,
     this.handle,
     this.highlighted = false,
+    this.selected = false,
+    this.onSelect,
+    this.focusNode,
   });
 
   final Block block;
@@ -50,36 +54,64 @@ class BlockEditorTile extends StatelessWidget {
   /// بلوک تازه از یک تسک باز شده و چند لحظه برجسته می‌ماند.
   final bool highlighted;
 
+  /// بلوک انتخاب شده است؛ ابزار (کشیدن و حذف) فقط در این حالت دیده می‌شود.
+  final bool selected;
+  final VoidCallback? onSelect;
+
+  /// گرهٔ تمرکز متن؛ ویرایشگر با آن می‌داند مدیا را کنار کدام متن بگذارد.
+  final FocusNode? focusNode;
+
   @override
   Widget build(BuildContext context) {
-    return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 5),
-      padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: highlighted
-              ? const Color(0xFFB08A3E)
-              : const Color(0xFFEDEBE5),
-          width: highlighted ? 1.6 : 1,
+    final Widget tools = selected && !readOnly
+        ? Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (handle != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: handle,
+                ),
+              InkWell(
+                borderRadius: BorderRadius.circular(20),
+                onTap: onDelete,
+                child: const Padding(
+                  padding: EdgeInsets.all(6),
+                  child: Icon(
+                    Icons.close,
+                    size: 15,
+                    color: Color(0xFFB4B0A6),
+                  ),
+                ),
+              ),
+            ],
+          )
+        : const SizedBox.shrink();
+
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onTap: onSelect,
+      onLongPress: onSelect,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        decoration: BoxDecoration(
+          color: selected
+              ? AppTheme.primary.withValues(alpha: 0.04)
+              : Colors.transparent,
+          borderRadius: BorderRadius.circular(14),
+          border: highlighted
+              ? Border.all(color: AppTheme.gold, width: 1.4)
+              : null,
         ),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (handle != null)
-            Padding(padding: const EdgeInsets.only(top: 6), child: handle),
-          Expanded(child: _content(context)),
-          if (!readOnly)
-            IconButton(
-              visualDensity: VisualDensity.compact,
-              iconSize: 16,
-              color: const Color(0xFFB4B0A6),
-              onPressed: onDelete,
-              icon: const Icon(Icons.close),
-            ),
-        ],
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(child: _content(context)),
+            const SizedBox(width: 4),
+            tools,
+          ],
+        ),
       ),
     );
   }
@@ -89,6 +121,7 @@ class BlockEditorTile extends StatelessWidget {
       case BlockKind.text:
         return TextField(
           controller: controller,
+          focusNode: focusNode,
           readOnly: readOnly,
           maxLines: null,
           onChanged: onTextChanged,
@@ -100,7 +133,7 @@ class BlockEditorTile extends StatelessWidget {
             enabledBorder: InputBorder.none,
             focusedBorder: InputBorder.none,
             isDense: true,
-            contentPadding: EdgeInsets.symmetric(vertical: 6),
+            contentPadding: EdgeInsets.fromLTRB(16, 8, 16, 8),
           ),
         );
 
@@ -125,6 +158,7 @@ class BlockEditorTile extends StatelessWidget {
                 children: [
                   TextField(
                     controller: controller,
+                    focusNode: focusNode,
                     readOnly: readOnly,
                     maxLines: null,
                     onChanged: onTextChanged,
@@ -144,6 +178,17 @@ class BlockEditorTile extends StatelessWidget {
                       contentPadding: EdgeInsets.symmetric(vertical: 12),
                     ),
                   ),
+                  if (task != null && done)
+                    const Padding(
+                      padding: EdgeInsets.only(bottom: 2),
+                      child: Text(
+                        '✓ در خانه ثبت شد',
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          color: AppTheme.primary,
+                        ),
+                      ),
+                    ),
                   if (onPickDue != null)
                     Align(
                       alignment: Alignment.centerRight,
@@ -173,7 +218,7 @@ class BlockEditorTile extends StatelessWidget {
         return _FileBlockView(block: block);
 
       case BlockKind.voice:
-        return _VoiceBlockView(block: block);
+        return _VoiceChip(block: block);
 
       case BlockKind.link:
         return _LinkBlockView(block: block);
@@ -199,6 +244,101 @@ class BlockEditorTile extends StatelessWidget {
           }),
         );
     }
+  }
+}
+
+/// باز کردن مدیا در یک لایهٔ بزرگ با انیمیشن نرم.
+/// لمس بیرون لایه، آن را می‌بندد.
+Future<void> showMediaZoom(BuildContext context, Widget child) {
+  return showGeneralDialog<void>(
+    context: context,
+    barrierDismissible: true,
+    barrierLabel: 'بستن',
+    barrierColor: Colors.black.withValues(alpha: 0.45),
+    transitionDuration: const Duration(milliseconds: 200),
+    pageBuilder: (dialogContext, _, __) => Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 24),
+        child: Material(
+          color: AppTheme.surface,
+          borderRadius: BorderRadius.circular(22),
+          clipBehavior: Clip.antiAlias,
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: child,
+          ),
+        ),
+      ),
+    ),
+    transitionBuilder: (_, animation, __, widget) {
+      final curved = CurvedAnimation(
+        parent: animation,
+        curve: Curves.easeOutCubic,
+      );
+      return FadeTransition(
+        opacity: curved,
+        child: ScaleTransition(
+          scale: Tween<double>(begin: 0.92, end: 1).animate(curved),
+          child: widget,
+        ),
+      );
+    },
+  );
+}
+
+/// نشانهٔ کوچک مدیا؛ به متن چسبیده و بدون خط تازه.
+class _Chip extends StatelessWidget {
+  const _Chip({
+    required this.icon,
+    required this.label,
+    this.onTap,
+    this.trailing,
+  });
+
+  final Widget icon;
+  final String label;
+  final VoidCallback? onTap;
+  final Widget? trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 3, 16, 3),
+      child: Align(
+        alignment: AlignmentDirectional.centerStart,
+        child: Material(
+          color: AppTheme.primary.withValues(alpha: 0.07),
+          borderRadius: BorderRadius.circular(999),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: onTap,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  icon,
+                  const SizedBox(width: 6),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 180),
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12, color: AppTheme.ink),
+                    ),
+                  ),
+                  if (trailing != null) ...[
+                    const SizedBox(width: 6),
+                    trailing!,
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }
 
@@ -237,83 +377,98 @@ class _FileBlockViewState extends State<_FileBlockView> {
     });
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final name = (widget.block.data['name'] as String?) ??
-        _record?.originalName ??
-        'پیوست';
-    final size = _record?.size;
+  String get _name =>
+      (widget.block.data['name'] as String?) ??
+      _record?.originalName ??
+      'پیوست';
 
-    final row = Row(
-      children: [
-        Container(
-          width: 38,
-          height: 38,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: Theme.of(context).colorScheme.primaryContainer,
-            borderRadius: BorderRadius.circular(11),
-          ),
-          child: const Icon(Icons.insert_drive_file_outlined, size: 18),
-        ),
-        const SizedBox(width: 10),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                name,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+  Future<void> _openInApp() async {
+    final record = _record;
+    if (record == null) return;
+    final file = await Services.store.absolute(record.storedPath);
+    if (await file.exists()) await OpenFilex.open(file.path);
+  }
+
+  void _showZoom() {
+    final record = _record;
+    final thumb = _thumb;
+    showMediaZoom(
+      context,
+      Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (thumb != null)
+            ClipRRect(
+              borderRadius: BorderRadius.circular(14),
+              child: Image.file(
+                thumb,
+                height: 260,
+                fit: BoxFit.cover,
+                cacheHeight: 520,
               ),
-              if (size != null)
-                Text(
-                  '${(size / 1024).toStringAsFixed(0)} کیلوبایت',
-                  style: Theme.of(context).textTheme.bodySmall,
+            ),
+          const SizedBox(height: 12),
+          Text(
+            _name,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+          ),
+          if (_record?.size != null) ...[
+            const SizedBox(height: 2),
+            Text(
+              '${((_record!.size) / 1024).toStringAsFixed(0)} کیلوبایت',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ],
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            alignment: WrapAlignment.end,
+            children: [
+              if (record != null)
+                OutlinedButton.icon(
+                  onPressed: () {
+                    Navigator.of(context).pop();
+                    FilePreviewSheet.show(context, record);
+                  },
+                  icon: const Icon(Icons.visibility_outlined, size: 16),
+                  label: const Text('نمایش'),
                 ),
+              FilledButton.tonalIcon(
+                onPressed: _openInApp,
+                icon: const Icon(Icons.open_in_new, size: 16),
+                label: const Text('باز کردن'),
+              ),
             ],
           ),
-        ),
-        if (_record != null)
-          IconButton(
-            tooltip: 'باز کردن در برنامهٔ اصلی',
-            icon: const Icon(Icons.open_in_new, size: 18),
-            onPressed: () async {
-              final file = await Services.store.absolute(_record!.storedPath);
-              if (await file.exists()) {
-                await OpenFilex.open(file.path);
-              }
-            },
-          ),
-      ],
+        ],
+      ),
     );
+  }
 
+  @override
+  Widget build(BuildContext context) {
     final thumb = _thumb;
-    if (thumb == null) return row;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        GestureDetector(
-          onTap: () {
-            final record = _record;
-            if (record != null) FilePreviewSheet.show(context, record);
-          },
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(12),
+    final Widget icon = thumb != null
+        ? ClipRRect(
+            borderRadius: BorderRadius.circular(9),
             child: Image.file(
               thumb,
-              height: 180,
+              width: 24,
+              height: 24,
               fit: BoxFit.cover,
-              cacheHeight: 360,
+              cacheHeight: 72,
             ),
-          ),
-        ),
-        const SizedBox(height: 6),
-        row,
-      ],
-    );
+          )
+        : const Icon(
+            Icons.insert_drive_file_outlined,
+            size: 15,
+            color: AppTheme.primary,
+          );
+
+    return _Chip(icon: icon, label: _name, onTap: _showZoom);
   }
 }
 
@@ -341,45 +496,14 @@ class _LinkBlockView extends StatelessWidget {
     final title = ((block.data['title'] as String?) ?? '').trim();
     final host = Uri.tryParse(url)?.host ?? url;
 
-    return InkWell(
+    return _Chip(
+      icon: const Icon(Icons.link, size: 15, color: AppTheme.sky),
+      label: title.isEmpty ? host : title,
       onTap: () => _open(context),
-      borderRadius: BorderRadius.circular(12),
-      child: Container(
-        padding: const EdgeInsets.all(12),
-        decoration: BoxDecoration(
-          color: Theme.of(context).colorScheme.primaryContainer.withValues(alpha: 0.35),
-          borderRadius: BorderRadius.circular(12),
-        ),
-        child: Row(
-          children: [
-            const Icon(Icons.link, size: 18),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (title.isNotEmpty)
-                    Text(
-                      title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  Text(
-                    host,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.bodySmall,
-                  ),
-                ],
-              ),
-            ),
-            const Icon(Icons.open_in_new, size: 16),
-          ],
-        ),
+      trailing: const Icon(
+        Icons.open_in_new,
+        size: 12,
+        color: Color(0xFFB4B0A6),
       ),
     );
   }
@@ -436,25 +560,47 @@ class _VoiceBlockViewState extends State<_VoiceBlockView> {
     }
   }
 
+  String get _label {
+    final durationMs = (widget.block.data['durationMs'] as num?)?.toInt() ?? 0;
+    if (durationMs <= 0) return 'صدا';
+    return DualDate.persianDigits(
+      '${(durationMs / 60000).floor()}:${((durationMs ~/ 1000) % 60).toString().padLeft(2, '0')}',
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final durationMs = (widget.block.data['durationMs'] as num?)?.toInt() ?? 0;
-    return Row(
-      children: [
-        IconButton.filledTonal(
-          onPressed: _toggle,
-          icon: Icon(_playing ? Icons.pause : Icons.play_arrow, size: 18),
-        ),
-        const SizedBox(width: 8),
-        Expanded(child: _waveform(context)),
-        if (durationMs > 0)
-          Text(
-            DualDate.persianDigits(
-              '${(durationMs / 60000).floor()}:${((durationMs ~/ 1000) % 60).toString().padLeft(2, '0')}',
-            ),
-            style: Theme.of(context).textTheme.bodySmall,
+    return SizedBox(
+      width: 280,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.graphic_eq, size: 16, color: AppTheme.primary),
+              const SizedBox(width: 6),
+              const Text(
+                'صدا',
+                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+              ),
+              const Spacer(),
+              Text(_label, style: Theme.of(context).textTheme.bodySmall),
+            ],
           ),
-      ],
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              IconButton.filledTonal(
+                onPressed: _toggle,
+                icon: Icon(_playing ? Icons.pause : Icons.play_arrow, size: 20),
+              ),
+              const SizedBox(width: 8),
+              Expanded(child: _waveform(context)),
+            ],
+          ),
+        ],
+      ),
     );
   }
 
@@ -511,6 +657,36 @@ class _VoiceBlockViewState extends State<_VoiceBlockView> {
             ],
           );
         },
+      ),
+    );
+  }
+}
+
+/// نشانهٔ صدا که چسبیده به متن می‌نشیند؛ لمس، صفحهٔ پخش را باز می‌کند.
+class _VoiceChip extends StatelessWidget {
+  const _VoiceChip({required this.block});
+
+  final Block block;
+
+  String get _label {
+    final durationMs = (block.data['durationMs'] as num?)?.toInt() ?? 0;
+    if (durationMs <= 0) return 'صدا';
+    return DualDate.persianDigits(
+      '${(durationMs / 60000).floor()}:'
+      '${((durationMs ~/ 1000) % 60).toString().padLeft(2, '0')}',
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return _Chip(
+      icon: const Icon(Icons.mic_none, size: 15, color: AppTheme.primary),
+      label: _label,
+      onTap: () => showMediaZoom(context, _VoiceBlockView(block: block)),
+      trailing: const Icon(
+        Icons.play_arrow,
+        size: 13,
+        color: Color(0xFFB4B0A6),
       ),
     );
   }

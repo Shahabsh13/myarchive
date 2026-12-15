@@ -8,6 +8,7 @@ import 'package:open_filex/open_filex.dart';
 import '../../core/services.dart';
 import '../../core/utils.dart';
 import '../../data/models/file_record.dart';
+import '../widgets/common.dart';
 import '../widgets/office_viewer.dart';
 import '../widgets/pdf_viewer.dart';
 
@@ -22,11 +23,10 @@ class FilePreviewSheet extends StatefulWidget {
   final FileRecord record;
 
   static Future<void> show(BuildContext context, FileRecord record) {
-    return showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (_) => FilePreviewSheet(record: record),
+    return showSoftSheet<void>(
+      context,
+      (_) => FilePreviewSheet(record: record),
+      rounded: false,
     );
   }
 

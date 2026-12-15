@@ -63,10 +63,9 @@ class ProjectsScreen extends StatelessWidget {
 
   /// انتخاب قالب پروژهٔ تازه.
   Future<ProjectTemplate?> _pickTemplate(BuildContext context) {
-    return showModalBottomSheet<ProjectTemplate>(
-      context: context,
-      backgroundColor: Colors.transparent,
-      builder: (sheetContext) => Container(
+    return showSoftSheet<ProjectTemplate>(
+      context,
+      (sheetContext) => Container(
         decoration: const BoxDecoration(
           color: Color(0xFFFBFAF7),
           borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
@@ -474,10 +473,9 @@ class ProjectDetailScreen extends StatelessWidget {
     if (!context.mounted) return;
     final navigator = Navigator.of(context);
 
-    final target = await showModalBottomSheet<String?>(
-      context: context,
-      backgroundColor: Colors.transparent,
-      builder: (sheetContext) => Container(
+    final target = await showSoftSheet<String?>(
+      context,
+      (sheetContext) => Container(
         decoration: const BoxDecoration(
           color: Color(0xFFFBFAF7),
           borderRadius: BorderRadius.vertical(top: Radius.circular(24)),

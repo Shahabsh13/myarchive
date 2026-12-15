@@ -28,10 +28,10 @@ class HomeScreen extends StatelessWidget {
               physics: const AlwaysScrollableScrollPhysics(),
               slivers: [
                 SliverToBoxAdapter(child: _header(context)),
-                const SliverToBoxAdapter(child: _PinnedSection()),
-                const SliverToBoxAdapter(child: _OverdueSection()),
-                const SliverToBoxAdapter(child: _TodaySection()),
-                const SliverToBoxAdapter(child: _RecentSection()),
+                SliverToBoxAdapter(child: _PinnedSection()),
+                SliverToBoxAdapter(child: _OverdueSection()),
+                SliverToBoxAdapter(child: _TodaySection()),
+                SliverToBoxAdapter(child: _RecentSection()),
                 const SliverToBoxAdapter(child: SizedBox(height: 90)),
               ],
             ),
@@ -55,11 +55,7 @@ class HomeScreen extends StatelessWidget {
             ),
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
-              decoration: BoxDecoration(
-                color: AppTheme.surface,
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: AppTheme.border),
-              ),
+              decoration: AppTheme.card(radius: 16),
               child: Row(
                 children: const [
                   Icon(Icons.search, size: 19, color: AppTheme.primary),
@@ -166,11 +162,7 @@ class _OverdueSection extends StatelessWidget {
             Container(
               margin: const EdgeInsets.symmetric(horizontal: 20),
               padding: const EdgeInsets.symmetric(vertical: 6),
-              decoration: BoxDecoration(
-                color: AppTheme.surface,
-                borderRadius: BorderRadius.circular(18),
-                border: Border.all(color: const Color(0xFFEBCFC2)),
-              ),
+              decoration: AppTheme.card(border: const Color(0xFFEBCFC2)),
               child: Column(
                 children: [
                   for (final task in tasks)
@@ -232,11 +224,7 @@ class _TodaySection extends StatelessWidget {
               Container(
                 margin: const EdgeInsets.symmetric(horizontal: 20),
                 padding: const EdgeInsets.symmetric(vertical: 6),
-                decoration: BoxDecoration(
-                  color: AppTheme.surface,
-                  borderRadius: BorderRadius.circular(18),
-                  border: Border.all(color: AppTheme.border),
-                ),
+                decoration: AppTheme.card(),
                 child: Column(
                   children: [
                     for (final task in tasks)
@@ -313,9 +301,9 @@ class _RecentSection extends StatelessWidget {
   }
 
   Future<void> _showActions(BuildContext context, Item item) async {
-    await showModalBottomSheet<void>(
-      context: context,
-      builder: (sheetContext) => SafeArea(
+    await showSoftSheet<void>(
+      context,
+      (sheetContext) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [

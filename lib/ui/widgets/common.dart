@@ -4,6 +4,69 @@ import '../../core/dates.dart';
 import '../../core/theme.dart';
 import '../../data/models/item.dart';
 
+/// باز کردن یک بخش از پایین با انیمیشن نرم.
+///
+/// هنگام باز شدن، بخش آرام بالا می‌آید و محو می‌شود؛ هنگام بستن هم به همان
+/// نرمی پایین می‌رود. اگر خود بخش قاب گرد خودش را دارد، [rounded] را false بدهید.
+Future<T?> showSoftSheet<T>(
+  BuildContext context,
+  WidgetBuilder builder, {
+  bool rounded = true,
+}) {
+  return showModalBottomSheet<T>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    backgroundColor: Colors.transparent,
+    elevation: 0,
+    barrierColor: const Color(0x661E2B24),
+    sheetAnimationStyle: const AnimationStyle(
+      duration: Duration(milliseconds: 320),
+      reverseDuration: Duration(milliseconds: 220),
+    ),
+    builder: (sheetContext) {
+      Widget child = builder(sheetContext);
+      if (rounded) {
+        child = Container(
+          decoration: const BoxDecoration(
+            color: AppTheme.surface,
+            borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+          ),
+          child: SafeArea(top: false, child: child),
+        );
+      }
+      return _SoftSheetTransition(child: child);
+    },
+  );
+}
+
+/// محو شدن و کمی بالا آمدن محتوای بخش، همراه با انیمیشن خود مسیر.
+class _SoftSheetTransition extends StatelessWidget {
+  const _SoftSheetTransition({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final animation = ModalRoute.of(context)?.animation;
+    if (animation == null) return child;
+    return AnimatedBuilder(
+      animation: animation,
+      child: child,
+      builder: (context, inner) {
+        final t = Curves.easeOutCubic.transform(animation.value.clamp(0.0, 1.0));
+        return Opacity(
+          opacity: t,
+          child: Transform.translate(
+            offset: Offset(0, (1 - t) * 20),
+            child: inner,
+          ),
+        );
+      },
+    );
+  }
+}
+
 class SectionHeader extends StatelessWidget {
   const SectionHeader({
     super.key,
@@ -55,15 +118,20 @@ class EmptyHint extends StatelessWidget {
     return Container(
       margin: const EdgeInsets.symmetric(horizontal: 20),
       padding: const EdgeInsets.symmetric(vertical: 22, horizontal: 16),
-      decoration: BoxDecoration(
-        color: AppTheme.surface,
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: AppTheme.border),
-      ),
+      decoration: AppTheme.card(radius: 18),
       child: Row(
         children: [
-          Icon(icon, size: 20, color: AppTheme.gold),
-          const SizedBox(width: 10),
+          Container(
+            width: 36,
+            height: 36,
+            alignment: Alignment.center,
+            decoration: const BoxDecoration(
+              color: AppTheme.goldSoft,
+              shape: BoxShape.circle,
+            ),
+            child: Icon(icon, size: 19, color: AppTheme.gold),
+          ),
+          const SizedBox(width: 12),
           Expanded(
             child: Text(text, style: Theme.of(context).textTheme.bodySmall),
           ),
@@ -74,7 +142,7 @@ class EmptyHint extends StatelessWidget {
 }
 
 /// کارت یک آیتم در لیست‌ها و نوارهای افقی.
-class ItemCard extends StatelessWidget {
+class ItemCard extends StatefulWidget {
   const ItemCard({
     super.key,
     required this.item,
@@ -88,8 +156,15 @@ class ItemCard extends StatelessWidget {
   final VoidCallback? onLongPress;
   final double? width;
 
+  @override
+  State<ItemCard> createState() => _ItemCardState();
+}
+
+class _ItemCardState extends State<ItemCard> {
+  bool _pressed = false;
+
   IconData get _icon {
-    switch (item.type) {
+    switch (widget.item.type) {
       case ItemType.note:
         return Icons.description_outlined;
       case ItemType.link:
@@ -99,61 +174,114 @@ class ItemCard extends StatelessWidget {
     }
   }
 
+  /// رنگ نوار کنار کارت: نوع و سنجاق‌شدن را نشان می‌دهد.
+  Color get _accent {
+    if (widget.item.isPinned) return AppTheme.gold;
+    switch (widget.item.type) {
+      case ItemType.note:
+        return AppTheme.primary;
+      case ItemType.link:
+        return AppTheme.sky;
+      case ItemType.file:
+        return AppTheme.spice;
+    }
+  }
+
+  void _setPressed(bool value) {
+    if (_pressed == value) return;
+    setState(() => _pressed = value);
+  }
+
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      onLongPress: onLongPress,
-      child: Container(
-        width: width,
-        padding: const EdgeInsets.all(14),
-        decoration: BoxDecoration(
-          color: AppTheme.surface,
-          borderRadius: BorderRadius.circular(18),
-          border: Border.all(color: AppTheme.border),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Row(
-              children: [
-                Icon(
-                  _icon,
-                  size: 16,
-                  color: Theme.of(context).colorScheme.primary,
-                ),
-                const SizedBox(width: 6),
-                if (item.isPinned)
-                  const Icon(Icons.push_pin, size: 13, color: AppTheme.gold),
-                const Spacer(),
-                Text(
-                  DualDate.relative(item.updatedAt),
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Text(
-              item.displayTitle,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                fontSize: 14,
-                fontWeight: FontWeight.w600,
-                color: AppTheme.ink,
+    final radius = BorderRadius.circular(20);
+    return Listener(
+      onPointerDown: (_) => _setPressed(true),
+      onPointerUp: (_) => _setPressed(false),
+      onPointerCancel: (_) => _setPressed(false),
+      child: AnimatedScale(
+        scale: _pressed ? 0.97 : 1,
+        duration: const Duration(milliseconds: 110),
+        curve: Curves.easeOut,
+        child: Container(
+          width: widget.width,
+          decoration: BoxDecoration(
+            borderRadius: radius,
+            boxShadow: AppTheme.cardShadow,
+          ),
+          child: Material(
+            color: AppTheme.surface,
+            borderRadius: radius,
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: widget.onTap,
+              onLongPress: widget.onLongPress,
+              splashColor: AppTheme.primary.withOpacity(0.08),
+              highlightColor: AppTheme.primary.withOpacity(0.04),
+              child: Stack(
+                children: [
+                  Padding(
+                    padding: const EdgeInsetsDirectional.fromSTEB(18, 14, 14, 14),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(_icon, size: 16, color: _accent),
+                            const SizedBox(width: 6),
+                            if (widget.item.isPinned)
+                              const Icon(
+                                Icons.push_pin,
+                                size: 13,
+                                color: AppTheme.gold,
+                              ),
+                            const Spacer(),
+                            Text(
+                              DualDate.relative(widget.item.updatedAt),
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          widget.item.displayTitle,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                            color: AppTheme.ink,
+                          ),
+                        ),
+                        if (widget.item.preview.trim().isNotEmpty) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            widget.item.preview,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  PositionedDirectional(
+                    start: 0,
+                    top: 14,
+                    bottom: 14,
+                    child: Container(
+                      width: 3,
+                      decoration: BoxDecoration(
+                        color: _accent,
+                        borderRadius: BorderRadius.circular(3),
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
-            if (item.preview.trim().isNotEmpty) ...[
-              const SizedBox(height: 4),
-              Text(
-                item.preview,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-            ],
-          ],
+          ),
         ),
       ),
     );

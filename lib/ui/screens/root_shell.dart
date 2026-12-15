@@ -102,15 +102,28 @@ class _RootShellState extends State<RootShell> {
         : AppTheme.subtle;
     return InkWell(
       onTap: () => setState(() => _index = index),
+      splashColor: AppTheme.primary.withOpacity(0.08),
+      highlightColor: AppTheme.primary.withOpacity(0.04),
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          Icon(
-            selected ? _solidIcons[index] : _outlinedIcons[index],
-            size: 21,
-            color: color,
+          AnimatedContainer(
+            duration: const Duration(milliseconds: 180),
+            curve: Curves.easeOut,
+            width: 46,
+            height: 28,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: selected ? AppTheme.primarySoft : Colors.transparent,
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Icon(
+              selected ? _solidIcons[index] : _outlinedIcons[index],
+              size: 21,
+              color: color,
+            ),
           ),
-          const SizedBox(height: 3),
+          const SizedBox(height: 2),
           Text(
             _labels[index],
             style: TextStyle(
