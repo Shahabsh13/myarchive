@@ -8,7 +8,7 @@ on:
 
 jobs:
   apk:
-    name: Debug APK
+    name: Release APK
     runs-on: ubuntu-latest
     steps:
       - name: دریافت کد
@@ -33,12 +33,12 @@ jobs:
       - name: تحلیل کد
         run: flutter analyze --no-fatal-infos --no-fatal-warnings
 
-      - name: ساخت APK دیباگ
-        run: flutter build apk --debug
+      - name: ساخت APK
+        run: flutter build apk --release
 
       - name: آپلود APK
         uses: actions/upload-artifact@v4
         with:
-          name: myarchive-debug-apk
-          path: build/app/outputs/flutter-apk/app-debug.apk
+          name: myarchive-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error

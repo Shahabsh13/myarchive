@@ -31,11 +31,20 @@ android {
         versionName = flutter.versionName
     }
 
+    // کلید ثابت پروژه تا نسخه‌های تازه روی نسخهٔ نصب‌شده به‌روز شوند.
+    signingConfigs {
+        create("release") {
+            storeFile = file("myarchive.jks")
+            storePassword = "myarchive"
+            keyAlias = "myarchive"
+            keyPassword = "myarchive"
+            storeType = "PKCS12"
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 }
