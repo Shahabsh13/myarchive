@@ -796,30 +796,43 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
             ? const Center(child: CircularProgressIndicator())
             : Column(
                 children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 4, 20, 6),
-                    child: TextField(
-                      controller: _title,
-                      onChanged: (_) => _scheduleSave(),
-                      style: const TextStyle(
-                        fontSize: 20,
-                        fontWeight: FontWeight.w700,
-                        height: 1.5,
-                      ),
-                      decoration: const InputDecoration(
-                        hintText: 'عنوان سند',
-                        filled: false,
-                        border: InputBorder.none,
-                        enabledBorder: InputBorder.none,
-                        focusedBorder: InputBorder.none,
-                        contentPadding: EdgeInsets.zero,
+                  // تمام سند روی یک صفحهٔ یکپارچه؛ عنوان، متن و مدیا
+                  // بدون کادر جدا از هم.
+                  Expanded(
+                    child: Container(
+                      margin: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+                      decoration: AppTheme.card(radius: 26),
+                      clipBehavior: Clip.antiAlias,
+                      child: Column(
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(20, 14, 20, 4),
+                            child: TextField(
+                              controller: _title,
+                              onChanged: (_) => _scheduleSave(),
+                              style: const TextStyle(
+                                fontSize: 20,
+                                fontWeight: FontWeight.w700,
+                                height: 1.5,
+                              ),
+                              decoration: const InputDecoration(
+                                hintText: 'عنوان سند',
+                                filled: false,
+                                border: InputBorder.none,
+                                enabledBorder: InputBorder.none,
+                                focusedBorder: InputBorder.none,
+                                contentPadding: EdgeInsets.zero,
+                              ),
+                            ),
+                          ),
+                          Expanded(
+                            child: _blocks.isEmpty
+                                ? _emptyDocument()
+                                : _blockList(),
+                          ),
+                        ],
                       ),
                     ),
-                  ),
-                  Expanded(
-                    child: _blocks.isEmpty
-                        ? _emptyDocument()
-                        : _blockList(),
                   ),
                   _toolbar(),
                 ],
@@ -971,32 +984,24 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       );
     }
 
-    // هر بلوک یک کارت گرد و کمی برجسته است.
-    final card = Container(
-      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
-      decoration: AppTheme.card(radius: 22),
-      clipBehavior: Clip.antiAlias,
-      child: child,
-    );
-
     final Widget wrapped = group.length == 1
         ? Dismissible(
             key: ValueKey('dismiss-${lead.id}'),
             direction: DismissDirection.endToStart,
             onDismissed: (_) => _deleteBlock(lead),
             background: Container(
-              margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+              margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
               decoration: BoxDecoration(
                 color: Colors.red.withOpacity(0.08),
-                borderRadius: BorderRadius.circular(22),
+                borderRadius: BorderRadius.circular(16),
               ),
               alignment: Alignment.centerLeft,
               padding: const EdgeInsets.only(left: 24),
               child: const Icon(Icons.delete_outline),
             ),
-            child: card,
+            child: child,
           )
-        : card;
+        : child;
 
     return Container(
       key: ValueKey(lead.id),
@@ -1161,7 +1166,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
 
     return SafeArea(
       top: false,
-      minimum: const EdgeInsets.only(bottom: 14),
+      minimum: const EdgeInsets.only(bottom: 24),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12),
         child: Container(

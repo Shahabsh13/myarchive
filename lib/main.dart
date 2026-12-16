@@ -8,7 +8,6 @@ import 'package:sqflite_ffi/sqflite_ffi.dart';
 
 import 'app.dart';
 import 'core/services.dart';
-import 'core/theme.dart';
 import 'services/notification_service.dart';
 
 Future<void> main() async {
@@ -18,9 +17,12 @@ Future<void> main() async {
     const SystemUiOverlayStyle(
       statusBarColor: Colors.transparent,
       statusBarIconBrightness: Brightness.dark,
-      systemNavigationBarColor: AppTheme.cream,
+      statusBarBrightness: Brightness.light,
+      systemStatusBarContrastEnforced: false,
+      systemNavigationBarColor: Colors.transparent,
       systemNavigationBarDividerColor: Colors.transparent,
       systemNavigationBarIconBrightness: Brightness.dark,
+      systemNavigationBarContrastEnforced: false,
     ),
   );
   try {
