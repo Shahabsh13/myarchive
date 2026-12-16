@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 /// تم اپ: پالت سبز چرمی و طلایی، هماهنگ با آیکون.
 class AppTheme {
@@ -79,6 +80,15 @@ class AppTheme {
         surfaceTintColor: Colors.transparent,
         elevation: 0,
         centerTitle: false,
+        // آیکون‌های نوار وضعیت و دکمه‌های سیستم تیره باشند تا روی زمینهٔ
+        // روشن دیده شوند.
+        systemOverlayStyle: SystemUiOverlayStyle(
+          statusBarColor: Colors.transparent,
+          statusBarIconBrightness: Brightness.dark,
+          systemNavigationBarColor: cream,
+          systemNavigationBarDividerColor: Colors.transparent,
+          systemNavigationBarIconBrightness: Brightness.dark,
+        ),
       ),
       bottomAppBarTheme: const BottomAppBarThemeData(
         color: surface,

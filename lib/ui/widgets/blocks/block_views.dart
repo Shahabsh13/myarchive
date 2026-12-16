@@ -96,7 +96,7 @@ class BlockEditorTile extends StatelessWidget {
         duration: const Duration(milliseconds: 160),
         padding: const EdgeInsets.symmetric(horizontal: 4),
         decoration: BoxDecoration(
-          color: selected
+          color: selected && block.kind != BlockKind.text
               ? AppTheme.primary.withValues(alpha: 0.04)
               : Colors.transparent,
           borderRadius: BorderRadius.circular(14),
@@ -125,15 +125,16 @@ class BlockEditorTile extends StatelessWidget {
           readOnly: readOnly,
           maxLines: null,
           onChanged: onTextChanged,
-          style: const TextStyle(fontSize: 14, height: 1.9),
+          style: const TextStyle(fontSize: 15.5, height: 1.9),
           decoration: const InputDecoration(
             hintText: 'بنویسید…',
+            hintStyle: TextStyle(fontSize: 15.5, color: Color(0xFFB4B0A6)),
             filled: false,
             border: InputBorder.none,
             enabledBorder: InputBorder.none,
             focusedBorder: InputBorder.none,
             isDense: true,
-            contentPadding: EdgeInsets.fromLTRB(16, 8, 16, 8),
+            contentPadding: EdgeInsets.fromLTRB(12, 8, 12, 8),
           ),
         );
 
@@ -163,7 +164,7 @@ class BlockEditorTile extends StatelessWidget {
                     maxLines: null,
                     onChanged: onTextChanged,
                     style: TextStyle(
-                      fontSize: 14,
+                      fontSize: 15,
                       decoration: done
                           ? TextDecoration.lineThrough
                           : TextDecoration.none,
@@ -231,22 +232,110 @@ class BlockEditorTile extends StatelessWidget {
         );
 
       case BlockKind.sketch:
-        final raw = block.data['strokes'];
-        final strokes = raw is List
-            ? raw.map(SketchStroke.fromDynamic).toList()
-            : <SketchStroke>[];
-        return SketchCanvas(
-          strokes: strokes,
-          readOnly: readOnly,
-          onChanged: (value) => onDataChanged({
-            ...block.data,
-            'strokes': value.map((stroke) => stroke.toJson()).toList(),
-          }),
+        return Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          child: Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: _SketchChip(
+              block: block,
+              onChanged: readOnly ? null : onDataChanged,
+            ),
+          ),
         );
     }
   }
 }
 
+/// چیپ کوچک طرح؛ مثل ویس کنار متن می‌نشیند و لمسش ویرایشگر را باز می‌کند.
+class _SketchChip extends StatelessWidget {
+  const _SketchChip({required this.block, this.onChanged});
+
+  final Block block;
+  final ValueChanged<Map<String, dynamic>>? onChanged;
+
+  List<SketchStroke> get _strokes {
+    final raw = block.data['strokes'];
+    return raw is List
+        ? raw.map(SketchStroke.fromDynamic).toList()
+        : <SketchStroke>[];
+  }
+
+  Future<void> _open(BuildContext context) async {
+    final change = onChanged;
+    if (change == null) return;
+    final result = await Navigator.of(context).push<List<SketchStroke>>(
+      MaterialPageRoute<List<SketchStroke>>(
+        builder: (_) => _SketchFullScreen(strokes: _strokes),
+      ),
+    );
+    if (result == null) return;
+    change({
+      ...block.data,
+      'strokes': result.map((stroke) => stroke.toJson()).toList(),
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return _Chip(
+      inline: true,
+      icon: SketchThumbnail(strokes: _strokes, width: 26, height: 16),
+      label: 'طرح',
+      onTap: onChanged == null ? null : () => _open(context),
+    );
+  }
+}
+
+/// ویرایشگر تمام‌صفحهٔ طرح؛ با «تمام» طرح کوچک می‌شود و کنار متن می‌نشیند.
+class _SketchFullScreen extends StatefulWidget {
+  const _SketchFullScreen({required this.strokes});
+
+  final List<SketchStroke> strokes;
+
+  @override
+  State<_SketchFullScreen> createState() => _SketchFullScreenState();
+}
+
+class _SketchFullScreenState extends State<_SketchFullScreen> {
+  late List<SketchStroke> _strokes = List<SketchStroke>.from(widget.strokes);
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope<List<SketchStroke>>(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, result) {
+        if (didPop) return;
+        Navigator.of(context).pop(_strokes);
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          title: const Text(
+            'طرح',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(_strokes),
+              child: const Text('تمام'),
+            ),
+            const SizedBox(width: 4),
+          ],
+        ),
+        body: LayoutBuilder(
+          builder: (context, constraints) => Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+            child: SketchCanvas(
+              strokes: _strokes,
+              height: (constraints.maxHeight - 70).clamp(120.0, 2000.0),
+              onChanged: (value) =>
+                  _strokes = List<SketchStroke>.from(value),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
 /// باز کردن مدیا در یک لایهٔ بزرگ با انیمیشن نرم.
 /// لمس بیرون لایه، آن را می‌بندد.
 Future<void> showMediaZoom(BuildContext context, Widget child) {
@@ -293,6 +382,7 @@ class _Chip extends StatelessWidget {
     required this.label,
     this.onTap,
     this.trailing,
+    this.inline = false,
   });
 
   final Widget icon;
@@ -300,52 +390,63 @@ class _Chip extends StatelessWidget {
   final VoidCallback? onTap;
   final Widget? trailing;
 
+  /// درون‌خطی: بدون حاشیهٔ بیرونی تا داخل متن جا شود.
+  final bool inline;
+
   @override
   Widget build(BuildContext context) {
+    final chip = Material(
+      color: AppTheme.primary.withValues(alpha: 0.07),
+      borderRadius: BorderRadius.circular(999),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: inline
+              ? const EdgeInsets.symmetric(horizontal: 8, vertical: 3)
+              : const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              icon,
+              SizedBox(width: inline ? 5 : 6),
+              ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: inline ? 120 : 180),
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: inline ? 11.5 : 12,
+                    color: AppTheme.ink,
+                  ),
+                ),
+              ),
+              if (trailing != null) ...[
+                SizedBox(width: inline ? 5 : 6),
+                trailing!,
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+    if (inline) return chip;
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 3, 16, 3),
       child: Align(
         alignment: AlignmentDirectional.centerStart,
-        child: Material(
-          color: AppTheme.primary.withValues(alpha: 0.07),
-          borderRadius: BorderRadius.circular(999),
-          clipBehavior: Clip.antiAlias,
-          child: InkWell(
-            onTap: onTap,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  icon,
-                  const SizedBox(width: 6),
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 180),
-                    child: Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 12, color: AppTheme.ink),
-                    ),
-                  ),
-                  if (trailing != null) ...[
-                    const SizedBox(width: 6),
-                    trailing!,
-                  ],
-                ],
-              ),
-            ),
-          ),
-        ),
+        child: chip,
       ),
     );
   }
 }
 
 class _FileBlockView extends StatefulWidget {
-  const _FileBlockView({required this.block});
+  const _FileBlockView({required this.block, this.inline = false});
 
   final Block block;
+  final bool inline;
 
   @override
   State<_FileBlockView> createState() => _FileBlockViewState();
@@ -451,31 +552,38 @@ class _FileBlockViewState extends State<_FileBlockView> {
   @override
   Widget build(BuildContext context) {
     final thumb = _thumb;
+    final side = widget.inline ? 16.0 : 24.0;
     final Widget icon = thumb != null
         ? ClipRRect(
             borderRadius: BorderRadius.circular(9),
             child: Image.file(
               thumb,
-              width: 24,
-              height: 24,
+              width: side,
+              height: side,
               fit: BoxFit.cover,
-              cacheHeight: 72,
+              cacheHeight: (side * 3).round(),
             ),
           )
-        : const Icon(
+        : Icon(
             Icons.insert_drive_file_outlined,
-            size: 15,
+            size: widget.inline ? 14 : 15,
             color: AppTheme.primary,
           );
 
-    return _Chip(icon: icon, label: _name, onTap: _showZoom);
+    return _Chip(
+      inline: widget.inline,
+      icon: icon,
+      label: _name,
+      onTap: _showZoom,
+    );
   }
 }
 
 class _LinkBlockView extends StatelessWidget {
-  const _LinkBlockView({required this.block});
+  const _LinkBlockView({required this.block, this.inline = false});
 
   final Block block;
+  final bool inline;
 
   Future<void> _open(BuildContext context) async {
     final raw = (block.data['url'] as String?) ?? block.text;
@@ -497,6 +605,7 @@ class _LinkBlockView extends StatelessWidget {
     final host = Uri.tryParse(url)?.host ?? url;
 
     return _Chip(
+      inline: inline,
       icon: const Icon(Icons.link, size: 15, color: AppTheme.sky),
       label: title.isEmpty ? host : title,
       onTap: () => _open(context),
@@ -664,9 +773,10 @@ class _VoiceBlockViewState extends State<_VoiceBlockView> {
 
 /// نشانهٔ صدا که چسبیده به متن می‌نشیند؛ لمس، صفحهٔ پخش را باز می‌کند.
 class _VoiceChip extends StatelessWidget {
-  const _VoiceChip({required this.block});
+  const _VoiceChip({required this.block, this.inline = false});
 
   final Block block;
+  final bool inline;
 
   String get _label {
     final durationMs = (block.data['durationMs'] as num?)?.toInt() ?? 0;
@@ -680,6 +790,7 @@ class _VoiceChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return _Chip(
+      inline: inline,
       icon: const Icon(Icons.mic_none, size: 15, color: AppTheme.primary),
       label: _label,
       onTap: () => showMediaZoom(context, _VoiceBlockView(block: block)),
@@ -687,6 +798,130 @@ class _VoiceChip extends StatelessWidget {
         Icons.play_arrow,
         size: 13,
         color: Color(0xFFB4B0A6),
+      ),
+    );
+  }
+}
+
+/// چیپ کوچک هر نوع مدیا برای نشستن کنار متن.
+class InlineMediaChip extends StatelessWidget {
+  const InlineMediaChip({
+    super.key,
+    required this.block,
+    this.onChanged,
+    this.onLongPress,
+  });
+
+  final Block block;
+  final ValueChanged<Map<String, dynamic>>? onChanged;
+  final VoidCallback? onLongPress;
+
+  @override
+  Widget build(BuildContext context) {
+    final Widget child;
+    switch (block.kind) {
+      case BlockKind.voice:
+        child = _VoiceChip(block: block, inline: true);
+        break;
+      case BlockKind.file:
+        child = _FileBlockView(block: block, inline: true);
+        break;
+      case BlockKind.link:
+        child = _LinkBlockView(block: block, inline: true);
+        break;
+      case BlockKind.sheet:
+        child = _SheetChip(block: block, onChanged: onChanged);
+        break;
+      case BlockKind.sketch:
+        child = _SketchChip(block: block, onChanged: onChanged);
+        break;
+      default:
+        child = const SizedBox.shrink();
+    }
+    return GestureDetector(onLongPress: onLongPress, child: child);
+  }
+}
+
+/// چیپ جدول؛ لمس، ویرایشگر تمام‌صفحهٔ شیت را باز می‌کند.
+class _SheetChip extends StatelessWidget {
+  const _SheetChip({required this.block, this.onChanged});
+
+  final Block block;
+  final ValueChanged<Map<String, dynamic>>? onChanged;
+
+  String get _label {
+    final raw = block.data['rows'];
+    if (raw is List && raw.isNotEmpty && raw.first is List) {
+      final rows = raw.length;
+      final cols = (raw.first as List).length;
+      return 'جدول ${DualDate.persianDigits('$rows×$cols')}';
+    }
+    return 'جدول';
+  }
+
+  Future<void> _open(BuildContext context) async {
+    final change = onChanged;
+    if (change == null) return;
+    final result = await Navigator.of(context).push<Map<String, dynamic>>(
+      MaterialPageRoute<Map<String, dynamic>>(
+        builder: (_) => _SheetFullScreen(data: block.data),
+      ),
+    );
+    if (result != null) change(result);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return _Chip(
+      inline: true,
+      icon: const Icon(Icons.grid_on, size: 13, color: AppTheme.primary),
+      label: _label,
+      onTap: onChanged == null ? null : () => _open(context),
+    );
+  }
+}
+
+class _SheetFullScreen extends StatefulWidget {
+  const _SheetFullScreen({required this.data});
+
+  final Map<String, dynamic> data;
+
+  @override
+  State<_SheetFullScreen> createState() => _SheetFullScreenState();
+}
+
+class _SheetFullScreenState extends State<_SheetFullScreen> {
+  late Map<String, dynamic> _data = Map<String, dynamic>.from(widget.data);
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope<Map<String, dynamic>>(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, result) {
+        if (didPop) return;
+        Navigator.of(context).pop(_data);
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          title: const Text(
+            'جدول',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(_data),
+              child: const Text('تمام'),
+            ),
+            const SizedBox(width: 4),
+          ],
+        ),
+        body: SingleChildScrollView(
+          padding: const EdgeInsets.all(16),
+          child: SheetEditor(
+            data: _data,
+            onChanged: (value) => _data = value,
+          ),
+        ),
       ),
     );
   }

@@ -261,6 +261,83 @@ class _SketchCanvasState extends State<SketchCanvas> {
   }
 }
 
+/// تصویر کوچک طرح برای چیپ کنار متن؛ نقاط را در کادر کوچک جا می‌دهد.
+class SketchThumbnail extends StatelessWidget {
+  const SketchThumbnail({
+    super.key,
+    required this.strokes,
+    this.width = 26,
+    this.height = 16,
+  });
+
+  final List<SketchStroke> strokes;
+  final double width;
+  final double height;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: width,
+      height: height,
+      child: CustomPaint(painter: _SketchThumbPainter(strokes)),
+    );
+  }
+}
+
+class _SketchThumbPainter extends CustomPainter {
+  const _SketchThumbPainter(this.strokes);
+
+  final List<SketchStroke> strokes;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    var minX = double.infinity, minY = double.infinity;
+    var maxX = -double.infinity, maxY = -double.infinity;
+    for (final stroke in strokes) {
+      for (var i = 0; i + 1 < stroke.points.length; i += 2) {
+        final x = stroke.points[i];
+        final y = stroke.points[i + 1];
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+    if (!minX.isFinite || !minY.isFinite) return;
+
+    final w = (maxX - minX).clamp(1.0, double.infinity);
+    final h = (maxY - minY).clamp(1.0, double.infinity);
+    final scale = [
+      (size.width - 2) / w,
+      (size.height - 2) / h,
+    ].reduce((a, b) => a < b ? a : b);
+    final dx = (size.width - w * scale) / 2 - minX * scale;
+    final dy = (size.height - h * scale) / 2 - minY * scale;
+
+    canvas.save();
+    canvas.translate(dx, dy);
+    canvas.scale(scale);
+    for (final stroke in strokes) {
+      if (stroke.points.length < 4) continue;
+      final paint = Paint()
+        ..color = Color(stroke.color)
+        ..strokeWidth = (stroke.width / scale).clamp(0.5, 6.0)
+        ..strokeCap = StrokeCap.round
+        ..style = PaintingStyle.stroke;
+      final path = Path()
+        ..moveTo(stroke.points[0], stroke.points[1]);
+      for (var i = 2; i + 1 < stroke.points.length; i += 2) {
+        path.lineTo(stroke.points[i], stroke.points[i + 1]);
+      }
+      canvas.drawPath(path, paint);
+    }
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_SketchThumbPainter oldDelegate) => true;
+}
+
 class _SketchPainter extends CustomPainter {
   const _SketchPainter({required this.strokes});
 

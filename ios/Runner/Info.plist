@@ -7,7 +7,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>آرشیو من</string>
+	<string>My Archive</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>برای ثبت دستور صوتی به میکروفون نیاز است.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>

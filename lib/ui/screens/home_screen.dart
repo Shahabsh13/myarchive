@@ -13,30 +13,67 @@ import 'item_editor_screen.dart';
 import 'search_screen.dart';
 
 /// تب خانه: تاریخ دوگانه، جستجو، سنجاق‌شده‌ها، کارهای امروز و دسترسی اخیر.
-class HomeScreen extends StatelessWidget {
+class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  late Future<List<Item>> _pinned;
+  late Future<List<Task>> _overdue;
+  late Future<List<Task>> _today;
+  late Future<List<Item>> _recent;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+    AppEvents.revision.addListener(_onRevision);
+  }
+
+  @override
+  void dispose() {
+    AppEvents.revision.removeListener(_onRevision);
+    super.dispose();
+  }
+
+  /// فقط وقتی داده واقعاً عوض شد دوباره از دیتابیس می‌خوانیم؛ نه با هر
+  /// بازسازی صفحه.
+  void _load() {
+    _pinned = Services.items.pinned();
+    _overdue = Services.tasks.overdue();
+    _today = Services.tasks.today();
+    _recent = Services.items.recent(limit: 12);
+  }
+
+  void _onRevision() {
+    if (!mounted) return;
+    setState(_load);
+  }
+
+  Future<void> _refresh() async {
+    setState(_load);
+    await Future.wait([_pinned, _overdue, _today, _recent]);
+  }
 
   @override
   Widget build(BuildContext context) {
     return SafeArea(
-      child: ValueListenableBuilder<int>(
-        valueListenable: AppEvents.revision,
-        builder: (context, _, __) {
-          return RefreshIndicator(
-            onRefresh: () async => AppEvents.bump(),
-            child: CustomScrollView(
-              physics: const AlwaysScrollableScrollPhysics(),
-              slivers: [
-                SliverToBoxAdapter(child: _header(context)),
-                SliverToBoxAdapter(child: _PinnedSection()),
-                SliverToBoxAdapter(child: _OverdueSection()),
-                SliverToBoxAdapter(child: _TodaySection()),
-                SliverToBoxAdapter(child: _RecentSection()),
-                const SliverToBoxAdapter(child: SizedBox(height: 90)),
-              ],
-            ),
-          );
-        },
+      child: RefreshIndicator(
+        onRefresh: _refresh,
+        child: CustomScrollView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          slivers: [
+            SliverToBoxAdapter(child: _header(context)),
+            SliverToBoxAdapter(child: _PinnedSection(future: _pinned)),
+            SliverToBoxAdapter(child: _OverdueSection(future: _overdue)),
+            SliverToBoxAdapter(child: _TodaySection(future: _today)),
+            SliverToBoxAdapter(child: _RecentSection(future: _recent)),
+            const SliverToBoxAdapter(child: SizedBox(height: 90)),
+          ],
+        ),
       ),
     );
   }
@@ -75,12 +112,14 @@ class HomeScreen extends StatelessWidget {
 }
 
 class _PinnedSection extends StatelessWidget {
-  const _PinnedSection();
+  const _PinnedSection({required this.future});
+
+  final Future<List<Item>> future;
 
   @override
   Widget build(BuildContext context) {
     return FutureBuilder<List<Item>>(
-      future: Services.items.pinned(),
+      future: future,
       builder: (context, snapshot) {
         final items = snapshot.data ?? const <Item>[];
         return Column(
@@ -139,12 +178,14 @@ Future<void> _snooze(Task task) async {
 }
 
 class _OverdueSection extends StatelessWidget {
-  const _OverdueSection();
+  const _OverdueSection({required this.future});
+
+  final Future<List<Task>> future;
 
   @override
   Widget build(BuildContext context) {
     return FutureBuilder<List<Task>>(
-      future: Services.tasks.overdue(),
+      future: future,
       builder: (context, snapshot) {
         final tasks = snapshot.data ?? const <Task>[];
         if (tasks.isEmpty) return const SizedBox.shrink();
@@ -196,12 +237,14 @@ class _OverdueSection extends StatelessWidget {
 }
 
 class _TodaySection extends StatelessWidget {
-  const _TodaySection();
+  const _TodaySection({required this.future});
+
+  final Future<List<Task>> future;
 
   @override
   Widget build(BuildContext context) {
     return FutureBuilder<List<Task>>(
-      future: Services.tasks.today(),
+      future: future,
       builder: (context, snapshot) {
         final tasks = snapshot.data ?? const <Task>[];
         return Column(
@@ -258,12 +301,14 @@ class _TodaySection extends StatelessWidget {
 }
 
 class _RecentSection extends StatelessWidget {
-  const _RecentSection();
+  const _RecentSection({required this.future});
+
+  final Future<List<Item>> future;
 
   @override
   Widget build(BuildContext context) {
     return FutureBuilder<List<Item>>(
-      future: Services.items.recent(limit: 12),
+      future: future,
       builder: (context, snapshot) {
         final items = snapshot.data ?? const <Item>[];
         return Column(

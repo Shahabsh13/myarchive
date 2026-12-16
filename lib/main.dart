@@ -1,16 +1,28 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite_ffi/sqflite_ffi.dart';
 
 import 'app.dart';
 import 'core/services.dart';
+import 'core/theme.dart';
 import 'services/notification_service.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // دکمه‌های پایین گوشی روی زمینهٔ روشن تیره دیده شوند.
+  SystemChrome.setSystemUIOverlayStyle(
+    const SystemUiOverlayStyle(
+      statusBarColor: Colors.transparent,
+      statusBarIconBrightness: Brightness.dark,
+      systemNavigationBarColor: AppTheme.cream,
+      systemNavigationBarDividerColor: Colors.transparent,
+      systemNavigationBarIconBrightness: Brightness.dark,
+    ),
+  );
   try {
     // SQLite همراهِ اپ با FTS5 کامل. مسیر پیش‌فرض FFI روی اندروید و iOS
     // قابل نوشتن نیست، پس پوشهٔ برنامه را می‌دهیم.
