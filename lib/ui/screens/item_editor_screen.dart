@@ -1,8 +1,9 @@
 import 'dart:async';
 
 import 'package:file_picker/file_picker.dart';
-import 'package:record/record.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_quill/flutter_quill.dart' hide Block;
+import 'package:record/record.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../../core/dates.dart';
@@ -14,6 +15,7 @@ import '../../data/models/block.dart';
 import '../../data/models/item.dart';
 import '../../data/models/task.dart';
 import '../widgets/blocks/block_views.dart';
+import '../widgets/blocks/quill_blocks.dart';
 import '../widgets/common.dart';
 
 Future<void> openItemEditor(
@@ -29,7 +31,8 @@ Future<void> openItemEditor(
   );
 }
 
-/// ویرایشگر سند پویا: متن، تسک، پیوست، شیت، ویس و طرح.
+/// ویرایشگر سند: یک متن پیوسته با چیپ مدیای درون‌خطی (ویس، فایل، لینک،
+/// شیت و طرح) و خط‌های چک‌لیست.
 class ItemEditorScreen extends StatefulWidget {
   const ItemEditorScreen({super.key, required this.item, this.focusBlockId});
 
@@ -47,27 +50,20 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       TextEditingController(text: widget.item.title);
   late Item _item = widget.item;
 
-  final List<Block> _blocks = [];
-  final Map<String, TextEditingController> _controllers = {};
-  final Map<String, Task> _tasks = {};
+  QuillController? _quill;
+  final FocusNode _editorFocus = FocusNode();
+  final ScrollController _scroll = ScrollController();
+  StreamSubscription<DocChange>? _docSub;
+
+  /// آخرین بلوک‌های ذخیره‌شده؛ برای نگه داشتن شناسه‌ها هنگام ذخیرهٔ بعدی.
+  List<Block> _oldBlocks = <Block>[];
+  Map<String, Task> _tasks = <String, Task>{};
 
   bool _loading = true;
   bool _saving = false;
   bool _pinned = false;
 
-  final Map<String, GlobalKey> _blockKeys = {};
-  final Map<String, FocusNode> _focusNodes = {};
-  String? _activeId;
-  String? _highlightedId;
-  bool _focusHandled = false;
-
-  /// تاریخچهٔ تغییرات همین سند؛ فقط تا بسته شدن ویرایشگر می‌ماند.
-  static const int _historyLimit = 50;
-  final List<_EditorSnapshot> _undoStack = [];
-  final List<_EditorSnapshot> _redoStack = [];
-  DateTime _lastCoalesce = DateTime.fromMillisecondsSinceEpoch(0);
-
-  /// ذخیرهٔ خودکار بعد از توقف تایپ؛ تا هر حرف یک بار به دیتابیس نزند.
+  /// ذخیرهٔ خودکار بعد از توقف تایپ.
   Timer? _saveTimer;
   bool _saveQueued = false;
 
@@ -81,170 +77,33 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
   @override
   void dispose() {
     _saveTimer?.cancel();
+    _docSub?.cancel();
     _title.dispose();
-    for (final controller in _controllers.values) {
-      controller.dispose();
-    }
-    for (final node in _focusNodes.values) {
-      node.dispose();
-    }
+    _quill?.dispose();
+    _editorFocus.dispose();
+    _scroll.dispose();
     super.dispose();
-  }
-
-  FocusNode _focusFor(Block block) {
-    return _focusNodes.putIfAbsent(block.id, () {
-      final node = FocusNode();
-      node.addListener(() {
-        if (!mounted) return;
-        if (node.hasFocus) {
-          if (_activeId != block.id) setState(() => _activeId = block.id);
-        } else {
-          // از حالت تایپ خارج شد؛ چیپ‌ها دوباره کنار متن می‌آیند.
-          setState(() {});
-        }
-      });
-      return node;
-    });
   }
 
   Future<void> _load() async {
     final blocks = await Services.items.blocksOf(_item.id);
     final tasks = await Services.tasks.byItem(_item.id);
     if (!mounted) return;
+    final taskMap = <String, Task>{};
+    for (final task in tasks) {
+      if (task.blockId != null) taskMap[task.blockId!] = task;
+    }
+    final doc = documentFromBlocks(blocks, tasks: taskMap);
+    final controller = QuillController(
+      document: doc,
+      selection: const TextSelection.collapsed(offset: 0),
+    );
+    _docSub = controller.changes.listen((_) => _scheduleSave());
     setState(() {
-      _blocks
-        ..clear()
-        ..addAll(blocks);
-      _tasks.clear();
-      for (final task in tasks) {
-        if (task.blockId != null) _tasks[task.blockId!] = task;
-      }
+      _oldBlocks = blocks;
+      _tasks = taskMap;
+      _quill = controller;
       _loading = false;
-    });
-    _focusIfNeeded();
-  }
-
-  TextEditingController _controllerFor(Block block) {
-    return _controllers.putIfAbsent(
-      block.id,
-      () => TextEditingController(text: block.text),
-    );
-  }
-
-  void _updateBlock(
-    String id,
-    Block Function(Block) update, {
-    bool coalesce = false,
-    bool record = true,
-    bool silent = false,
-  }) {
-    final index = _blocks.indexWhere((b) => b.id == id);
-    if (index == -1) return;
-    final pushed = record ? _pushHistory(coalesce: coalesce) : false;
-    // در تایپ پیوسته فقط مدل عوض می‌شود؛ صفحه نه. متن را خود TextField نشان
-    // می‌دهد و بازسازی کل لیست در هر حرف باعث کندی می‌شد.
-    if (silent && !pushed) {
-      _blocks[index] = update(_blocks[index]);
-      return;
-    }
-    setState(() => _blocks[index] = update(_blocks[index]));
-  }
-
-  /// ذخیرهٔ وضعیت فعلی برای «واپس».
-  ///
-  /// برای تایپ پیوسته، فقط اولین تغییر در هر بازهٔ کوتاه ثبت می‌شود تا
-  /// تاریخچه با هر حرف پر نشود.
-  bool _pushHistory({bool coalesce = false}) {
-    final now = DateTime.now();
-    if (coalesce &&
-        now.difference(_lastCoalesce).inMilliseconds < 900) {
-      _lastCoalesce = now;
-      return false;
-    }
-    _lastCoalesce = now;
-    _undoStack.add(
-      _EditorSnapshot(List<Block>.of(_blocks), Map<String, Task>.of(_tasks)),
-    );
-    if (_undoStack.length > _historyLimit) _undoStack.removeAt(0);
-    _redoStack.clear();
-    return true;
-  }
-
-  Future<void> _undo() async {
-    if (_undoStack.isEmpty || _saving) return;
-    final current = _EditorSnapshot(
-      List<Block>.of(_blocks),
-      Map<String, Task>.of(_tasks),
-    );
-    final previous = _undoStack.removeLast();
-    _redoStack.add(current);
-    await _restoreSnapshot(previous);
-  }
-
-  Future<void> _redo() async {
-    if (_redoStack.isEmpty || _saving) return;
-    final current = _EditorSnapshot(
-      List<Block>.of(_blocks),
-      Map<String, Task>.of(_tasks),
-    );
-    final next = _redoStack.removeLast();
-    _undoStack.add(current);
-    await _restoreSnapshot(next);
-  }
-
-  Future<void> _restoreSnapshot(_EditorSnapshot snapshot) async {
-    _lastCoalesce = DateTime.fromMillisecondsSinceEpoch(0);
-
-    for (final id in _controllers.keys.toList()) {
-      if (snapshot.blocks.any((b) => b.id == id)) continue;
-      _controllers.remove(id)?.dispose();
-      _blockKeys.remove(id);
-    }
-    for (final block in snapshot.blocks) {
-      final controller = _controllers.putIfAbsent(
-        block.id,
-        () => TextEditingController(text: block.text),
-      );
-      if (controller.text != block.text) controller.text = block.text;
-    }
-
-    setState(() {
-      _blocks
-        ..clear()
-        ..addAll(snapshot.blocks);
-      _tasks
-        ..clear()
-        ..addAll(snapshot.tasks);
-    });
-    await _save();
-  }
-
-  GlobalKey _keyFor(String blockId) =>
-      _blockKeys.putIfAbsent(blockId, () => GlobalKey());
-
-  /// بلوکی که از آن به این سند آمده‌ایم را پیدا، نمایش و چند لحظه برجسته می‌کند.
-  void _focusIfNeeded() {
-    final id = widget.focusBlockId;
-    if (_focusHandled || id == null) return;
-    if (!_blocks.any((b) => b.id == id)) return;
-    _focusHandled = true;
-
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      final target = _blockKeys[id]?.currentContext;
-      if (target != null) {
-        Scrollable.ensureVisible(
-          target,
-          alignment: 0.15,
-          duration: const Duration(milliseconds: 350),
-          curve: Curves.easeOutCubic,
-        );
-      }
-      if (!mounted) return;
-      setState(() => _highlightedId = id);
-      Timer(const Duration(seconds: 2), () {
-        if (!mounted || _highlightedId != id) return;
-        setState(() => _highlightedId = null);
-      });
     });
   }
 
@@ -254,7 +113,8 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
   }
 
   Future<void> _save() async {
-    if (_loading) return;
+    final quill = _quill;
+    if (_loading || quill == null) return;
     if (_saving) {
       _saveQueued = true;
       return;
@@ -262,40 +122,57 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     _saveTimer?.cancel();
     setState(() => _saving = true);
 
+    final blocks = blocksFromDocument(
+      quill.document,
+      itemId: _item.id,
+      old: _oldBlocks,
+    );
     final saved = await Services.items.save(
       item: _item.copyWith(title: _title.text.trim()),
-      blocks: _blocks,
+      blocks: blocks,
     );
 
-    // بعد از ذخیره، شناسهٔ تسک‌های تازه در بلوک‌ها نوشته شده است. فقط همان
-    // شناسه را برمی‌داریم تا متنی که هم‌زمان تایپ شده از دست نرود.
-    final savedBlocks = await Services.items.blocksOf(_item.id);
-    final tasks = await Services.tasks.byItem(_item.id);
-    final taskIdById = <String, Object?>{};
-    for (final b in savedBlocks) {
-      final taskId = b.data['taskId'];
-      if (taskId != null) taskIdById[b.id] = taskId;
+    var savedBlocks = await Services.items.blocksOf(_item.id);
+    var tasks = await Services.tasks.byItem(_item.id);
+
+    // تیک خط‌های چک‌لیست با تسک‌های دیتابیس هم‌گام شود.
+    final states = taskLineStates(quill.document);
+    final taskBlocks = savedBlocks
+        .where((b) => b.kind == BlockKind.task)
+        .toList();
+    var toggled = false;
+    for (var i = 0; i < taskBlocks.length && i < states.length; i++) {
+      final taskId = taskBlocks[i].data['taskId'] as String?;
+      if (taskId == null) continue;
+      Task? task;
+      for (final t in tasks) {
+        if (t.id == taskId) {
+          task = t;
+          break;
+        }
+      }
+      if (task == null || task.done == states[i]) continue;
+      await Services.tasks.toggle(task.id);
+      toggled = true;
+    }
+    if (toggled) {
+      savedBlocks = await Services.items.blocksOf(_item.id);
+      tasks = await Services.tasks.byItem(_item.id);
+    }
+
+    final taskMap = <String, Task>{};
+    for (final task in tasks) {
+      if (task.blockId != null) taskMap[task.blockId!] = task;
     }
 
     if (!mounted) return;
     setState(() {
       _item = saved;
-      for (var i = 0; i < _blocks.length; i++) {
-        final taskId = taskIdById[_blocks[i].id];
-        if (taskId != null && _blocks[i].data['taskId'] != taskId) {
-          _blocks[i] = _blocks[i].copyWith(
-            data: {..._blocks[i].data, 'taskId': taskId},
-          );
-        }
-      }
-      _tasks.clear();
-      for (final task in tasks) {
-        if (task.blockId != null) _tasks[task.blockId!] = task;
-      }
+      _oldBlocks = savedBlocks;
+      _tasks = taskMap;
       _saving = false;
     });
 
-    // هر تسکی که ساعت یادآور دارد و هنوز آلارم ندارد، آلارم محلی می‌گیرد.
     for (final task in tasks) {
       if (task.remindAt != null && !task.done) {
         await Services.notifications.scheduleTask(task);
@@ -314,21 +191,74 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     if (mounted) Navigator.of(context).pop();
   }
 
+  // ---------------------------------------------------------------------------
+  // درج در متن
+
+  /// جای مکان‌نما؛ اگر انتخاب باز باشد انتهای انتخاب.
+  int get _cursorIndex {
+    final quill = _quill!;
+    final docLen = quill.document.length;
+    final selection = quill.selection;
+    if (selection.isValid) {
+      return selection.end.clamp(0, docLen - 1);
+    }
+    return docLen - 1;
+  }
+
+  void _insertNewLine() {
+    final quill = _quill!;
+    final index = _cursorIndex;
+    quill.replaceText(
+      index,
+      0,
+      '\n',
+      TextSelection.collapsed(offset: index + 1),
+    );
+    _editorFocus.requestFocus();
+    _scheduleSave();
+  }
+
+  void _insertTask() {
+    final quill = _quill!;
+    final index = _cursorIndex;
+    quill.replaceText(
+      index,
+      0,
+      '\n',
+      TextSelection.collapsed(offset: index + 1),
+    );
+    quill.formatSelection(Attribute.unchecked);
+    _editorFocus.requestFocus();
+    _scheduleSave();
+  }
+
+  /// مدیا را در جای مکان‌نما، وسط متن می‌گذارد.
+  void _insertMedia(Block media) {
+    final quill = _quill!;
+    final index = _cursorIndex;
+    quill.replaceText(
+      index,
+      0,
+      encodeMediaBlock(media),
+      TextSelection.collapsed(offset: index + 1),
+    );
+    _scheduleSave();
+  }
+
   Block _newBlock(BlockKind kind, {Map<String, dynamic> data = const {}}) {
     final now = DateTime.now();
     return Block(
       id: newId(),
       itemId: _item.id,
       kind: kind,
-      position: _blocks.length,
+      position: 0,
       data: data,
       createdAt: now,
       updatedAt: now,
     );
   }
 
-  void _addBlock(BlockKind kind) {
-    _pushHistory();
+  Future<void> _addMedia(BlockKind kind) async {
     final Block block;
     if (kind == BlockKind.sheet) {
       block = _newBlock(
@@ -347,75 +277,8 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     } else {
       block = _newBlock(kind);
     }
-    if (_isMedia(kind)) {
-      setState(() => _insertMedia(block));
-    } else {
-      setState(() {
-        _insertNearActive(block);
-        _activeId = block.id;
-      });
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _focusFor(block).requestFocus();
-      });
-    }
-    _scheduleSave();
-  }
-
-  /// مدیا را وسط متنِ در حال تایپ، در جای مکان‌نما می‌گذارد.
-  ///
-  /// متن از همان‌جا دو تکه می‌شود: تکهٔ قبل می‌ماند، چیپ می‌آید، و تکهٔ بعد
-  /// به‌عنوان ادامهٔ همان پاراگراف ثبت می‌شود تا چیپ وسط جمله بنشیند.
-  void _insertMedia(Block media) {
-    final activeId = _activeId;
-    final activeIndex = activeId == null
-        ? -1
-        : _blocks.indexWhere((b) => b.id == activeId);
-    if (activeIndex == -1 || _blocks[activeIndex].kind != BlockKind.text) {
-      _insertNearActive(media);
-      _activeId = media.id;
-      return;
-    }
-    final lead = _blocks[activeIndex];
-    final controller = _controllers[lead.id];
-    final text = controller?.text ?? lead.text;
-    final selection = controller?.selection;
-    final offset = selection != null && selection.isValid
-        ? selection.start.clamp(0, text.length)
-        : text.length;
-    final before = text.substring(0, offset);
-    final after = text.substring(offset);
-    _blocks[activeIndex] = lead.copyWith(text: before);
-    if (controller != null && controller.text != before) {
-      controller.value = TextEditingValue(
-        text: before,
-        selection: TextSelection.collapsed(offset: before.length),
-      );
-    }
-    _blocks.insert(activeIndex + 1, media);
-    if (after.isNotEmpty) {
-      final cont =
-          _newBlock(BlockKind.text, data: const {'cont': true}).copyWith(
-        text: after,
-      );
-      _controllers[cont.id] = TextEditingController(text: after);
-      _blocks.insert(activeIndex + 2, cont);
-    }
-    _activeId = media.id;
-    // کیبورد بسته شود تا چیپ همان لحظه وسط متن دیده شود.
-    FocusManager.instance.primaryFocus?.unfocus();
-  }
-
-  /// بلوک تازه را درست بعد از بلوکی می‌گذارد که در آن هستی.
-  ///
-  /// این طور ویس یا فایل زیر همان متن می‌آید، نه در انتهای سند.
-  void _insertNearActive(Block block) {
-    final active = _activeId;
-    var index = _blocks.length;
-    if (active != null) {
-      final position = _blocks.indexWhere((b) => b.id == active);
-      if (position != -1) index = position + 1;
-    }
-    _blocks.insert(index, block);
+    _insertMedia(block);
+    await _save();
   }
 
   Future<void> _addFileBlock() async {
@@ -430,27 +293,22 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       itemId: _item.id,
     );
     final record = added.file;
-
     if (!mounted) return;
-    _pushHistory();
-    setState(() {
-      _insertMedia(
-        _newBlock(
-          BlockKind.file,
-          data: {
-            'fileId': record.id,
-            'name': record.originalName,
-            'ext': record.ext,
-            'size': record.size,
-          },
-        ),
-      );
-    });
-
+    _insertMedia(
+      _newBlock(
+        BlockKind.file,
+        data: {
+          'fileId': record.id,
+          'name': record.originalName,
+          'ext': record.ext,
+          'size': record.size,
+        },
+      ),
+    );
     await _save();
   }
 
-  /// یک نشانی اینترنتی را به‌عنوان کارت لینک درج می‌کند.
+  /// یک نشانی اینترنتی را به‌عنوان چیپ لینک درج می‌کند.
   Future<void> _addLinkBlock() async {
     final controller = TextEditingController();
     final input = await showDialog<String>(
@@ -492,15 +350,12 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       return;
     }
 
-    _pushHistory();
-    setState(() {
-      _insertMedia(
-        _newBlock(
-          BlockKind.link,
-          data: {'url': uri.toString(), 'title': uri.host},
-        ).copyWith(text: uri.toString()),
-      );
-    });
+    _insertMedia(
+      _newBlock(
+        BlockKind.link,
+        data: {'url': uri.toString(), 'title': uri.host},
+      ).copyWith(text: uri.toString()),
+    );
     await _save();
   }
 
@@ -509,29 +364,169 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       ({String path, int durationMs, List<double> levels})
     >(context, (_) => const _VoiceRecordSheet(), rounded: false);
     if (result == null) return;
-
-    _pushHistory();
-    setState(() {
-      _insertMedia(
-        _newBlock(
-          BlockKind.voice,
-          data: {
-            'path': result.path,
-            'durationMs': result.durationMs,
-            'levels': result.levels,
-          },
-        ),
-      );
-    });
+    _insertMedia(
+      _newBlock(
+        BlockKind.voice,
+        data: {
+          'path': result.path,
+          'durationMs': result.durationMs,
+          'levels': result.levels,
+        },
+      ),
+    );
     await _save();
   }
 
-  Future<void> _pickDue(Block block) async {
+  // ---------------------------------------------------------------------------
+  // ویرایش و حذف چیپ‌ها
+
+  /// جایگاه embed با شناسهٔ بلوک در سند.
+  int? _embedIndex(String blockId) {
+    final quill = _quill;
+    if (quill == null) return null;
+    var index = 0;
+    for (final op in quill.document.toDelta().toList()) {
+      final data = op.data;
+      if (data is String) {
+        index += data.length;
+        continue;
+      }
+      Embeddable? embed;
+      if (data is Embeddable) {
+        embed = data;
+      } else if (data is Map) {
+        embed = Embeddable.fromJson(Map<String, dynamic>.from(data));
+      }
+      if (embed != null && embed.type == kMediaEmbedType) {
+        final block = decodeMediaEmbed(embed.data, itemId: _item.id);
+        if (block != null && block.id == blockId) return index;
+      }
+      index += 1;
+    }
+    return null;
+  }
+
+  Block? _mediaBlock(String blockId) {
+    final quill = _quill;
+    if (quill == null) return null;
+    for (final op in quill.document.toDelta().toList()) {
+      final data = op.data;
+      Embeddable? embed;
+      if (data is Embeddable) {
+        embed = data;
+      } else if (data is Map) {
+        embed = Embeddable.fromJson(Map<String, dynamic>.from(data));
+      }
+      if (embed == null || embed.type != kMediaEmbedType) continue;
+      final block = decodeMediaEmbed(embed.data, itemId: _item.id);
+      if (block != null && block.id == blockId) return block;
+    }
+    return null;
+  }
+
+  void _updateMediaData(String blockId, Map<String, dynamic> data) {
+    final quill = _quill;
+    final index = _embedIndex(blockId);
+    final block = _mediaBlock(blockId);
+    if (quill == null || index == null || block == null) return;
+    final updated = block.copyWith(data: data);
+    quill.replaceText(index, 1, encodeMediaBlock(updated), null);
+    _scheduleSave();
+  }
+
+  void _deleteMedia(String blockId) {
+    final quill = _quill;
+    final index = _embedIndex(blockId);
+    if (quill == null || index == null) return;
+    quill.replaceText(index, 1, '', null);
+    _scheduleSave();
+  }
+
+  /// منوی کوتاه هر چیپ: حذف.
+  Future<void> _showMediaMenu(String blockId) async {
+    await showSoftSheet<void>(
+      context,
+      (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.delete_outline),
+              title: const Text('حذف'),
+              onTap: () {
+                Navigator.pop(sheetContext);
+                _deleteMedia(blockId);
+              },
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // یادآور تسک
+
+  /// شمارهٔ خط تسک در زیر مکان‌نما؛ اگر روی خط تسک نباشد null.
+  int? _taskOrdinalAtCursor() {
+    final quill = _quill;
+    if (quill == null) return null;
+    final offset = _cursorIndex;
+    var newlinesBefore = 0;
+    var pos = 0;
+    for (final op in quill.document.toDelta().toList()) {
+      final data = op.data;
+      if (data is String) {
+        for (var i = 0; i < data.length; i++) {
+          if (pos + i >= offset) break;
+          if (data[i] == '\n') newlinesBefore++;
+        }
+        pos += data.length;
+      } else {
+        pos += 1;
+      }
+    }
+    final cursorLine = newlinesBefore;
+    var line = 0;
+    var ordinal = 0;
+    for (final op in quill.document.toDelta().toList()) {
+      final data = op.data;
+      if (data is! String) continue;
+      final list = op.attributes?['list'];
+      final isTask = list == 'unchecked' || list == 'checked';
+      for (var i = 0; i < data.length; i++) {
+        if (data[i] != '\n') continue;
+        if (isTask) {
+          if (line == cursorLine) return ordinal;
+          ordinal++;
+        }
+        line++;
+      }
+    }
+    return null;
+  }
+
+  Future<void> _pickReminderForCurrentTask() async {
+    if (_taskOrdinalAtCursor() == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('مکان‌نما را روی یک خط تسک بگذار')),
+      );
+      return;
+    }
+    // اول ذخیره تا تسک در دیتابیس ساخته شود.
+    await _save();
+    if (!mounted) return;
+    final ordinal = _taskOrdinalAtCursor();
+    final taskBlocks = _oldBlocks
+        .where((b) => b.kind == BlockKind.task)
+        .toList();
+    if (ordinal == null || ordinal >= taskBlocks.length) return;
+    final block = taskBlocks[ordinal];
+
     final current = DualDate.fromMs(block.data['dueAt'] as int?);
     final now = DateTime.now();
     final existing = _tasks[block.id];
-    var repeatRule =
-        existing?.repeatRule ?? (block.data['repeat'] as String? ?? '');
 
     final date = await showDatePicker(
       context: context,
@@ -557,9 +552,10 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       time?.minute ?? 0,
     );
 
-    final chosen = await _pickRepeat(repeatRule);
-    if (chosen == null || !mounted) return;
-    repeatRule = chosen;
+    final repeatRule = await _pickRepeat(
+      existing?.repeatRule ?? (block.data['repeat'] as String? ?? ''),
+    );
+    if (repeatRule == null || !mounted) return;
 
     if (existing != null) {
       await Services.tasks.reschedule(existing.id, due, remindAt: due);
@@ -570,22 +566,22 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       }
     }
 
-    _updateBlock(
-      block.id,
-      (b) => b.copyWith(
+    final index = _oldBlocks.indexWhere((b) => b.id == block.id);
+    if (index != -1) {
+      _oldBlocks[index] = _oldBlocks[index].copyWith(
         data: {
-          ...b.data,
+          ..._oldBlocks[index].data,
           'dueAt': DualDate.toMs(due),
           'remindAt': DualDate.toMs(due),
           'repeat': repeatRule,
         },
-      ),
-      record: false,
-    );
+      );
+    }
+    await _save();
   }
 
   /// انتخاب قاعدهٔ تکرار در یک شیت کوچک. `null` یعنی کاربر رد کرد.
-  Future<String?> _pickRepeat(String current) async {
+  Future<String?> _pickRepeat(String current) {
     return showSoftSheet<String>(
       context,
       (sheetContext) => Container(
@@ -628,35 +624,8 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     );
   }
 
-  Future<void> _toggleTask(Block block) async {
-    var task = _tasks[block.id];
-    if (task == null) {
-      // تسک هنوز در دیتابیس نیست؛ اول ذخیره تا ساخته شود.
-      await _save();
-      task = _tasks[block.id];
-      if (task == null) return;
-    }
-    final rolled = await Services.tasks.toggle(task.id);
-    if (rolled != null) {
-      // کار تکرارشونده به سررسید بعدی رفت؛ آلارم تازه لازم است.
-      await Services.notifications.scheduleTask(rolled);
-    }
-    final updated = await Services.tasks.byId(task.id);
-    if (updated != null && mounted) {
-      setState(() => _tasks[block.id] = updated);
-    }
-  }
-
-  void _deleteBlock(Block block) {
-    _pushHistory();
-    setState(() {
-      _blocks.removeWhere((b) => b.id == block.id);
-      if (_activeId == block.id) _activeId = null;
-    });
-    _controllers.remove(block.id)?.dispose();
-    _focusNodes.remove(block.id)?.dispose();
-    _blockKeys.remove(block.id);
-  }
+  // ---------------------------------------------------------------------------
+  // منوها
 
   Future<void> _togglePin() async {
     setState(() => _pinned = !_pinned);
@@ -701,16 +670,11 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     );
   }
 
-  /// عنوان و متن همهٔ بلوک‌ها به‌صورت یک متن ساده به Share Sheet می‌رود.
+  /// عنوان و متن سند به‌صورت یک متن ساده به Share Sheet می‌رود.
   Future<void> _shareItem() async {
+    final body = _quill?.document.toPlainText().trim() ?? '';
     final buffer = StringBuffer(_title.text.trim());
-    for (final block in _blocks) {
-      final text = (_controllers[block.id]?.text ?? block.text).trim();
-      if (text.isEmpty) continue;
-      buffer
-        ..write('\n\n')
-        ..write(text);
-    }
+    if (body.isNotEmpty) buffer..write('\n\n')..write(body);
     final box = context.findRenderObject() as RenderBox?;
     await Share.share(
       buffer.toString(),
@@ -750,8 +714,36 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     );
   }
 
+  // ---------------------------------------------------------------------------
+  // نمایش
+
+  DefaultStyles _quillStyles() {
+    const textStyle = TextStyle(
+      fontSize: 15.5,
+      height: 1.9,
+      color: AppTheme.ink,
+    );
+    const paragraph = DefaultTextBlockStyle(
+      textStyle,
+      HorizontalSpacing(0, 0),
+      VerticalSpacing(2, 2),
+      VerticalSpacing(0, 0),
+      null,
+    );
+    const list = DefaultListBlockStyle(
+      textStyle,
+      HorizontalSpacing(0, 0),
+      VerticalSpacing(2, 2),
+      VerticalSpacing(0, 0),
+      null,
+      null,
+    );
+    return const DefaultStyles(paragraph: paragraph, lists: list);
+  }
+
   @override
   Widget build(BuildContext context) {
+    final quill = _quill;
     return PopScope(
       canPop: false,
       onPopInvoked: (didPop) async {
@@ -766,16 +758,29 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
             style: const TextStyle(fontSize: 14),
           ),
           actions: [
-            IconButton(
-              tooltip: 'واپس',
-              onPressed: _undoStack.isEmpty ? null : _undo,
-              icon: const Icon(Icons.undo, size: 20),
-            ),
-            IconButton(
-              tooltip: 'جلو',
-              onPressed: _redoStack.isEmpty ? null : _redo,
-              icon: const Icon(Icons.redo, size: 20),
-            ),
+            if (quill != null)
+              ListenableBuilder(
+                listenable: quill,
+                builder: (context, _) => Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    IconButton(
+                      tooltip: 'واپس',
+                      onPressed: quill.document.hasUndo
+                          ? () => quill.undo()
+                          : null,
+                      icon: const Icon(Icons.undo, size: 20),
+                    ),
+                    IconButton(
+                      tooltip: 'جلو',
+                      onPressed: quill.document.hasRedo
+                          ? () => quill.redo()
+                          : null,
+                      icon: const Icon(Icons.redo, size: 20),
+                    ),
+                  ],
+                ),
+              ),
             IconButton(
               tooltip: 'سنجاق',
               onPressed: _togglePin,
@@ -792,12 +797,11 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
             const SizedBox(width: 4),
           ],
         ),
-        body: _loading
+        body: _loading || quill == null
             ? const Center(child: CircularProgressIndicator())
             : Column(
                 children: [
-                  // تمام سند روی یک صفحهٔ یکپارچه؛ عنوان، متن و مدیا
-                  // بدون کادر جدا از هم.
+                  // عنوان و متن روی یک صفحهٔ یکپارچه.
                   Expanded(
                     child: Container(
                       margin: const EdgeInsets.fromLTRB(12, 4, 12, 8),
@@ -826,9 +830,29 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                             ),
                           ),
                           Expanded(
-                            child: _blocks.isEmpty
-                                ? _emptyDocument()
-                                : _blockList(),
+                            child: QuillEditor.basic(
+                              controller: quill,
+                              focusNode: _editorFocus,
+                              scrollController: _scroll,
+                              config: QuillEditorConfig(
+                                placeholder: 'اینجا بنویس…',
+                                padding: const EdgeInsets.fromLTRB(
+                                  16,
+                                  8,
+                                  16,
+                                  24,
+                                ),
+                                checkBoxReadOnly: false,
+                                embedBuilders: [
+                                  _MediaEmbedBuilder(
+                                    itemId: _item.id,
+                                    onChanged: _updateMediaData,
+                                    onLongPress: _showMediaMenu,
+                                  ),
+                                ],
+                                customStyles: _quillStyles(),
+                              ),
+                            ),
                           ),
                         ],
                       ),
@@ -841,301 +865,22 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     );
   }
 
-  bool _isMedia(BlockKind kind) =>
-      kind == BlockKind.file ||
-      kind == BlockKind.voice ||
-      kind == BlockKind.link ||
-      kind == BlockKind.sheet ||
-      kind == BlockKind.sketch;
-
-  /// بلوک‌ها را گروه می‌کند: هر مدیا به متنِ قبل از خودش می‌چسبد و متنی
-  /// که با پرچم `cont` آمده ادامهٔ همان پاراگراف است.
-  List<List<Block>> _groups() {
-    final groups = <List<Block>>[];
-    for (final block in _blocks) {
-      if (_isMedia(block.kind) && groups.isNotEmpty) {
-        groups.last.add(block);
-      } else if (block.kind == BlockKind.text &&
-          block.data['cont'] == true &&
-          groups.isNotEmpty) {
-        groups.last.add(block);
-      } else {
-        groups.add([block]);
-      }
-    }
-    return groups;
-  }
-
-  /// جابه‌جایی گروه‌ها؛ ترتیب نهایی هنگام ذخیره ثبت می‌شود.
-  void _moveGroup(int oldIndex, int newIndex) {
-    final groups = _groups();
-    if (newIndex > oldIndex) newIndex -= 1;
-    if (oldIndex < 0 || oldIndex >= groups.length) return;
-    _pushHistory();
-    setState(() {
-      final moved = groups.removeAt(oldIndex);
-      groups.insert(newIndex.clamp(0, groups.length), moved);
-      _blocks
-        ..clear()
-        ..addAll(groups.expand((group) => group));
-    });
-    _scheduleSave();
-  }
-
-  Widget _blockList() {
-    final groups = _groups();
-    return ReorderableListView.builder(
-      padding: const EdgeInsets.only(bottom: 24),
-      buildDefaultDragHandles: false,
-      itemCount: groups.length,
-      onReorder: _moveGroup,
-      itemBuilder: (context, index) => _buildGroup(groups, index),
-    );
-  }
-
-  Widget _buildGroup(List<List<Block>> groups, int index) {
-    final group = groups[index];
-    final lead = group.first;
-    final hasMedia = group.any((b) => _isMedia(b.kind));
-    final isTextLike =
-        lead.kind == BlockKind.text || lead.kind == BlockKind.task;
-
-    final Widget child;
-    if (!isTextLike) {
-      // مدیای بدون متن (مثلاً اول سند).
-      child = Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-        child: Wrap(
-          spacing: 6,
-          runSpacing: 4,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [for (final block in group) _inlineChip(block)],
-        ),
-      );
-    } else if (hasMedia &&
-        lead.kind == BlockKind.text &&
-        !group.any(
-          (b) => b.kind == BlockKind.text && _focusFor(b).hasFocus,
-        )) {
-      // هیچ متن این پاراگراف در حال تایپ نیست؛ متن و چیپ‌ها هم‌خط می‌شوند.
-      child = _inlineTextView(group);
-    } else {
-      final children = <Widget>[];
-      for (final block in group) {
-        if (_isMedia(block.kind)) {
-          children.add(
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
-              child: Wrap(
-                spacing: 6,
-                runSpacing: 4,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [_inlineChip(block)],
-              ),
-            ),
-          );
-          continue;
-        }
-        children.add(
-          BlockEditorTile(
-            block: block,
-            highlighted: _highlightedId == block.id,
-            selected: _activeId == block.id,
-            onSelect: () => setState(() => _activeId = block.id),
-            handle: ReorderableDragStartListener(
-              index: index,
-              child: const Icon(
-                Icons.drag_indicator,
-                size: 16,
-                color: Color(0xFFB4B0A6),
-              ),
-            ),
-            controller: _controllerFor(block),
-            focusNode: _focusFor(block),
-            task: _tasks[block.id],
-            onTextChanged: (value) {
-              _updateBlock(
-                block.id,
-                (b) => b.copyWith(text: value),
-                coalesce: true,
-                silent: true,
-              );
-              _scheduleSave();
-            },
-            onToggleTask: () => _toggleTask(block),
-            onPickDue: block.kind == BlockKind.task
-                ? () => _pickDue(block)
-                : null,
-            onDataChanged: (data) {
-              _updateBlock(
-                block.id,
-                (b) => b.copyWith(data: data),
-                coalesce: true,
-              );
-              _scheduleSave();
-            },
-            onDelete: () => _deleteBlock(block),
-          ),
-        );
-      }
-      child = Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: children,
-      );
-    }
-
-    final Widget wrapped = group.length == 1
-        ? Dismissible(
-            key: ValueKey('dismiss-${lead.id}'),
-            direction: DismissDirection.endToStart,
-            onDismissed: (_) => _deleteBlock(lead),
-            background: Container(
-              margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-              decoration: BoxDecoration(
-                color: Colors.red.withOpacity(0.08),
-                borderRadius: BorderRadius.circular(16),
-              ),
-              alignment: Alignment.centerLeft,
-              padding: const EdgeInsets.only(left: 24),
-              child: const Icon(Icons.delete_outline),
-            ),
-            child: child,
-          )
-        : child;
-
-    return Container(
-      key: ValueKey(lead.id),
-      child: KeyedSubtree(key: _keyFor(lead.id), child: wrapped),
-    );
-  }
-
-  /// کل پاراگراف در یک خط: تکه‌های متن و چیپ‌های مدیا پشت سر هم.
-  /// لمس متن، حالت تایپ را باز می‌کند.
-  Widget _inlineTextView(List<Block> group) {
-    Block? firstText;
-    for (final block in group) {
-      if (block.kind == BlockKind.text) {
-        firstText = block;
-        break;
-      }
-    }
-    final spans = <InlineSpan>[];
-    for (final block in group) {
-      if (_isMedia(block.kind)) {
-        spans.add(
-          WidgetSpan(
-            alignment: PlaceholderAlignment.middle,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 3),
-              child: _inlineChip(block),
-            ),
-          ),
-        );
-        continue;
-      }
-      final text = _controllers[block.id]?.text ?? block.text;
-      if (text.isEmpty) continue;
-      spans.add(TextSpan(text: text));
-    }
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: firstText == null ? null : () => _startEditing(firstText!),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-        child: Text.rich(
-          TextSpan(
-            style: const TextStyle(
-              fontSize: 15.5,
-              height: 1.9,
-              color: AppTheme.ink,
-            ),
-            children: spans,
-          ),
-        ),
-      ),
-    );
-  }
-
-  void _startEditing(Block block) {
-    final controller = _controllerFor(block);
-    controller.selection = TextSelection.collapsed(
-      offset: controller.text.length,
-    );
-    setState(() => _activeId = block.id);
-    _focusFor(block).requestFocus();
-  }
-
-  Widget _inlineChip(Block block) {
-    return InlineMediaChip(
-      block: block,
-      onChanged: (data) {
-        _updateBlock(block.id, (b) => b.copyWith(data: data));
-        _scheduleSave();
-      },
-      onLongPress: () => _showBlockMenu(block),
-    );
-  }
-
-  /// منوی کوتاه هر چیپ: حذف.
-  Future<void> _showBlockMenu(Block block) async {
-    await showSoftSheet<void>(
-      context,
-      (sheetContext) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.delete_outline),
-              title: const Text('حذف'),
-              onTap: () {
-                Navigator.pop(sheetContext);
-                _deleteBlock(block);
-                _scheduleSave();
-              },
-            ),
-            const SizedBox(height: 8),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _emptyDocument() {
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: () => _addBlock(BlockKind.text),
-      child: const Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.edit_note, size: 36, color: Color(0xFFB4B0A6)),
-            SizedBox(height: 8),
-            Text(
-              'اینجا بنویس…',
-              style: TextStyle(fontSize: 16, color: AppTheme.subtle),
-            ),
-            SizedBox(height: 4),
-            Text(
-              'برای شروع لمس کن',
-              style: TextStyle(fontSize: 12, color: Color(0xFFB4B0A6)),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
   Widget _toolbar() {
     final tools = <({IconData icon, String label, VoidCallback onTap})>[
       (
         icon: Icons.notes,
-        label: 'متن',
-        onTap: () => _addBlock(BlockKind.text),
+        label: 'خط تازه',
+        onTap: _insertNewLine,
       ),
       (
         icon: Icons.check_box_outlined,
         label: 'تسک',
-        onTap: () => _addBlock(BlockKind.task),
+        onTap: _insertTask,
+      ),
+      (
+        icon: Icons.alarm_add,
+        label: 'یادآور',
+        onTap: _pickReminderForCurrentTask,
       ),
       (
         icon: Icons.attach_file,
@@ -1150,7 +895,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       (
         icon: Icons.grid_on,
         label: 'شیت',
-        onTap: () => _addBlock(BlockKind.sheet),
+        onTap: () => _addMedia(BlockKind.sheet),
       ),
       (
         icon: Icons.mic_none,
@@ -1160,7 +905,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       (
         icon: Icons.gesture,
         label: 'طرح',
-        onTap: () => _addBlock(BlockKind.sketch),
+        onTap: () => _addMedia(BlockKind.sketch),
       ),
     ];
 
@@ -1194,7 +939,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                     onTap: tool.onTap,
                     child: Padding(
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
+                        horizontal: 8,
                         vertical: 10,
                       ),
                       child: Icon(tool.icon, size: 21),
@@ -1209,12 +954,41 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
   }
 }
 
-/// وضعیت بلوک‌ها و تسک‌های یک سند برای واپس/جلو.
-class _EditorSnapshot {
-  _EditorSnapshot(this.blocks, this.tasks);
+/// سازندهٔ چیپ درون‌خطی مدیا داخل سند quill.
+class _MediaEmbedBuilder extends EmbedBuilder {
+  const _MediaEmbedBuilder({
+    required this.itemId,
+    required this.onChanged,
+    required this.onLongPress,
+  });
 
-  final List<Block> blocks;
-  final Map<String, Task> tasks;
+  final String itemId;
+  final void Function(String blockId, Map<String, dynamic> data) onChanged;
+  final void Function(String blockId) onLongPress;
+
+  @override
+  String get key => kMediaEmbedType;
+
+  /// چیپ داخل خط می‌نشیند، نه به‌اندازهٔ یک بلوک تمام‌عرض.
+  @override
+  bool get expanded => false;
+
+  @override
+  Widget build(BuildContext context, EmbedContext embedContext) {
+    final block = decodeMediaEmbed(
+      embedContext.node.value.data,
+      itemId: itemId,
+    );
+    if (block == null) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 2),
+      child: InlineMediaChip(
+        block: block,
+        onChanged: (data) => onChanged(block.id, data),
+        onLongPress: () => onLongPress(block.id),
+      ),
+    );
+  }
 }
 
 /// ضبط صوتی در قالب شیت: شروع خودکار، توقف با دکمه.
@@ -1295,58 +1069,61 @@ class _VoiceRecordSheetState extends State<_VoiceRecordSheet> {
     return SafeArea(
       top: false,
       child: Container(
-      decoration: const BoxDecoration(
-        color: Color(0xFFFBFAF7),
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
-      padding: const EdgeInsets.fromLTRB(24, 20, 24, 28),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 44,
-            height: 4,
-            margin: const EdgeInsets.only(bottom: 18),
-            decoration: BoxDecoration(
-              color: const Color(0xFFDCD8CE),
-              borderRadius: BorderRadius.circular(2),
-            ),
-          ),
-          if (_failed)
-            const Text(
-              'دسترسی به میکروفون داده نشد. از تنظیمات برنامه اجازه بدهید.',
-              textAlign: TextAlign.center,
-            )
-          else ...[
-            const Icon(Icons.graphic_eq, size: 30),
-            const SizedBox(height: 8),
-            Text(
-              DualDate.persianDigits(
-                '${(_seconds ~/ 60).toString().padLeft(2, '0')}:${(_seconds % 60).toString().padLeft(2, '0')}',
+        decoration: const BoxDecoration(
+          color: Color(0xFFFBFAF7),
+          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+        ),
+        padding: const EdgeInsets.fromLTRB(24, 20, 24, 28),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 44,
+              height: 4,
+              margin: const EdgeInsets.only(bottom: 18),
+              decoration: BoxDecoration(
+                color: const Color(0xFFDCD8CE),
+                borderRadius: BorderRadius.circular(2),
               ),
-              style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w700),
             ),
-            const SizedBox(height: 4),
-            Text(
-              _started ? 'در حال ضبط…' : 'آماده‌سازی میکروفون…',
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-            const SizedBox(height: 18),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                TextButton(onPressed: _cancel, child: const Text('انصراف')),
-                const SizedBox(width: 16),
-                FilledButton.icon(
-                  onPressed: _started ? _stop : null,
-                  icon: const Icon(Icons.stop, size: 18),
-                  label: const Text('پایان و درج'),
+            if (_failed)
+              const Text(
+                'دسترسی به میکروفون داده نشد. از تنظیمات برنامه اجازه بدهید.',
+                textAlign: TextAlign.center,
+              )
+            else ...[
+              const Icon(Icons.graphic_eq, size: 30),
+              const SizedBox(height: 8),
+              Text(
+                DualDate.persianDigits(
+                  '${(_seconds ~/ 60).toString().padLeft(2, '0')}:${(_seconds % 60).toString().padLeft(2, '0')}',
                 ),
-              ],
-            ),
+                style: const TextStyle(
+                  fontSize: 22,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                _started ? 'در حال ضبط…' : 'آماده‌سازی میکروفون…',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 18),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  TextButton(onPressed: _cancel, child: const Text('انصراف')),
+                  const SizedBox(width: 16),
+                  FilledButton.icon(
+                    onPressed: _started ? _stop : null,
+                    icon: const Icon(Icons.stop, size: 18),
+                    label: const Text('پایان و درج'),
+                  ),
+                ],
+              ),
+            ],
           ],
-        ],
-      ),
+        ),
       ),
     );
   }

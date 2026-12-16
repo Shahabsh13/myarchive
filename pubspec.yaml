@@ -44,6 +44,8 @@ dependencies:
   audio_session: ^0.2.4
   pdfrx: ^3.6.0
   speech_to_text: ^7.5.0
+  flutter_quill: ^11.6.0
+  dart_quill_delta: ^10.8.3
 
 dev_dependencies:
   flutter_test:
