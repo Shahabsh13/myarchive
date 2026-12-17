@@ -23,12 +23,21 @@ class FilePreviewSheet extends StatefulWidget {
   final FileRecord record;
 
   static Future<void> show(BuildContext context, FileRecord record) {
-    // فایل اکسل تمام‌صفحه و شبیه خود اکسل باز می‌شود.
-    if (extGroupOf(record.ext) == 'excel') {
+    // اکسل، Word و PDF تمام‌صفحه و فقط‌خواندنی باز می‌شوند.
+    final group = extGroupOf(record.ext);
+    Widget? page;
+    if (group == 'excel') {
+      page = XlsxPreviewPage(record: record);
+    } else if (group == 'word') {
+      page = WordPreviewPage(record: record);
+    } else if (group == 'pdf') {
+      page = PdfPreviewPage(record: record);
+    }
+    if (page != null) {
       return Navigator.of(context).push(
         MaterialPageRoute<void>(
           fullscreenDialog: true,
-          builder: (_) => XlsxPreviewPage(record: record),
+          builder: (_) => page!,
         ),
       );
     }

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:dart_quill_delta/dart_quill_delta.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/cupertino.dart' show CupertinoIcons, CupertinoTextSelectionToolbarButton;
 import 'package:flutter/material.dart';
 import 'package:flutter_quill/flutter_quill.dart' hide Block;
 import 'package:record/record.dart';
@@ -34,8 +35,8 @@ Future<void> openItemEditor(
   );
 }
 
-const Color _alarmColor = Color(0xFF2E9E8F);
-const Color _reminderColor = Color(0xFFB08A3E);
+const Color _alarmColor = Color(0xFF3F8A7E);
+const Color _reminderColor = Color(0xFF3F8A7E);
 
 /// یک خط از سند: بازه، نوع تسک و مقدار متن.
 class _DocLine {
@@ -151,6 +152,9 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
 
   bool _showTopFade = false;
   bool _showBottomFade = false;
+
+  /// دکمهٔ رفتن به پایین فقط وقتی واقعاً اسکرول مانده باشد.
+  bool _showGoBottom = false;
 
   /// ذخیرهٔ خودکار بعد از توقف تایپ.
   Timer? _saveTimer;
@@ -285,20 +289,24 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
   ) async {
     final quill = _quill;
     if (!mounted || quill == null) return;
-    // اول چیپ را سر جایش برمی‌گردانیم، بعد اجازهٔ حذف می‌پرسیم.
+    final ok = await _confirmDeleteMedia(removed.block);
+    if (!mounted) return;
+    if (ok) {
+      await _save();
+      return;
+    }
+    // «خیر»: چیپ به جای خودش برمی‌گردد.
+    final q = _quill;
+    if (q == null) return;
+    final index = removed.offset.clamp(0, q.document.length - 1);
     _runInternal(() {
-      quill.replaceText(
-        removed.offset,
+      q.replaceText(
+        index,
         0,
         removed.embed,
-        TextSelection.collapsed(offset: removed.offset + 1),
+        TextSelection.collapsed(offset: index + 1),
       );
     });
-    final ok = await _confirmDeleteMedia(removed.block);
-    if (!ok || !mounted) return;
-    final index = _embedIndex(removed.block.id);
-    if (index == null) return;
-    _runInternal(() => quill.replaceText(index, 1, '', null));
     await _save();
   }
 
@@ -394,7 +402,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                   Expanded(
                     child: FilledButton(
                       style: FilledButton.styleFrom(
-                        backgroundColor: const Color(0xFFC0392B),
+                        backgroundColor: const Color(0xFFB0605A),
                         padding: const EdgeInsets.symmetric(vertical: 12),
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(14),
@@ -793,11 +801,33 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     _runInternal(() => quill.replaceText(index, 1, encodeMediaBlock(updated), null));
   }
 
-  void _deleteMedia(String blockId) {
+  /// حذف چیپ با تأیید: اول حذف می‌شود تا «بله» فوری اثر کند؛ با «خیر»
+  /// همان چیپ سر جایش برمی‌گردد.
+  Future<void> _deleteMediaWithConfirm(String blockId) async {
     final quill = _quill;
+    final block = _mediaBlock(blockId);
     final index = _embedIndex(blockId);
-    if (quill == null || index == null) return;
+    if (quill == null || block == null || index == null) return;
+    final embed = encodeMediaBlock(block);
     _runInternal(() => quill.replaceText(index, 1, '', null));
+    final ok = await _confirmDeleteMedia(block);
+    if (!mounted) return;
+    if (ok) {
+      await _save();
+      return;
+    }
+    final q = _quill;
+    if (q == null) return;
+    final back = index.clamp(0, q.document.length - 1);
+    _runInternal(
+      () => q.replaceText(
+        back,
+        0,
+        embed,
+        TextSelection.collapsed(offset: back + 1),
+      ),
+    );
+    await _save();
   }
 
   // ---------------------------------------------------------------------------
@@ -892,7 +922,8 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     final currentRepeat = (existing?.data['repeat'] as String?) ?? '';
 
     if (existing == null) {
-      final insertAt = line.start + line.length - 1;
+      // اول خط، درست جلوی متن تسک.
+      final insertAt = line.start;
       _runInternal(() {
         quill.replaceText(
           insertAt,
@@ -994,7 +1025,8 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     await _save();
   }
 
-  /// «ساعت» در منوی انتخاب متن: زیر متن انتخاب‌شده خط و آیکون ساعت وسط آن.
+  /// «ساعت» در منوی انتخاب متن: خط زیر کل متن انتخاب‌شده و آیکون ساعت
+  /// بعد از متن (نه وسط کلمه).
   Future<void> _addReminderOnSelection(TextSelection selection) async {
     final quill = _quill;
     if (quill == null || selection.isCollapsed) return;
@@ -1005,26 +1037,15 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
 
     final id = newId();
     final at = DualDate.toMs(value.at);
-    // وسط انتخاب؛ اگر وسط یک کاراکتر دو بایتی بود، یکی عقب‌تر.
-    final plain = quill.document.toPlainText();
-    var mid = start + (end - start) ~/ 2;
-    if (mid > 0 && mid < plain.length) {
-      final code = plain.codeUnitAt(mid);
-      if (code >= 0xDC00 && code <= 0xDFFF) mid -= 1;
-    }
-    if (mid < start) mid = start;
-    if (mid > end) mid = end;
-
     _runInternal(() {
+      final attr = Attribute(kAlarmAttrKey, AttributeScope.inline, id);
+      quill.formatText(start, end - start, attr);
       quill.replaceText(
-        mid,
+        end,
         0,
         encodeTextAlarm(id: id, at: at, repeat: value.repeat),
         null,
       );
-      final attr = Attribute(kAlarmAttrKey, AttributeScope.inline, id);
-      if (mid > start) quill.formatText(start, mid - start, attr);
-      if (end > mid) quill.formatText(mid + 1, end - mid, attr);
     });
     await _save();
   }
@@ -1063,14 +1084,20 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
         final color = attrs['color'] as String?;
         final align = attrs['align'] as String?;
         final lineHeight = attrs['line-height'];
+        final fontLabel = switch (font) {
+          'sans-serif' => 'ساده',
+          'serif' => 'کتابی',
+          'monospace' => 'ماشین',
+          _ => 'پیش‌فرض',
+        };
 
         return TextFieldTapRegion(
           child: Container(
             margin: const EdgeInsets.fromLTRB(12, 0, 12, 6),
-            padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+            padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
             decoration: BoxDecoration(
               color: AppTheme.surface,
-              borderRadius: BorderRadius.circular(20),
+              borderRadius: BorderRadius.circular(18),
               border: Border.all(color: const Color(0xFFEDEBE5)),
               boxShadow: const [
                 BoxShadow(
@@ -1083,54 +1110,12 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
+                // ردیف یک: پررنگ/کج/زیرخط | تراز | فاصلهٔ خطوط.
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: AlignmentDirectional.centerStart,
                   child: Row(
-                    children: [
-                      const Text(
-                        'اندازه',
-                        style: TextStyle(fontSize: 11, color: AppTheme.subtle),
-                      ),
-                      const SizedBox(width: 6),
-                      for (final size in const [14, 16, 18, 22])
-                        _panelChip(
-                          label: DualDate.persianDigits('$size'),
-                          selected: sizeValue is num && sizeValue == size,
-                          onTap: () => _applyAttr(
-                            Attribute.clone(Attribute.size, size.toDouble()),
-                          ),
-                        ),
-                      Container(
-                        width: 1,
-                        height: 22,
-                        margin: const EdgeInsets.symmetric(horizontal: 8),
-                        color: const Color(0xFFE6E1D6),
-                      ),
-                      const Text(
-                        'فونت',
-                        style: TextStyle(fontSize: 11, color: AppTheme.subtle),
-                      ),
-                      const SizedBox(width: 6),
-                      for (final entry in const [
-                        (null, 'پیش‌فرض'),
-                        ('sans-serif', 'ساده'),
-                        ('serif', 'کتابی'),
-                        ('monospace', 'ماشین'),
-                      ])
-                        _panelChip(
-                          label: entry.$2,
-                          selected: font == entry.$1,
-                          onTap: () => _applyAttr(
-                            Attribute.clone(Attribute.font, entry.$1),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 6),
-                SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
                       _formatButton(
                         icon: Icons.format_bold,
@@ -1151,55 +1136,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                         onTap: () =>
                             _toggleInline(Attribute.underline, underline),
                       ),
-                      Container(
-                        width: 1,
-                        height: 22,
-                        margin: const EdgeInsets.symmetric(horizontal: 6),
-                        color: const Color(0xFFE6E1D6),
-                      ),
-                      for (final swatch in _textColors)
-                        GestureDetector(
-                          onTap: () => _applyAttr(
-                            Attribute.clone(Attribute.color, swatch),
-                          ),
-                          child: Container(
-                            width: 22,
-                            height: 22,
-                            margin: const EdgeInsets.symmetric(horizontal: 2.5),
-                            decoration: BoxDecoration(
-                              color: _hexColor(swatch),
-                              shape: BoxShape.circle,
-                              border: Border.all(
-                                color: (color ?? '') == swatch
-                                    ? const Color(0xFF1B1D24)
-                                    : Colors.white,
-                                width: (color ?? '') == swatch ? 2.4 : 1.4,
-                              ),
-                              boxShadow: const [
-                                BoxShadow(
-                                  color: Color(0x22000000),
-                                  blurRadius: 2,
-                                  offset: Offset(0, 1),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      if (color != null)
-                        IconButton(
-                          visualDensity: VisualDensity.compact,
-                          tooltip: 'رنگ پیش‌فرض',
-                          onPressed: () => _applyAttr(
-                            Attribute.clone(Attribute.color, null),
-                          ),
-                          icon: const Icon(Icons.format_color_reset, size: 17),
-                        ),
-                      Container(
-                        width: 1,
-                        height: 22,
-                        margin: const EdgeInsets.symmetric(horizontal: 6),
-                        color: const Color(0xFFE6E1D6),
-                      ),
+                      _panelDivider(),
                       _formatButton(
                         icon: Icons.format_align_right,
                         tooltip: 'راست‌چین',
@@ -1224,30 +1161,139 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                           Attribute.clone(Attribute.align, 'left'),
                         ),
                       ),
-                      Container(
-                        width: 1,
-                        height: 22,
-                        margin: const EdgeInsets.symmetric(horizontal: 6),
-                        color: const Color(0xFFE6E1D6),
-                      ),
-                      const Text(
-                        'فاصلهٔ خطوط',
-                        style: TextStyle(fontSize: 11, color: AppTheme.subtle),
-                      ),
-                      const SizedBox(width: 4),
+                      _panelDivider(),
                       for (final entry in const [
-                        (1.4, 'کم'),
-                        (1.9, 'معمولی'),
-                        (2.3, 'باز'),
-                        (2.8, 'خیلی باز'),
+                        (1.4, 'کم', Icons.density_small),
+                        (1.9, 'معمولی', Icons.density_medium),
+                        (2.8, 'باز', Icons.density_large),
                       ])
-                        _panelChip(
-                          label: entry.$2,
+                        _formatButton(
+                          icon: entry.$3,
+                          tooltip: 'فاصلهٔ خطوط: ${entry.$2}',
                           selected: lineHeight is num &&
                               (lineHeight - entry.$1).abs() < 0.05,
                           onTap: () => _applyAttr(
                             Attribute.clone(Attribute.lineHeight, entry.$1),
                           ),
+                        ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 4),
+                // ردیف دو: اندازه‌ها + دکمهٔ بازشوی فونت.
+                Row(
+                  children: [
+                    const Text(
+                      'اندازه',
+                      style: TextStyle(fontSize: 11, color: AppTheme.subtle),
+                    ),
+                    const SizedBox(width: 4),
+                    for (final size in const [14, 16, 18, 22])
+                      _panelChip(
+                        label: DualDate.persianDigits('$size'),
+                        selected: sizeValue is num && sizeValue == size,
+                        onTap: () => _applyAttr(
+                          Attribute.clone(Attribute.size, size.toDouble()),
+                        ),
+                      ),
+                    const Spacer(),
+                    PopupMenuButton<String>(
+                      tooltip: 'فونت',
+                      initialValue: font ?? '',
+                      onSelected: (value) => _applyAttr(
+                        Attribute.clone(
+                          Attribute.font,
+                          value.isEmpty ? null : value,
+                        ),
+                      ),
+                      itemBuilder: (_) => const [
+                        PopupMenuItem(value: '', child: Text('پیش‌فرض')),
+                        PopupMenuItem(value: 'sans-serif', child: Text('ساده')),
+                        PopupMenuItem(value: 'serif', child: Text('کتابی')),
+                        PopupMenuItem(value: 'monospace', child: Text('ماشین')),
+                      ],
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF6F2E9),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: const Color(0xFFEDE7DA)),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Text(
+                              'فونت',
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: AppTheme.subtle,
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              fontLabel,
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: AppTheme.ink,
+                              ),
+                            ),
+                            const Icon(
+                              Icons.arrow_drop_down,
+                              size: 16,
+                              color: AppTheme.subtle,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 5),
+                // ردیف سه: رنگ‌ها.
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (final swatch in _textColors)
+                        GestureDetector(
+                          onTap: () => _applyAttr(
+                            Attribute.clone(Attribute.color, swatch),
+                          ),
+                          child: Container(
+                            width: 20,
+                            height: 20,
+                            margin: const EdgeInsets.symmetric(horizontal: 2),
+                            decoration: BoxDecoration(
+                              color: _hexColor(swatch),
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: (color ?? '') == swatch
+                                    ? const Color(0xFF1B1D24)
+                                    : Colors.white,
+                                width: (color ?? '') == swatch ? 2.2 : 1.4,
+                              ),
+                            ),
+                          ),
+                        ),
+                      if (color != null)
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints.tightFor(
+                            width: 28,
+                            height: 28,
+                          ),
+                          tooltip: 'رنگ پیش‌فرض',
+                          onPressed: () => _applyAttr(
+                            Attribute.clone(Attribute.color, null),
+                          ),
+                          icon: const Icon(Icons.format_color_reset, size: 16),
                         ),
                     ],
                   ),
@@ -1260,17 +1306,24 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     );
   }
 
+  Widget _panelDivider() => Container(
+    width: 1,
+    height: 20,
+    margin: const EdgeInsets.symmetric(horizontal: 4),
+    color: const Color(0xFFE6E1D6),
+  );
+
   static const List<String> _textColors = [
-    '#1E2B24',
-    '#C0392B',
-    '#D9772E',
-    '#B08A3E',
-    '#1F7A4D',
-    '#128C7E',
-    '#2B579A',
-    '#2F8FD0',
-    '#7C4DBE',
-    '#C2478B',
+    '#2B332E',
+    '#9E5B52',
+    '#A8754F',
+    '#9C8558',
+    '#5C8970',
+    '#4F9189',
+    '#5C7196',
+    '#6A8EAE',
+    '#8B75B0',
+    '#A07094',
   ];
 
   Color _hexColor(String hex) {
@@ -1286,14 +1339,14 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     required VoidCallback onTap,
   }) {
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 2.5),
+      padding: const EdgeInsets.symmetric(horizontal: 2),
       child: GestureDetector(
         onTap: onTap,
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
           decoration: BoxDecoration(
             color: selected ? AppTheme.primarySoft : const Color(0xFFF6F2E9),
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: BorderRadius.circular(9),
             border: Border.all(
               color: selected ? AppTheme.primary : const Color(0xFFEDE7DA),
             ),
@@ -1301,7 +1354,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
           child: Text(
             label,
             style: TextStyle(
-              fontSize: 11.5,
+              fontSize: 11,
               fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
               color: selected ? AppTheme.primary : AppTheme.ink,
             ),
@@ -1322,20 +1375,20 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       child: GestureDetector(
         onTap: onTap,
         child: Container(
-          width: 32,
-          height: 30,
-          margin: const EdgeInsets.symmetric(horizontal: 1.5),
+          width: 28,
+          height: 28,
+          margin: const EdgeInsets.symmetric(horizontal: 0.5),
           alignment: Alignment.center,
           decoration: BoxDecoration(
             color: selected ? AppTheme.primarySoft : Colors.transparent,
-            borderRadius: BorderRadius.circular(9),
+            borderRadius: BorderRadius.circular(8),
             border: Border.all(
               color: selected ? AppTheme.primary : Colors.transparent,
             ),
           ),
           child: Icon(
             icon,
-            size: 18,
+            size: 17,
             color: selected ? AppTheme.primary : AppTheme.ink,
           ),
         ),
@@ -1452,7 +1505,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     // فاصلهٔ سمت راست برای شمردن شماره و چک‌باکس تسک‌ها.
     const list = DefaultListBlockStyle(
       textStyle,
-      HorizontalSpacing(0, 68),
+      HorizontalSpacing(58, 0),
       VerticalSpacing(2, 2),
       VerticalSpacing(0, 0),
       null,
@@ -1473,7 +1526,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     return const TextStyle();
   }
 
-  /// چک‌باکس خوشگل + شمارهٔ ریز کنار هر تسک.
+  /// شماره و چک‌باکس کنار هر تسک؛ از لبهٔ راست: اول شماره، بعد چک‌باکس.
   Widget? _taskLeading(Node node, LeadingConfig config) {
     if (config.attribute != Attribute.unchecked &&
         config.attribute != Attribute.checked) {
@@ -1483,10 +1536,29 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     if (quill == null) return null;
     final ordinal = _taskOrdinalFor(node.documentOffset);
     return Padding(
-      padding: const EdgeInsetsDirectional.only(start: 4, end: 6),
+      padding: const EdgeInsetsDirectional.only(start: 2, end: 4),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
+          Container(
+            width: 19,
+            height: 19,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: AppTheme.gold.withValues(alpha: 0.12),
+              shape: BoxShape.circle,
+            ),
+            child: Text(
+              DualDate.persianDigits('$ordinal'),
+              style: const TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w700,
+                color: Color(0xFF8A7248),
+                height: 1.2,
+              ),
+            ),
+          ),
+          const SizedBox(width: 5),
           GestureDetector(
             onTap: (config.enabled ?? true)
                 ? () => config.onCheckboxTap(!config.value)
@@ -1501,32 +1573,13 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                 border: Border.all(
                   color: config.value
                       ? AppTheme.primary
-                      : AppTheme.primary.withValues(alpha: 0.45),
+                      : AppTheme.primary.withValues(alpha: 0.4),
                   width: 1.5,
                 ),
               ),
               child: config.value
                   ? const Icon(Icons.check, size: 13, color: Colors.white)
                   : null,
-            ),
-          ),
-          const SizedBox(width: 5),
-          Container(
-            width: 20,
-            height: 20,
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: AppTheme.gold.withValues(alpha: 0.16),
-              shape: BoxShape.circle,
-            ),
-            child: Text(
-              DualDate.persianDigits('$ordinal'),
-              style: const TextStyle(
-                fontSize: 10.5,
-                fontWeight: FontWeight.w700,
-                color: Color(0xFF8A6524),
-                height: 1.2,
-              ),
             ),
           ),
         ],
@@ -1555,11 +1608,16 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     final position = _scroll.position;
     final max = position.maxScrollExtent;
     final top = position.pixels > 4;
-    final bottom = max > 0 && position.pixels < max - 4;
-    if (top != _showTopFade || bottom != _showBottomFade) {
+    final remaining = max - position.pixels;
+    final bottom = max > 0 && remaining > 4;
+    final goBottom = max > 0 && remaining > 40;
+    if (top != _showTopFade ||
+        bottom != _showBottomFade ||
+        goBottom != _showGoBottom) {
       setState(() {
         _showTopFade = top;
         _showBottomFade = bottom;
+        _showGoBottom = goBottom;
       });
     }
   }
@@ -1581,15 +1639,63 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       rawEditorState.contextMenuButtonItems,
     );
     final selection = _quill?.selection;
-    if (selection != null && !selection.isCollapsed) {
-      final captured = selection;
+    final hasSelection = selection != null && !selection.isCollapsed;
+    void addAlarm() {
+      final captured = selection!;
+      ContextMenuController.removeAny();
+      _addReminderOnSelection(captured);
+    }
+
+    final platform = Theme.of(context).platform;
+    final isCupertino = platform == TargetPlatform.iOS ||
+        platform == TargetPlatform.macOS;
+    final isMaterial = platform == TargetPlatform.android ||
+        platform == TargetPlatform.fuchsia;
+    if (isCupertino || isMaterial) {
+      final total = items.length + (hasSelection ? 1 : 0);
+      final children = <Widget>[
+        for (var i = 0; i < items.length; i++)
+          if (isCupertino)
+            CupertinoTextSelectionToolbarButton.buttonItem(buttonItem: items[i])
+          else
+            TextSelectionToolbarTextButton(
+              padding:
+                  TextSelectionToolbarTextButton.getPadding(i, total),
+              onPressed: items[i].onPressed,
+              alignment: AlignmentDirectional.centerStart,
+              child: Text(
+                AdaptiveTextSelectionToolbar.getButtonLabel(context, items[i]),
+              ),
+            ),
+        if (hasSelection)
+          if (isCupertino)
+            CupertinoTextSelectionToolbarButton(
+              onPressed: addAlarm,
+              child: const Icon(CupertinoIcons.alarm, size: 20),
+            )
+          else
+            TextSelectionToolbarTextButton(
+              padding: TextSelectionToolbarTextButton.getPadding(
+                items.length,
+                total,
+              ),
+              onPressed: addAlarm,
+              alignment: Alignment.center,
+              child: const Icon(Icons.alarm_add, size: 20),
+            ),
+      ];
+      return TextFieldTapRegion(
+        child: AdaptiveTextSelectionToolbar(
+          anchors: rawEditorState.contextMenuAnchors,
+          children: children,
+        ),
+      );
+    }
+    if (hasSelection) {
       items.add(
         ContextMenuButtonItem(
-          label: 'ساعت',
-          onPressed: () {
-            ContextMenuController.removeAny();
-            _addReminderOnSelection(captured);
-          },
+          label: '⏰',
+          onPressed: addAlarm,
         ),
       );
     }
@@ -1716,17 +1822,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                                           _MediaEmbedBuilder(
                                             itemId: _item.id,
                                             onChanged: _updateMediaData,
-                                            onDeleteRequest: (blockId) async {
-                                              final block = _mediaBlock(blockId);
-                                              if (block == null) return;
-                                              final ok = await _confirmDeleteMedia(
-                                                block,
-                                              );
-                                              if (ok) {
-                                                _deleteMedia(blockId);
-                                                await _save();
-                                              }
-                                            },
+                                            onDeleteRequest: _deleteMediaWithConfirm,
                                           ),
                                           _TaskReminderEmbedBuilder(
                                             onTap: _editTaskReminder,
@@ -1794,8 +1890,8 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                                       ),
                                     ),
                                   ),
-                                // دکمهٔ شناور رفتن به پایین: فقط فلش.
-                                if (_showBottomFade)
+                                // دکمهٔ شناور رفتن به پایین: فقط وقتی اسکرول مانده.
+                                if (_showGoBottom)
                                   PositionedDirectional(
                                     bottom: 10,
                                     end: 12,
@@ -1983,9 +2079,10 @@ class _MediaEmbedBuilder extends EmbedBuilder {
     );
     if (block == null) return const SizedBox.shrink();
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 2),
+      padding: const EdgeInsets.symmetric(horizontal: 1.5),
       child: InlineMediaChip(
         block: block,
+        fontSize: embedContext.textStyle.fontSize ?? 15.5,
         onChanged: (data) => onChanged(block.id, data),
         onLongPress: () => onDeleteRequest(block.id),
       ),
@@ -2015,21 +2112,23 @@ class _TaskReminderEmbedBuilder extends EmbedBuilder {
         ? '${DualDate.dueLabel(DualDate.fromMs(at))}'
               '${repeat.isEmpty ? '' : ' · ${_repeatLabel(repeat)}'}'
         : 'یادآور';
+    final fs = embedContext.textStyle.fontSize ?? 15.5;
+    final box = fs * 1.45;
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 3),
+      padding: const EdgeInsets.symmetric(horizontal: 2),
       child: Tooltip(
         message: label,
         child: GestureDetector(
           onTap: () => onTap(data),
           child: Container(
-            width: 24,
-            height: 24,
+            width: box,
+            height: box,
             decoration: BoxDecoration(
-              color: _reminderColor.withValues(alpha: 0.16),
+              color: _reminderColor.withValues(alpha: 0.10),
               shape: BoxShape.circle,
-              border: Border.all(color: _reminderColor.withValues(alpha: 0.5)),
+              border: Border.all(color: _reminderColor.withValues(alpha: 0.35)),
             ),
-            child: const Icon(Icons.alarm, size: 14, color: _reminderColor),
+            child: Icon(Icons.alarm, size: fs * 0.85, color: _reminderColor),
           ),
         ),
       ),
@@ -2059,6 +2158,7 @@ class _TextAlarmEmbedBuilder extends EmbedBuilder {
         ? '${DualDate.dueLabel(DualDate.fromMs(at))}'
               '${repeat.isEmpty ? '' : ' · ${_repeatLabel(repeat)}'}'
         : 'یادآور';
+    final fs = embedContext.textStyle.fontSize ?? 15.5;
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 1),
       child: Tooltip(
@@ -2069,9 +2169,9 @@ class _TextAlarmEmbedBuilder extends EmbedBuilder {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Icon(Icons.alarm, size: 15, color: _alarmColor),
+              Icon(Icons.alarm, size: fs * 0.95, color: _alarmColor),
               Container(
-                width: 30,
+                width: fs * 1.9,
                 height: 1.4,
                 margin: const EdgeInsets.only(top: 1),
                 decoration: BoxDecoration(

@@ -108,21 +108,31 @@ Future<void> showImageFullScreen(
         ],
       ),
     ),
-    transitionBuilder: (_, animation, __, child) => FadeTransition(
-      opacity: animation,
-      child: child,
-    ),
+    transitionBuilder: (_, animation, __, child) {
+      final curved = CurvedAnimation(
+        parent: animation,
+        curve: Curves.easeOutCubic,
+        reverseCurve: Curves.easeInCubic,
+      );
+      return FadeTransition(
+        opacity: curved,
+        child: ScaleTransition(
+          scale: Tween<double>(begin: 0.96, end: 1).animate(curved),
+          child: child,
+        ),
+      );
+    },
   );
 }
 
-/// نشان رنگی کوچک داخل چیپ مدیا (X سبز، W آبی، PDF قرمز و…).
+/// نشان رنگی کوچک داخل چیپ مدیا ([X] سبز، [W] آبی، PDF قرمز و…).
 class _MediaBadge extends StatelessWidget {
   const _MediaBadge({
     required this.color,
     this.letter,
     this.icon,
     this.child,
-    this.size = 22,
+    this.size = 17,
   });
 
   final Color color;
@@ -142,9 +152,9 @@ class _MediaBadge extends StatelessWidget {
         borderRadius: BorderRadius.circular(size * 0.32),
         boxShadow: [
           BoxShadow(
-            color: color.withValues(alpha: 0.35),
-            blurRadius: 4,
-            offset: const Offset(0, 1.5),
+            color: color.withValues(alpha: 0.16),
+            blurRadius: 3,
+            offset: const Offset(0, 1),
           ),
         ],
       ),
@@ -156,8 +166,8 @@ class _MediaBadge extends StatelessWidget {
                   textDirection: TextDirection.ltr,
                   style: TextStyle(
                     color: Colors.white,
-                    fontSize: letter!.length > 1 ? 7.2 : 12.5,
-                    fontWeight: FontWeight.w800,
+                    fontSize: letter!.length > 1 ? size * 0.33 : size * 0.57,
+                    fontWeight: FontWeight.w700,
                     height: 1.1,
                   ),
                 )
@@ -166,12 +176,14 @@ class _MediaBadge extends StatelessWidget {
   }
 }
 
-/// چیپ رنگی و گرد یک مدیا؛ درون متن می‌نشیند.
+/// چیپ رنگی و گرد یک مدیا؛ درون متن می‌نشیند و با اندازهٔ فونت متن هم‌اندازه
+/// می‌شود.
 class _MediaChip extends StatelessWidget {
   const _MediaChip({
     required this.accent,
     required this.badge,
     required this.label,
+    required this.fontSize,
     this.onTap,
     this.onLongPress,
     this.trailing,
@@ -180,29 +192,31 @@ class _MediaChip extends StatelessWidget {
   final Color accent;
   final Widget badge;
   final String label;
+  final double fontSize;
   final VoidCallback? onTap;
   final VoidCallback? onLongPress;
   final Widget? trailing;
 
   @override
   Widget build(BuildContext context) {
+    final labelSize = fontSize * 0.82;
     return Material(
       color: Colors.transparent,
       child: InkWell(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(12),
         onTap: onTap,
         onLongPress: onLongPress,
         child: Container(
-          padding: const EdgeInsets.fromLTRB(5, 4, 9, 4),
+          padding: const EdgeInsets.fromLTRB(3, 2, 7, 2),
           decoration: BoxDecoration(
-            color: accent.withValues(alpha: 0.11),
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: accent.withValues(alpha: 0.26)),
+            color: accent.withValues(alpha: 0.08),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: accent.withValues(alpha: 0.20)),
             boxShadow: [
               BoxShadow(
-                color: accent.withValues(alpha: 0.20),
-                blurRadius: 8,
-                offset: const Offset(0, 3),
+                color: accent.withValues(alpha: 0.07),
+                blurRadius: 5,
+                offset: const Offset(0, 2),
               ),
             ],
           ),
@@ -210,23 +224,23 @@ class _MediaChip extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               badge,
-              const SizedBox(width: 6),
+              const SizedBox(width: 5),
               ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 100),
                 child: Text(
                   label,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 11.5,
+                  style: TextStyle(
+                    fontSize: labelSize,
                     fontWeight: FontWeight.w600,
                     color: AppTheme.ink,
-                    height: 1.4,
+                    height: 1.3,
                   ),
                 ),
               ),
               if (trailing != null) ...[
-                const SizedBox(width: 4),
+                const SizedBox(width: 3),
                 trailing!,
               ],
             ],
@@ -241,6 +255,7 @@ class _MediaChip extends StatelessWidget {
 ({Color color, Widget badge}) _fileStyle({
   required String ext,
   File? thumb,
+  double size = 17,
 }) {
   final e = ext.toLowerCase();
   switch (e) {
@@ -248,27 +263,31 @@ class _MediaChip extends StatelessWidget {
     case 'xlsx':
     case 'xlsm':
     case 'csv':
+      const c = Color(0xFF5E8C76);
       return (
-        color: const Color(0xFF1F7A4D),
-        badge: const _MediaBadge(color: Color(0xFF1F7A4D), letter: 'X'),
+        color: c,
+        badge: _MediaBadge(color: c, letter: 'X', size: size),
       );
     case 'doc':
     case 'docx':
     case 'rtf':
+      const c = Color(0xFF5C7196);
       return (
-        color: const Color(0xFF2B579A),
-        badge: const _MediaBadge(color: Color(0xFF2B579A), letter: 'W'),
+        color: c,
+        badge: _MediaBadge(color: c, letter: 'W', size: size),
       );
     case 'pdf':
+      const c = Color(0xFFA96A64);
       return (
-        color: const Color(0xFFC0392B),
-        badge: const _MediaBadge(color: Color(0xFFC0392B), letter: 'PDF'),
+        color: c,
+        badge: _MediaBadge(color: c, letter: 'PDF', size: size),
       );
     case 'ppt':
     case 'pptx':
+      const c = Color(0xFFB58A6A);
       return (
-        color: const Color(0xFFD9772E),
-        badge: const _MediaBadge(color: Color(0xFFD9772E), letter: 'P'),
+        color: c,
+        badge: _MediaBadge(color: c, letter: 'P', size: size),
       );
     case 'jpg':
     case 'jpeg':
@@ -276,19 +295,24 @@ class _MediaChip extends StatelessWidget {
     case 'webp':
     case 'gif':
     case 'heic':
+      const c = Color(0xFFB58A6A);
       return (
-        color: const Color(0xFFD9772E),
+        color: c,
         badge: _MediaBadge(
-          color: const Color(0xFFD9772E),
-          size: 24,
+          color: c,
+          size: size,
           child: thumb == null
-              ? const Icon(Icons.image_outlined, size: 15, color: Colors.white)
+              ? Icon(
+                  Icons.image_outlined,
+                  size: size * 0.62,
+                  color: Colors.white,
+                )
               : ClipRRect(
-                  borderRadius: BorderRadius.circular(7),
+                  borderRadius: BorderRadius.circular(size * 0.32),
                   child: Image.file(
                     thumb,
-                    width: 24,
-                    height: 24,
+                    width: size,
+                    height: size,
                     fit: BoxFit.cover,
                     cacheHeight: 96,
                   ),
@@ -296,11 +320,13 @@ class _MediaChip extends StatelessWidget {
         ),
       );
     default:
+      const c = Color(0xFF7D8883);
       return (
-        color: const Color(0xFF5D6B63),
-        badge: const _MediaBadge(
-          color: Color(0xFF5D6B63),
+        color: c,
+        badge: _MediaBadge(
+          color: c,
           icon: Icons.insert_drive_file_outlined,
+          size: size,
         ),
       );
   }
@@ -308,9 +334,14 @@ class _MediaChip extends StatelessWidget {
 
 /// چیپ فایل: عکس با لمس تمام‌صفحه باز می‌شود؛ فایل‌های دیگر کارت اطلاعات.
 class _FileChip extends StatefulWidget {
-  const _FileChip({required this.block, required this.onLongPress});
+  const _FileChip({
+    required this.block,
+    required this.fontSize,
+    required this.onLongPress,
+  });
 
   final Block block;
+  final double fontSize;
   final VoidCallback? onLongPress;
 
   @override
@@ -446,11 +477,13 @@ class _FileChipState extends State<_FileChip> {
 
   @override
   Widget build(BuildContext context) {
-    final style = _fileStyle(ext: _ext, thumb: _thumb);
+    final badgeSize = widget.fontSize * 1.08;
+    final style = _fileStyle(ext: _ext, thumb: _thumb, size: badgeSize);
     return _MediaChip(
       accent: style.color,
       badge: style.badge,
       label: _shortName,
+      fontSize: widget.fontSize,
       onTap: _onTap,
       onLongPress: widget.onLongPress,
     );
@@ -459,9 +492,14 @@ class _FileChipState extends State<_FileChip> {
 
 /// چیپ لینک: متن دلخواه را نشان می‌دهد و نشانی را باز می‌کند.
 class _LinkChip extends StatelessWidget {
-  const _LinkChip({required this.block, this.onLongPress});
+  const _LinkChip({
+    required this.block,
+    required this.fontSize,
+    this.onLongPress,
+  });
 
   final Block block;
+  final double fontSize;
   final VoidCallback? onLongPress;
 
   Future<void> _open(BuildContext context) async {
@@ -482,18 +520,20 @@ class _LinkChip extends StatelessWidget {
     final url = (block.data['url'] as String?) ?? block.text;
     final title = ((block.data['title'] as String?) ?? '').trim();
     final host = Uri.tryParse(url)?.host ?? url;
-    const accent = Color(0xFF2F8FD0);
+    const accent = Color(0xFF6A8EAE);
+    final size = fontSize * 1.08;
 
     return _MediaChip(
       accent: accent,
-      badge: const _MediaBadge(color: accent, icon: Icons.link, size: 21),
+      badge: _MediaBadge(color: accent, icon: Icons.link, size: size),
       label: title.isEmpty ? host : title,
+      fontSize: fontSize,
       onTap: () => _open(context),
       onLongPress: onLongPress,
-      trailing: const Icon(
+      trailing: Icon(
         Icons.open_in_new,
-        size: 12,
-        color: Color(0xFF7A8B99),
+        size: fontSize * 0.72,
+        color: const Color(0xFF7A8B99),
       ),
     );
   }
@@ -501,9 +541,14 @@ class _LinkChip extends StatelessWidget {
 
 /// چیپ ویس: فیروزه‌ای با آیکون میکروفون و مدت صدا.
 class _VoiceChip extends StatelessWidget {
-  const _VoiceChip({required this.block, this.onLongPress});
+  const _VoiceChip({
+    required this.block,
+    required this.fontSize,
+    this.onLongPress,
+  });
 
   final Block block;
+  final double fontSize;
   final VoidCallback? onLongPress;
 
   String get _label {
@@ -514,20 +559,18 @@ class _VoiceChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    const accent = Color(0xFF128C7E);
+    const accent = Color(0xFF4F9189);
+    final size = fontSize * 1.08;
     return _MediaChip(
       accent: accent,
-      badge: const _MediaBadge(
-        color: accent,
-        icon: Icons.mic_none,
-        size: 21,
-      ),
+      badge: _MediaBadge(color: accent, icon: Icons.mic_none, size: size),
       label: _label,
+      fontSize: fontSize,
       onTap: () => showMediaZoom(context, _VoicePlayerCard(block: block)),
       onLongPress: onLongPress,
-      trailing: const Icon(
+      trailing: Icon(
         Icons.play_circle_fill,
-        size: 16,
+        size: fontSize * 0.85,
         color: accent,
       ),
     );
@@ -545,8 +588,8 @@ class _VoicePlayerCard extends StatefulWidget {
 }
 
 class _VoicePlayerCardState extends State<_VoicePlayerCard> {
-  static const Color _accent = Color(0xFF128C7E);
-  static const Color _accentDeep = Color(0xFF0B5F55);
+  static const Color _accent = Color(0xFF4F9189);
+  static const Color _accentDeep = Color(0xFF3A6B65);
 
   final AudioPlayer _player = AudioPlayer();
   bool _playing = false;
@@ -662,20 +705,20 @@ class _VoicePlayerCardState extends State<_VoicePlayerCard> {
     final hasRealLevels = rawLevels is List && rawLevels.isNotEmpty;
 
     return Container(
-      width: 300,
-      padding: const EdgeInsets.all(16),
+      width: 280,
+      padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
       decoration: BoxDecoration(
         gradient: const LinearGradient(
-          colors: [Color(0xFFE3F6F2), Color(0xFFD3EFE9), Color(0xFFF4FBF9)],
+          colors: [Color(0xFFEEF4F2), Color(0xFFE4EEEA), Color(0xFFF7FAF9)],
           begin: Alignment.topRight,
           end: Alignment.bottomLeft,
         ),
-        borderRadius: BorderRadius.circular(22),
+        borderRadius: BorderRadius.circular(20),
         boxShadow: [
           BoxShadow(
-            color: _accent.withValues(alpha: 0.28),
-            blurRadius: 22,
-            offset: const Offset(0, 8),
+            color: _accent.withValues(alpha: 0.14),
+            blurRadius: 14,
+            offset: const Offset(0, 5),
           ),
         ],
       ),
@@ -686,16 +729,16 @@ class _VoicePlayerCardState extends State<_VoicePlayerCard> {
           Row(
             children: [
               const _MediaBadge(
-                color: _accentDeep,
+                color: _accent,
                 icon: Icons.graphic_eq,
-                size: 30,
+                size: 24,
               ),
-              const SizedBox(width: 9),
+              const SizedBox(width: 8),
               const Expanded(
                 child: Text(
                   'یادداشت صوتی',
                   style: TextStyle(
-                    fontSize: 13.5,
+                    fontSize: 12.5,
                     fontWeight: FontWeight.w700,
                     color: _accentDeep,
                   ),
@@ -705,20 +748,16 @@ class _VoicePlayerCardState extends State<_VoicePlayerCard> {
                 borderRadius: BorderRadius.circular(12),
                 onTap: () => Navigator.of(context).pop(),
                 child: const Padding(
-                  padding: EdgeInsets.all(4),
-                  child: Icon(
-                    Icons.close,
-                    size: 18,
-                    color: _accentDeep,
-                  ),
+                  padding: EdgeInsets.all(2),
+                  child: Icon(Icons.close, size: 17, color: _accentDeep),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 6),
           // موج صدا.
           SizedBox(
-            height: 52,
+            height: 34,
             child: LayoutBuilder(
               builder: (context, constraints) {
                 final count = (constraints.maxWidth / 6).floor().clamp(12, 44);
@@ -732,18 +771,11 @@ class _VoicePlayerCardState extends State<_VoicePlayerCard> {
                       AnimatedContainer(
                         duration: const Duration(milliseconds: 180),
                         width: 3,
-                        height: 8 + bars[i] * 42,
+                        height: 5 + bars[i] * 27,
                         decoration: BoxDecoration(
-                          gradient: i <= activeCount
-                              ? const LinearGradient(
-                                  colors: [_accent, _accentDeep],
-                                  begin: Alignment.bottomCenter,
-                                  end: Alignment.topCenter,
-                                )
-                              : null,
                           color: i <= activeCount
-                              ? null
-                              : _accent.withValues(alpha: 0.28),
+                              ? _accent
+                              : _accent.withValues(alpha: 0.25),
                           borderRadius: BorderRadius.circular(3),
                         ),
                       ),
@@ -754,61 +786,29 @@ class _VoicePlayerCardState extends State<_VoicePlayerCard> {
           ),
           if (!hasRealLevels)
             const Padding(
-              padding: EdgeInsets.only(top: 4),
+              padding: EdgeInsets.only(top: 2),
               child: Text(
                 'موج تقریبی (این ویس قدیمی نمونهٔ صدا ندارد)',
                 textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 9.5, color: Color(0xFF5D857E)),
+                style: TextStyle(fontSize: 9, color: Color(0xFF5D857E)),
               ),
             ),
-          const SizedBox(height: 12),
-          // خط پیشرفت.
-          ClipRRect(
-            borderRadius: BorderRadius.circular(6),
-            child: LinearProgressIndicator(
-              value: progress,
-              minHeight: 6,
-              backgroundColor: Colors.white.withValues(alpha: 0.85),
-              valueColor: const AlwaysStoppedAnimation<Color>(_accent),
-            ),
-          ),
           const SizedBox(height: 8),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(
-                _fmt(_position),
-                style: const TextStyle(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w700,
-                  color: _accentDeep,
-                ),
-              ),
-              Text(
-                'باقی‌مانده ${_fmt(remaining.isNegative ? Duration.zero : remaining)}',
-                style: const TextStyle(
-                  fontSize: 11,
-                  color: Color(0xFF4D7A73),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
           Row(
             children: [
               GestureDetector(
                 onTap: _toggle,
                 child: Container(
-                  width: 46,
-                  height: 46,
+                  width: 38,
+                  height: 38,
                   decoration: BoxDecoration(
                     color: _missing ? const Color(0xFFC9D6D2) : _accent,
                     shape: BoxShape.circle,
                     boxShadow: [
                       BoxShadow(
-                        color: _accent.withValues(alpha: 0.4),
-                        blurRadius: 10,
-                        offset: const Offset(0, 4),
+                        color: _accent.withValues(alpha: 0.25),
+                        blurRadius: 8,
+                        offset: const Offset(0, 3),
                       ),
                     ],
                   ),
@@ -819,22 +819,53 @@ class _VoicePlayerCardState extends State<_VoicePlayerCard> {
                               ? Icons.pause_rounded
                               : Icons.play_arrow_rounded),
                     color: Colors.white,
-                    size: 28,
+                    size: 24,
                   ),
                 ),
               ),
               const SizedBox(width: 10),
               Expanded(
-                child: Text(
-                  _missing
-                      ? 'فایل صوتی پیدا نشد'
-                      : (_ready
-                            ? (_playing ? 'در حال پخش…' : 'برای پخش بزن')
-                            : 'آماده‌سازی…'),
-                  style: const TextStyle(
-                    fontSize: 12,
-                    color: Color(0xFF3D6B64),
-                  ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(4),
+                      child: LinearProgressIndicator(
+                        value: progress,
+                        minHeight: 4,
+                        backgroundColor: Colors.white.withValues(alpha: 0.9),
+                        valueColor: const AlwaysStoppedAnimation<Color>(
+                          _accent,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          _fmt(_position),
+                          style: const TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w700,
+                            color: _accentDeep,
+                          ),
+                        ),
+                        Text(
+                          _missing
+                              ? 'فایل صوتی پیدا نشد'
+                              : (_ready
+                                    ? 'باقی‌مانده ${_fmt(remaining.isNegative ? Duration.zero : remaining)}'
+                                    : 'آماده‌سازی…'),
+                          style: const TextStyle(
+                            fontSize: 10.5,
+                            color: Color(0xFF4D7A73),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
                 ),
               ),
             ],
@@ -847,9 +878,15 @@ class _VoicePlayerCardState extends State<_VoicePlayerCard> {
 
 /// چیپ طرح: طرح کوچک را نشان می‌دهد؛ لمس، حالت طراحی تمام‌صفحه را باز می‌کند.
 class _SketchChip extends StatelessWidget {
-  const _SketchChip({required this.block, this.onChanged, this.onLongPress});
+  const _SketchChip({
+    required this.block,
+    required this.fontSize,
+    this.onChanged,
+    this.onLongPress,
+  });
 
   final Block block;
+  final double fontSize;
   final ValueChanged<Map<String, dynamic>>? onChanged;
   final VoidCallback? onLongPress;
 
@@ -873,18 +910,24 @@ class _SketchChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    const accent = Color(0xFF7C4DBE);
+    const accent = Color(0xFF8B75B0);
+    final size = fontSize * 1.08;
     return _MediaChip(
       accent: accent,
       badge: _MediaBadge(
         color: accent,
-        size: 23,
+        size: size,
         child: Padding(
-          padding: const EdgeInsets.all(3),
-          child: SketchThumbnail(strokes: _strokes, width: 17, height: 17),
+          padding: EdgeInsets.all(size * 0.14),
+          child: SketchThumbnail(
+            strokes: _strokes,
+            width: size * 0.72,
+            height: size * 0.72,
+          ),
         ),
       ),
       label: 'طرح',
+      fontSize: fontSize,
       onTap: onChanged == null ? null : () => _open(context),
       onLongPress: onLongPress,
     );
@@ -893,9 +936,15 @@ class _SketchChip extends StatelessWidget {
 
 /// چیپ جدول: سبز؛ لمس، ویرایشگر تمام‌صفحهٔ شبیه اکسل را باز می‌کند.
 class _SheetChip extends StatelessWidget {
-  const _SheetChip({required this.block, this.onChanged, this.onLongPress});
+  const _SheetChip({
+    required this.block,
+    required this.fontSize,
+    this.onChanged,
+    this.onLongPress,
+  });
 
   final Block block;
+  final double fontSize;
   final ValueChanged<Map<String, dynamic>>? onChanged;
   final VoidCallback? onLongPress;
 
@@ -918,15 +967,16 @@ class _SheetChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    const accent = Color(0xFF1F7A4D);
+    const accent = Color(0xFF5E8C76);
     return _MediaChip(
       accent: accent,
-      badge: const _MediaBadge(
+      badge: _MediaBadge(
         color: accent,
         icon: Icons.grid_on,
-        size: 21,
+        size: fontSize * 1.08,
       ),
       label: _label,
+      fontSize: fontSize,
       onTap: onChanged == null ? null : () => _open(context),
       onLongPress: onLongPress,
     );
@@ -938,11 +988,13 @@ class InlineMediaChip extends StatelessWidget {
   const InlineMediaChip({
     super.key,
     required this.block,
+    this.fontSize = 15.5,
     this.onChanged,
     this.onLongPress,
   });
 
   final Block block;
+  final double fontSize;
   final ValueChanged<Map<String, dynamic>>? onChanged;
   final VoidCallback? onLongPress;
 
@@ -950,20 +1002,34 @@ class InlineMediaChip extends StatelessWidget {
   Widget build(BuildContext context) {
     switch (block.kind) {
       case BlockKind.voice:
-        return _VoiceChip(block: block, onLongPress: onLongPress);
+        return _VoiceChip(
+          block: block,
+          fontSize: fontSize,
+          onLongPress: onLongPress,
+        );
       case BlockKind.file:
-        return _FileChip(block: block, onLongPress: onLongPress);
+        return _FileChip(
+          block: block,
+          fontSize: fontSize,
+          onLongPress: onLongPress,
+        );
       case BlockKind.link:
-        return _LinkChip(block: block, onLongPress: onLongPress);
+        return _LinkChip(
+          block: block,
+          fontSize: fontSize,
+          onLongPress: onLongPress,
+        );
       case BlockKind.sheet:
         return _SheetChip(
           block: block,
+          fontSize: fontSize,
           onChanged: onChanged,
           onLongPress: onLongPress,
         );
       case BlockKind.sketch:
         return _SketchChip(
           block: block,
+          fontSize: fontSize,
           onChanged: onChanged,
           onLongPress: onLongPress,
         );

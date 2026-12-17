@@ -549,14 +549,88 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
           const SizedBox(width: 4),
         ],
       ),
-      body: Padding(
-        padding: const EdgeInsets.fromLTRB(10, 4, 10, 8),
-        child: XlsxViewer(
-          key: ValueKey('${_record.id}-${_record.storedPath}-${_record.size}'),
-          record: _record,
-          height: null,
-          maxRows: 1000,
-          maxColumns: 60,
+      body: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(10, 4, 10, 8),
+          child: XlsxViewer(
+            key: ValueKey('${_record.id}-${_record.storedPath}-${_record.size}'),
+            record: _record,
+            height: null,
+            maxRows: 1000,
+            maxColumns: 60,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// صفحهٔ تمام‌صفحهٔ Word، فقط‌خواندنی و مثل اکسل.
+///
+/// متن کامل سند را در یک صفحهٔ ساده نشان می‌دهد و دکمه‌های باز کردن در
+/// برنامهٔ اصلی و جایگزینی نسخهٔ جدید را دارد.
+class WordPreviewPage extends StatefulWidget {
+  const WordPreviewPage({super.key, required this.record});
+
+  final FileRecord record;
+
+  @override
+  State<WordPreviewPage> createState() => _WordPreviewPageState();
+}
+
+class _WordPreviewPageState extends State<WordPreviewPage> {
+  late FileRecord _record = widget.record;
+
+  Future<void> _openExternal() async {
+    final file = await Services.store.absolute(_record.storedPath);
+    if (await file.exists()) await OpenFilex.open(file.path);
+  }
+
+  Future<void> _replaceVersion() async {
+    final picked = await FilePicker.pickFiles();
+    if (picked.isEmpty) return;
+    final pickedFile = picked.first;
+    if (pickedFile.path == null) return;
+    final updated = await Services.files.replaceContent(
+      fileId: _record.id,
+      sourcePath: pickedFile.path!,
+      originalName: pickedFile.name,
+    );
+    if (!mounted) return;
+    setState(() => _record = updated);
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('نسخهٔ جدید جایگزین شد')),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(
+          _record.originalName,
+          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'جایگزینی با نسخهٔ جدید',
+            onPressed: _replaceVersion,
+            icon: const Icon(Icons.sync, size: 20),
+          ),
+          IconButton(
+            tooltip: 'باز کردن در برنامهٔ اصلی',
+            onPressed: _openExternal,
+            icon: const Icon(Icons.open_in_new, size: 20),
+          ),
+          const SizedBox(width: 4),
+        ],
+      ),
+      body: SafeArea(
+        top: false,
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+          child: WordTextView(record: _record, maxHeight: 100000),
         ),
       ),
     );

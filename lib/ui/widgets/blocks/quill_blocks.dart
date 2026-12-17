@@ -168,7 +168,6 @@ Document documentFromBlocks(
     final next = i + 1 < blocks.length ? blocks[i + 1] : null;
 
     if (block.kind == BlockKind.task) {
-      insertText(block);
       final remindAt = block.data['remindAt'];
       if (remindAt is num && remindAt.toInt() > 0) {
         final reminderId = (block.data['reminderId'] as String?) ?? newId();
@@ -180,6 +179,7 @@ Document documentFromBlocks(
           ).toJson(),
         );
       }
+      insertText(block);
       final done = tasks[block.id]?.done ?? (block.data['done'] == true);
       delta.insert('\n', <String, dynamic>{
         'list': done ? 'checked' : 'unchecked',
