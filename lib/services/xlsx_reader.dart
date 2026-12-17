@@ -162,10 +162,32 @@ int _bySheetNumber(String a, String b) {
 }
 
 String _unescapeXml(String input) {
-  return input
+  // بعضی فایل‌های اکسل حرف‌های فارسی را به‌جای خود حرف، به‌صورت کد عددی
+  // HTML می‌نویسند (مثل `&#1740;`). این کدها باید به حرف واقعی برگردند.
+  var out = input.replaceAllMapped(
+    RegExp(r'&#x([0-9a-fA-F]+);'),
+    (match) => _charFromCode(match.group(1)!, 16),
+  );
+  out = out.replaceAllMapped(
+    RegExp(r'&#(\d+);'),
+    (match) => _charFromCode(match.group(1)!, 10),
+  );
+  // کدهای داخلی اکسل برای کاراکترهای کنترلی مثل `_x000D_`.
+  out = out.replaceAllMapped(
+    RegExp(r'_x([0-9A-Fa-f]{4})_'),
+    (match) => _charFromCode(match.group(1)!, 16),
+  );
+  return out
       .replaceAll('&lt;', '<')
       .replaceAll('&gt;', '>')
       .replaceAll('&quot;', '"')
       .replaceAll('&apos;', "'")
       .replaceAll('&amp;', '&');
+}
+
+String _charFromCode(String code, int radix) {
+  final value = int.tryParse(code, radix: radix);
+  if (value == null || value <= 0 || value > 0x10FFFF) return '';
+  if (value == 0x0D || value == 0x0A) return ' ';
+  return String.fromCharCode(value);
 }

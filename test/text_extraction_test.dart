@@ -58,6 +58,32 @@ void main() {
     expect(rows[2], ['ردیف دستی']);
   });
 
+  test('کدهای عددی HTML در سلول‌های اکسل به حرف فارسی تبدیل می‌شوند', () {
+    const shared = '<sst><si><t>&#1580;&#1605;&#1593; &#1740;&#1575; &#1575;&#1587;&#1578;</t></si></sst>';
+    const sheet = '<worksheet><sheetData>'
+        '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><v>10</v></c>'
+        '<c r="C1" t="inlineStr"><is><t>&#1587;&#1575;&#1610;&#1585;</t></is></c></row>'
+        '</sheetData></worksheet>';
+    const workbook = '<workbook><sheets><sheet name="فروش"/></sheets></workbook>';
+    final archive = Archive();
+    void add(String name, String xml) {
+      final data = utf8.encode(xml);
+      archive.addFile(ArchiveFile(name, data.length, data));
+    }
+
+    add('xl/workbook.xml', workbook);
+    add('xl/sharedStrings.xml', shared);
+    add('xl/worksheets/sheet1.xml', sheet);
+
+    final tables = parseXlsxTables({
+      'bytes': ZipEncoder().encode(archive),
+      'maxRows': 50,
+      'maxColumns': 10,
+    });
+    final rows = (tables.first['rows'] as List).cast<List<String>>();
+    expect(rows.first, ['جمع یا است', '10', 'ساير']);
+  });
+
   test('متن و عدد Excel استخراج می‌شود', () async {
     final file = File('${tempDir.path}/sample.xlsx')
       ..writeAsBytesSync(_sampleXlsx());

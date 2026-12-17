@@ -23,6 +23,15 @@ class FilePreviewSheet extends StatefulWidget {
   final FileRecord record;
 
   static Future<void> show(BuildContext context, FileRecord record) {
+    // فایل اکسل تمام‌صفحه و شبیه خود اکسل باز می‌شود.
+    if (extGroupOf(record.ext) == 'excel') {
+      return Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          fullscreenDialog: true,
+          builder: (_) => XlsxPreviewPage(record: record),
+        ),
+      );
+    }
     return showSoftSheet<void>(
       context,
       (_) => FilePreviewSheet(record: record),

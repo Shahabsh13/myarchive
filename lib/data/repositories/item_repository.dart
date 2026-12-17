@@ -196,6 +196,7 @@ class ItemRepository {
         'due_at': dueAt == null ? null : DualDate.toMs(dueAt),
         'remind_at': remindAt == null ? null : DualDate.toMs(remindAt),
         'priority': priority,
+        'repeat_rule': repeatRule,
         'updated_at': DualDate.toMs(now),
       },
       where: 'id = ?',

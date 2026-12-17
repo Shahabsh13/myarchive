@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:dart_quill_delta/dart_quill_delta.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_quill/flutter_quill.dart' hide Block;
@@ -7,7 +8,6 @@ import 'package:record/record.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../../core/dates.dart';
-import '../../core/repeat.dart';
 import '../../core/services.dart';
 import '../../core/theme.dart';
 import '../../core/utils.dart';
@@ -16,7 +16,10 @@ import '../../data/models/item.dart';
 import '../../data/models/task.dart';
 import '../widgets/blocks/block_views.dart';
 import '../widgets/blocks/quill_blocks.dart';
+import '../widgets/blocks/sheet_editor.dart';
+import '../widgets/blocks/sketch_canvas.dart';
 import '../widgets/common.dart';
+import '../widgets/reminder_picker.dart';
 
 Future<void> openItemEditor(
   BuildContext context,
@@ -31,8 +34,86 @@ Future<void> openItemEditor(
   );
 }
 
+const Color _alarmColor = Color(0xFF2E9E8F);
+const Color _reminderColor = Color(0xFFB08A3E);
+
+/// یک خط از سند: بازه، نوع تسک و مقدار متن.
+class _DocLine {
+  const _DocLine({
+    required this.start,
+    required this.length,
+    required this.isTask,
+    required this.isDone,
+    required this.contentLength,
+  });
+
+  final int start;
+  final int length;
+  final bool isTask;
+  final bool isDone;
+
+  /// تعداد حرف‌های متنی خط (بدون چیپ‌ها).
+  final int contentLength;
+
+  static List<_DocLine> parse(Document doc) {
+    final lines = <_DocLine>[];
+    var lineStart = 0;
+    var pos = 0;
+    var lineTask = false;
+    var lineDone = false;
+    var content = 0;
+
+    void closeLine() {
+      lines.add(
+        _DocLine(
+          start: lineStart,
+          length: pos - lineStart + 1,
+          isTask: lineTask,
+          isDone: lineDone,
+          contentLength: content,
+        ),
+      );
+      lineStart = pos + 1;
+      lineTask = false;
+      lineDone = false;
+      content = 0;
+    }
+
+    for (final op in doc.toDelta().toList()) {
+      if (!op.isInsert) continue;
+      final data = op.data;
+      if (data is String) {
+        final attrs = rawAttributes(op.attributes);
+        final list = attrs['list'];
+        final task = isTaskListValue(list);
+        final done = list == 'checked';
+        for (var i = 0; i < data.length; i++) {
+          if (data[i] == '\n') {
+            if (task) {
+              lineTask = true;
+              lineDone = done;
+            }
+            closeLine();
+          } else {
+            if (task) {
+              lineTask = true;
+              lineDone = done;
+            }
+            content++;
+          }
+          pos++;
+        }
+      } else {
+        // چیپ مدیا یا آیکون یادآور: یک واحد جای می‌گیرد ولی متن نیست.
+        pos++;
+      }
+    }
+    return lines;
+  }
+}
+
 /// ویرایشگر سند: یک متن پیوسته با چیپ مدیای درون‌خطی (ویس، فایل، لینک،
-/// شیت و طرح) و خط‌های چک‌لیست.
+/// شیت و طرح)، خط‌های چک‌لیست، یادآور روی تسک و روی متن و تنظیمات متن.
 class ItemEditorScreen extends StatefulWidget {
   const ItemEditorScreen({super.key, required this.item, this.focusBlockId});
 
@@ -57,11 +138,19 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
 
   /// آخرین بلوک‌های ذخیره‌شده؛ برای نگه داشتن شناسه‌ها هنگام ذخیرهٔ بعدی.
   List<Block> _oldBlocks = <Block>[];
-  Map<String, Task> _tasks = <String, Task>{};
 
   bool _loading = true;
   bool _saving = false;
   bool _pinned = false;
+
+  /// پنل تنظیمات متن بالای نوار ابزار.
+  bool _showTextPanel = false;
+
+  /// جلوی واکنش به ویرایش‌های داخلی خودمان را می‌گیرد.
+  bool _internalEdit = false;
+
+  bool _showTopFade = false;
+  bool _showBottomFade = false;
 
   /// ذخیرهٔ خودکار بعد از توقف تایپ.
   Timer? _saveTimer;
@@ -71,6 +160,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
   void initState() {
     super.initState();
     _pinned = widget.item.isPinned;
+    _scroll.addListener(_onScroll);
     _load();
   }
 
@@ -98,19 +188,276 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       document: doc,
       selection: const TextSelection.collapsed(offset: 0),
     );
-    _docSub = controller.changes.listen((_) => _scheduleSave());
+    _docSub = controller.changes.listen(_onDocChange);
     setState(() {
       _oldBlocks = blocks;
-      _tasks = taskMap;
       _quill = controller;
       _loading = false;
     });
+    WidgetsBinding.instance.addPostFrameCallback((_) => _updateScrollHints());
   }
 
   void _scheduleSave() {
     _saveTimer?.cancel();
     _saveTimer = Timer(const Duration(milliseconds: 700), _save);
   }
+
+  /// اجرای ویرایش داخلی؛ بدون این‌که با تشخیص حذف چیپ یا اینتر تسک قاطی شود.
+  void _runInternal(VoidCallback action) {
+    _internalEdit = true;
+    try {
+      action();
+    } finally {
+      _internalEdit = false;
+    }
+    _scheduleSave();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _updateScrollHints());
+  }
+
+  void _onDocChange(DocChange event) {
+    _scheduleSave();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _updateScrollHints());
+    if (_internalEdit || event.source != ChangeSource.local) return;
+
+    final removed = _removedMediaEmbed(event);
+    if (removed != null) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _handleRemovedMedia(removed),
+      );
+      return;
+    }
+    _handleEmptyTaskEnter();
+  }
+
+  // ---------------------------------------------------------------------------
+  // تشخیص حذف چیپ با بک‌اسپیس
+
+  ({int offset, Embeddable embed, Block block})? _removedMediaEmbed(
+    DocChange event,
+  ) {
+    var offset = 0;
+    for (final op in event.change.toList()) {
+      final len = (op.length ?? 0).toInt();
+      if (op.isInsert) {
+        offset += len;
+        continue;
+      }
+      if (!op.isDelete) {
+        offset += len;
+        continue;
+      }
+      if (len != 1) {
+        offset += len;
+        continue;
+      }
+      final found = _embedAtOffset(event.before, offset);
+      if (found != null) return (offset: offset, embed: found.$1, block: found.$2);
+      offset += len;
+    }
+    return null;
+  }
+
+  (Embeddable, Block)? _embedAtOffset(Delta delta, int offset) {
+    var pos = 0;
+    for (final op in delta.toList()) {
+      final len = (op.length ?? 0).toInt();
+      if (offset >= pos && offset < pos + len) {
+        final data = op.data;
+        Embeddable? embed;
+        if (data is Embeddable) {
+          embed = data;
+        } else if (data is Map) {
+          embed = Embeddable.fromJson(Map<String, dynamic>.from(data));
+        }
+        if (embed != null && embed.type == kMediaEmbedType) {
+          final block = decodeMediaEmbed(embed.data, itemId: _item.id);
+          if (block != null) return (embed, block);
+        }
+        return null;
+      }
+      pos += len;
+    }
+    return null;
+  }
+
+  Future<void> _handleRemovedMedia(
+    ({int offset, Embeddable embed, Block block}) removed,
+  ) async {
+    final quill = _quill;
+    if (!mounted || quill == null) return;
+    // اول چیپ را سر جایش برمی‌گردانیم، بعد اجازهٔ حذف می‌پرسیم.
+    _runInternal(() {
+      quill.replaceText(
+        removed.offset,
+        0,
+        removed.embed,
+        TextSelection.collapsed(offset: removed.offset + 1),
+      );
+    });
+    final ok = await _confirmDeleteMedia(removed.block);
+    if (!ok || !mounted) return;
+    final index = _embedIndex(removed.block.id);
+    if (index == null) return;
+    _runInternal(() => quill.replaceText(index, 1, '', null));
+    await _save();
+  }
+
+  /// پنجرهٔ قشنگ تأیید حذف مدیا با نام مورد.
+  Future<bool> _confirmDeleteMedia(Block block) async {
+    final label = switch (block.kind) {
+      BlockKind.file => 'فایل',
+      BlockKind.voice => 'ویس',
+      BlockKind.link => 'لینک',
+      BlockKind.sheet => 'جدول',
+      BlockKind.sketch => 'طرح',
+      _ => 'مورد',
+    };
+    final title = switch (block.kind) {
+      BlockKind.file => ((block.data['name'] as String?) ?? 'پیوست'),
+      BlockKind.sheet => 'جدول',
+      BlockKind.sketch => 'طرح',
+      BlockKind.voice => 'ویس',
+      BlockKind.link => 'لینک',
+      _ => 'مورد',
+    };
+    final color = switch (block.kind) {
+      BlockKind.file => const Color(0xFFC0392B),
+      BlockKind.voice => const Color(0xFF128C7E),
+      BlockKind.link => const Color(0xFF2F8FD0),
+      BlockKind.sheet => const Color(0xFF1F7A4D),
+      BlockKind.sketch => const Color(0xFF7C4DBE),
+      _ => AppTheme.primary,
+    };
+    final icon = switch (block.kind) {
+      BlockKind.file => Icons.attach_file,
+      BlockKind.voice => Icons.mic_none,
+      BlockKind.link => Icons.link,
+      BlockKind.sheet => Icons.grid_on,
+      BlockKind.sketch => Icons.gesture,
+      _ => Icons.delete_outline,
+    };
+    final result = await showDialog<bool>(
+      context: context,
+      barrierColor: Colors.black.withValues(alpha: 0.35),
+      builder: (dialogContext) => Dialog(
+        backgroundColor: AppTheme.surface,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(26)),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(22, 22, 22, 18),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 54,
+                height: 54,
+                decoration: BoxDecoration(
+                  color: color.withValues(alpha: 0.14),
+                  shape: BoxShape.circle,
+                ),
+                child: Icon(icon, color: color, size: 26),
+              ),
+              const SizedBox(height: 14),
+              Text(
+                'حذف $label؟',
+                style: const TextStyle(
+                  fontSize: 16.5,
+                  fontWeight: FontWeight.w700,
+                  color: AppTheme.ink,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                '«$title» از سند حذف شود؟',
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  height: 1.7,
+                  color: AppTheme.subtle,
+                ),
+              ),
+              const SizedBox(height: 18),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(vertical: 12),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                      ),
+                      onPressed: () => Navigator.pop(dialogContext, false),
+                      child: const Text('خیر'),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: FilledButton(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: const Color(0xFFC0392B),
+                        padding: const EdgeInsets.symmetric(vertical: 12),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                      ),
+                      onPressed: () => Navigator.pop(dialogContext, true),
+                      child: const Text('بله'),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    return result ?? false;
+  }
+
+  // ---------------------------------------------------------------------------
+  // اینتر روی تسک خالی: همان خط عادی می‌شود
+
+  void _handleEmptyTaskEnter() {
+    final quill = _quill;
+    if (quill == null) return;
+    final selection = quill.selection;
+    if (!selection.isValid || !selection.isCollapsed) return;
+    final cursor = selection.baseOffset;
+    final lines = _DocLine.parse(quill.document);
+    var index = -1;
+    for (var i = 0; i < lines.length; i++) {
+      final line = lines[i];
+      if (cursor >= line.start && cursor < line.start + line.length) {
+        index = i;
+        break;
+      }
+    }
+    if (index <= 0) return;
+    final line = lines[index];
+    final prev = lines[index - 1];
+    if (!line.isTask || line.contentLength != 0 || cursor != line.start) {
+      return;
+    }
+    if (!prev.isTask || prev.contentLength != 0) return;
+
+    _runInternal(() {
+      // خط تسک خالی قبلی و این خط یکی می‌شوند و خط عادی می‌شود.
+      quill.replaceText(
+        line.start - 1,
+        1,
+        '',
+        TextSelection.collapsed(offset: line.start - 1),
+      );
+      quill.formatText(
+        prev.start,
+        1,
+        Attribute.clone(Attribute.unchecked, null),
+      );
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // ذخیره
 
   Future<void> _save() async {
     final quill = _quill;
@@ -160,16 +507,10 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       tasks = await Services.tasks.byItem(_item.id);
     }
 
-    final taskMap = <String, Task>{};
-    for (final task in tasks) {
-      if (task.blockId != null) taskMap[task.blockId!] = task;
-    }
-
     if (!mounted) return;
     setState(() {
       _item = saved;
       _oldBlocks = savedBlocks;
-      _tasks = taskMap;
       _saving = false;
     });
 
@@ -205,44 +546,32 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     return docLen - 1;
   }
 
-  void _insertNewLine() {
-    final quill = _quill!;
-    final index = _cursorIndex;
-    quill.replaceText(
-      index,
-      0,
-      '\n',
-      TextSelection.collapsed(offset: index + 1),
-    );
+  /// دکمهٔ تسک: خط تسک → متن عادی؛ خط عادی → تسک.
+  void _toggleTaskLine() {
+    final quill = _quill;
+    if (quill == null) return;
+    final style = quill.getSelectionStyle();
+    final isTask = isTaskListValue(rawAttributes(style.attributes)['list']);
+    _runInternal(() {
+      quill.formatSelection(
+        isTask ? Attribute.clone(Attribute.unchecked, null) : Attribute.unchecked,
+      );
+    });
     _editorFocus.requestFocus();
-    _scheduleSave();
-  }
-
-  void _insertTask() {
-    final quill = _quill!;
-    final index = _cursorIndex;
-    quill.replaceText(
-      index,
-      0,
-      '\n',
-      TextSelection.collapsed(offset: index + 1),
-    );
-    quill.formatSelection(Attribute.unchecked);
-    _editorFocus.requestFocus();
-    _scheduleSave();
   }
 
   /// مدیا را در جای مکان‌نما، وسط متن می‌گذارد.
   void _insertMedia(Block media) {
     final quill = _quill!;
     final index = _cursorIndex;
-    quill.replaceText(
-      index,
-      0,
-      encodeMediaBlock(media),
-      TextSelection.collapsed(offset: index + 1),
-    );
-    _scheduleSave();
+    _runInternal(() {
+      quill.replaceText(
+        index,
+        0,
+        encodeMediaBlock(media),
+        TextSelection.collapsed(offset: index + 1),
+      );
+    });
   }
 
   Block _newBlock(BlockKind kind, {Map<String, dynamic> data = const {}}) {
@@ -259,25 +588,34 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
   }
 
   Future<void> _addMedia(BlockKind kind) async {
-    final Block block;
     if (kind == BlockKind.sheet) {
-      block = _newBlock(
-        kind,
-        data: {
-          'rows': [
-            ['', '', ''],
-            ['', '', ''],
-            ['', '', ''],
-          ],
-          'selectedColumn': 0,
-        },
-      );
-    } else if (kind == BlockKind.sketch) {
-      block = _newBlock(kind, data: {'strokes': <List<double>>[]});
-    } else {
-      block = _newBlock(kind);
+      // اول ویرایشگر تمام‌صفحهٔ جدول باز می‌شود؛ با «تمام» چیپ در متن می‌آید.
+      final result = await showSheetEditor(context, {
+        'rows': [
+          ['', '', ''],
+          ['', '', ''],
+          ['', '', ''],
+        ],
+        'selectedColumn': 0,
+      });
+      if (result == null || !mounted) return;
+      _insertMedia(_newBlock(kind, data: result));
+      await _save();
+      return;
     }
-    _insertMedia(block);
+    if (kind == BlockKind.sketch) {
+      // اول حالت طراحی تمام‌صفحه باز می‌شود؛ با «تمام» چیپ در متن می‌آید.
+      final result = await showSketchEditor(context, const <SketchStroke>[]);
+      if (result == null || !mounted) return;
+      _insertMedia(
+        _newBlock(kind, data: {
+          'strokes': result.map((stroke) => stroke.toJson()).toList(),
+        }),
+      );
+      await _save();
+      return;
+    }
+    _insertMedia(_newBlock(kind));
     await _save();
   }
 
@@ -308,19 +646,36 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     await _save();
   }
 
-  /// یک نشانی اینترنتی را به‌عنوان چیپ لینک درج می‌کند.
+  /// دیالوگ دو خانه‌ای لینک: «متن لینک» و «آدرس».
   Future<void> _addLinkBlock() async {
-    final controller = TextEditingController();
-    final input = await showDialog<String>(
+    final titleController = TextEditingController();
+    final urlController = TextEditingController();
+    final input = await showDialog<({String title, String url})>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: const Text('افزودن لینک'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          keyboardType: TextInputType.url,
-          textDirection: TextDirection.ltr,
-          decoration: const InputDecoration(hintText: 'https://example.com'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: titleController,
+              autofocus: true,
+              decoration: const InputDecoration(
+                labelText: 'متن لینک',
+                hintText: 'مثلاً سایت من',
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: urlController,
+              keyboardType: TextInputType.url,
+              textDirection: TextDirection.ltr,
+              decoration: const InputDecoration(
+                labelText: 'آدرس',
+                hintText: 'https://example.com',
+              ),
+            ),
+          ],
         ),
         actions: [
           TextButton(
@@ -328,13 +683,17 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
             child: const Text('انصراف'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, controller.text),
+            onPressed: () => Navigator.pop(dialogContext, (
+              title: titleController.text.trim(),
+              url: urlController.text.trim(),
+            )),
             child: const Text('افزودن'),
           ),
         ],
       ),
     );
-    final raw = (input ?? '').trim();
+    if (input == null) return;
+    final raw = input.url;
     if (raw.isEmpty) return;
 
     final withScheme = raw.startsWith('http://') || raw.startsWith('https://')
@@ -349,12 +708,13 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       }
       return;
     }
+    final title = input.title.isEmpty ? uri.host : input.title;
 
     _insertMedia(
       _newBlock(
         BlockKind.link,
-        data: {'url': uri.toString(), 'title': uri.host},
-      ).copyWith(text: uri.toString()),
+        data: {'url': uri.toString(), 'title': title},
+      ).copyWith(text: title),
     );
     await _save();
   }
@@ -430,197 +790,556 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     final block = _mediaBlock(blockId);
     if (quill == null || index == null || block == null) return;
     final updated = block.copyWith(data: data);
-    quill.replaceText(index, 1, encodeMediaBlock(updated), null);
-    _scheduleSave();
+    _runInternal(() => quill.replaceText(index, 1, encodeMediaBlock(updated), null));
   }
 
   void _deleteMedia(String blockId) {
     final quill = _quill;
     final index = _embedIndex(blockId);
     if (quill == null || index == null) return;
-    quill.replaceText(index, 1, '', null);
-    _scheduleSave();
-  }
-
-  /// منوی کوتاه هر چیپ: حذف.
-  Future<void> _showMediaMenu(String blockId) async {
-    await showSoftSheet<void>(
-      context,
-      (sheetContext) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.delete_outline),
-              title: const Text('حذف'),
-              onTap: () {
-                Navigator.pop(sheetContext);
-                _deleteMedia(blockId);
-              },
-            ),
-            const SizedBox(height: 8),
-          ],
-        ),
-      ),
-    );
+    _runInternal(() => quill.replaceText(index, 1, '', null));
   }
 
   // ---------------------------------------------------------------------------
-  // یادآور تسک
+  // یادآورها (تسک و متن)
 
-  /// شمارهٔ خط تسک در زیر مکان‌نما؛ اگر روی خط تسک نباشد null.
-  int? _taskOrdinalAtCursor() {
+  /// پیدا کردن embed یادآور با نوع و شناسه؛ جایگاه و داده را برمی‌گرداند.
+  ({int index, Map<String, dynamic> data})? _findEmbed({
+    required String type,
+    required String id,
+  }) {
     final quill = _quill;
     if (quill == null) return null;
-    final offset = _cursorIndex;
-    var newlinesBefore = 0;
-    var pos = 0;
+    var index = 0;
     for (final op in quill.document.toDelta().toList()) {
       final data = op.data;
       if (data is String) {
-        for (var i = 0; i < data.length; i++) {
-          if (pos + i >= offset) break;
-          if (data[i] == '\n') newlinesBefore++;
-        }
-        pos += data.length;
-      } else {
-        pos += 1;
+        index += data.length;
+        continue;
       }
-    }
-    final cursorLine = newlinesBefore;
-    var line = 0;
-    var ordinal = 0;
-    for (final op in quill.document.toDelta().toList()) {
-      final data = op.data;
-      if (data is! String) continue;
-      final list = op.attributes?['list'];
-      final isTask = list == 'unchecked' || list == 'checked';
-      for (var i = 0; i < data.length; i++) {
-        if (data[i] != '\n') continue;
-        if (isTask) {
-          if (line == cursorLine) return ordinal;
-          ordinal++;
-        }
-        line++;
+      Embeddable? embed;
+      if (data is Embeddable) {
+        embed = data;
+      } else if (data is Map) {
+        embed = Embeddable.fromJson(Map<String, dynamic>.from(data));
       }
+      if (embed != null && embed.type == type) {
+        final map = decodeReminderEmbed(embed.data);
+        if (map != null && map['id'] == id) {
+          return (index: index, data: map);
+        }
+      }
+      index += 1;
     }
     return null;
   }
 
+  ({int index, Map<String, dynamic> data})? _reminderInRange(
+    int start,
+    int end,
+  ) {
+    final quill = _quill;
+    if (quill == null) return null;
+    var index = 0;
+    for (final op in quill.document.toDelta().toList()) {
+      final data = op.data;
+      if (data is String) {
+        index += data.length;
+        continue;
+      }
+      Embeddable? embed;
+      if (data is Embeddable) {
+        embed = data;
+      } else if (data is Map) {
+        embed = Embeddable.fromJson(Map<String, dynamic>.from(data));
+      }
+      if (embed != null &&
+          embed.type == kTaskReminderEmbedType &&
+          index >= start &&
+          index < end) {
+        final map = decodeReminderEmbed(embed.data);
+        if (map != null) return (index: index, data: map);
+      }
+      index += 1;
+    }
+    return null;
+  }
+
+  /// دکمهٔ ساعت نوار ابزار: یادآور خط تسک زیر مکان‌نما.
   Future<void> _pickReminderForCurrentTask() async {
-    if (_taskOrdinalAtCursor() == null) {
+    final quill = _quill;
+    if (quill == null) return;
+    final cursor = _cursorIndex;
+    final lines = _DocLine.parse(quill.document);
+    _DocLine? line;
+    for (final candidate in lines) {
+      if (cursor >= candidate.start &&
+          cursor < candidate.start + candidate.length) {
+        line = candidate;
+        break;
+      }
+    }
+    if (line == null || !line.isTask) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('مکان‌نما را روی یک خط تسک بگذار')),
       );
       return;
     }
-    // اول ذخیره تا تسک در دیتابیس ساخته شود.
-    await _save();
-    if (!mounted) return;
-    final ordinal = _taskOrdinalAtCursor();
-    final taskBlocks = _oldBlocks
-        .where((b) => b.kind == BlockKind.task)
-        .toList();
-    if (ordinal == null || ordinal >= taskBlocks.length) return;
-    final block = taskBlocks[ordinal];
 
-    final current = DualDate.fromMs(block.data['dueAt'] as int?);
-    final now = DateTime.now();
-    final existing = _tasks[block.id];
+    final existing = _reminderInRange(line.start, line.start + line.length);
+    final id = (existing?.data['id'] as String?) ?? newId();
+    final currentAt = (existing?.data['at'] as num?)?.toInt() ?? 0;
+    final currentRepeat = (existing?.data['repeat'] as String?) ?? '';
 
-    final date = await showDatePicker(
-      context: context,
-      initialDate: current ?? now,
-      firstDate: DateTime(now.year - 1),
-      lastDate: DateTime(now.year + 5),
-      helpText: 'تاریخ یادآور',
-    );
-    if (date == null || !mounted) return;
+    if (existing == null) {
+      final insertAt = line.start + line.length - 1;
+      _runInternal(() {
+        quill.replaceText(
+          insertAt,
+          0,
+          encodeTaskReminder(id: id, at: 0, repeat: ''),
+          null,
+        );
+      });
+    }
 
-    final time = await showTimePicker(
-      context: context,
-      initialTime: TimeOfDay.fromDateTime(current ?? now),
-      helpText: 'ساعت یادآور',
+    final value = await pickReminder(
+      context,
+      current: currentAt > 0 ? DualDate.fromMs(currentAt) : null,
+      repeat: currentRepeat,
     );
     if (!mounted) return;
-
-    final due = DateTime(
-      date.year,
-      date.month,
-      date.day,
-      time?.hour ?? 9,
-      time?.minute ?? 0,
-    );
-
-    final repeatRule = await _pickRepeat(
-      existing?.repeatRule ?? (block.data['repeat'] as String? ?? ''),
-    );
-    if (repeatRule == null || !mounted) return;
-
-    if (existing != null) {
-      await Services.tasks.reschedule(existing.id, due, remindAt: due);
-      await Services.tasks.setRepeat(existing.id, repeatRule);
-      final updated = await Services.tasks.byId(existing.id);
-      if (updated != null && mounted) {
-        setState(() => _tasks[block.id] = updated);
+    if (value == null) {
+      if (existing == null) {
+        final added = _findEmbed(type: kTaskReminderEmbedType, id: id);
+        if (added != null) {
+          _runInternal(() => quill.replaceText(added.index, 1, '', null));
+        }
       }
+      return;
     }
-
-    final index = _oldBlocks.indexWhere((b) => b.id == block.id);
-    if (index != -1) {
-      _oldBlocks[index] = _oldBlocks[index].copyWith(
-        data: {
-          ..._oldBlocks[index].data,
-          'dueAt': DualDate.toMs(due),
-          'remindAt': DualDate.toMs(due),
-          'repeat': repeatRule,
-        },
+    final found = _findEmbed(type: kTaskReminderEmbedType, id: id);
+    if (found == null) return;
+    _runInternal(() {
+      quill.replaceText(
+        found.index,
+        1,
+        encodeTaskReminder(
+          id: id,
+          at: DualDate.toMs(value.at),
+          repeat: value.repeat,
+        ),
+        null,
       );
-    }
+    });
+    _editorFocus.requestFocus();
     await _save();
   }
 
-  /// انتخاب قاعدهٔ تکرار در یک شیت کوچک. `null` یعنی کاربر رد کرد.
-  Future<String?> _pickRepeat(String current) {
-    return showSoftSheet<String>(
+  /// ویرایش یادآور تسکی که روی آیکون ساعتش زده شده.
+  Future<void> _editTaskReminder(Map<String, dynamic> data) async {
+    final quill = _quill;
+    final id = data['id'] as String?;
+    if (quill == null || id == null) return;
+    final at = (data['at'] as num?)?.toInt() ?? 0;
+    final value = await pickReminder(
       context,
-      (sheetContext) => Container(
-        decoration: const BoxDecoration(
-          color: Color(0xFFFBFAF7),
-          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      current: at > 0 ? DualDate.fromMs(at) : null,
+      repeat: (data['repeat'] as String?) ?? '',
+    );
+    if (value == null || !mounted) return;
+    final found = _findEmbed(type: kTaskReminderEmbedType, id: id);
+    if (found == null) return;
+    _runInternal(() {
+      quill.replaceText(
+        found.index,
+        1,
+        encodeTaskReminder(
+          id: id,
+          at: DualDate.toMs(value.at),
+          repeat: value.repeat,
         ),
-        child: SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 16, 20, 6),
-                child: Align(
-                  alignment: Alignment.centerRight,
-                  child: Text(
-                    'تکرار کار',
-                    style: Theme.of(sheetContext).textTheme.titleMedium,
+        null,
+      );
+    });
+    await _save();
+  }
+
+  /// ویرایش یادآور متنی که روی آیکون ساعتش زده شده.
+  Future<void> _editTextAlarm(Map<String, dynamic> data) async {
+    final quill = _quill;
+    final id = data['id'] as String?;
+    if (quill == null || id == null) return;
+    final at = (data['at'] as num?)?.toInt() ?? 0;
+    final value = await pickReminder(
+      context,
+      current: at > 0 ? DualDate.fromMs(at) : null,
+      repeat: (data['repeat'] as String?) ?? '',
+    );
+    if (value == null || !mounted) return;
+    final found = _findEmbed(type: kTextAlarmEmbedType, id: id);
+    if (found == null) return;
+    _runInternal(() {
+      quill.replaceText(
+        found.index,
+        1,
+        encodeTextAlarm(
+          id: id,
+          at: DualDate.toMs(value.at),
+          repeat: value.repeat,
+        ),
+        null,
+      );
+    });
+    await _save();
+  }
+
+  /// «ساعت» در منوی انتخاب متن: زیر متن انتخاب‌شده خط و آیکون ساعت وسط آن.
+  Future<void> _addReminderOnSelection(TextSelection selection) async {
+    final quill = _quill;
+    if (quill == null || selection.isCollapsed) return;
+    final start = selection.start;
+    final end = selection.end;
+    final value = await pickReminder(context);
+    if (value == null || !mounted) return;
+
+    final id = newId();
+    final at = DualDate.toMs(value.at);
+    // وسط انتخاب؛ اگر وسط یک کاراکتر دو بایتی بود، یکی عقب‌تر.
+    final plain = quill.document.toPlainText();
+    var mid = start + (end - start) ~/ 2;
+    if (mid > 0 && mid < plain.length) {
+      final code = plain.codeUnitAt(mid);
+      if (code >= 0xDC00 && code <= 0xDFFF) mid -= 1;
+    }
+    if (mid < start) mid = start;
+    if (mid > end) mid = end;
+
+    _runInternal(() {
+      quill.replaceText(
+        mid,
+        0,
+        encodeTextAlarm(id: id, at: at, repeat: value.repeat),
+        null,
+      );
+      final attr = Attribute(kAlarmAttrKey, AttributeScope.inline, id);
+      if (mid > start) quill.formatText(start, mid - start, attr);
+      if (end > mid) quill.formatText(mid + 1, end - mid, attr);
+    });
+    await _save();
+  }
+
+  // ---------------------------------------------------------------------------
+  // تنظیمات متن
+
+  void _toggleInline(Attribute attribute, bool active) {
+    final quill = _quill;
+    if (quill == null) return;
+    _runInternal(() {
+      quill.formatSelection(
+        active ? Attribute.clone(attribute, null) : attribute,
+      );
+    });
+    _editorFocus.requestFocus();
+  }
+
+  void _applyAttr(Attribute attribute) {
+    final quill = _quill;
+    if (quill == null) return;
+    _runInternal(() => quill.formatSelection(attribute));
+    _editorFocus.requestFocus();
+  }
+
+  Widget _buildTextPanel(QuillController quill) {
+    return ListenableBuilder(
+      listenable: quill,
+      builder: (context, _) {
+        final attrs = rawAttributes(quill.getSelectionStyle().attributes);
+        final bold = attrs['bold'] == true;
+        final italic = attrs['italic'] == true;
+        final underline = attrs['underline'] == true;
+        final font = attrs['font'] as String?;
+        final sizeValue = attrs['size'];
+        final color = attrs['color'] as String?;
+        final align = attrs['align'] as String?;
+        final lineHeight = attrs['line-height'];
+
+        return TextFieldTapRegion(
+          child: Container(
+            margin: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+            padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+            decoration: BoxDecoration(
+              color: AppTheme.surface,
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(color: const Color(0xFFEDEBE5)),
+              boxShadow: const [
+                BoxShadow(
+                  color: Color(0x140E2418),
+                  blurRadius: 14,
+                  offset: Offset(0, 5),
+                ),
+              ],
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      const Text(
+                        'اندازه',
+                        style: TextStyle(fontSize: 11, color: AppTheme.subtle),
+                      ),
+                      const SizedBox(width: 6),
+                      for (final size in const [14, 16, 18, 22])
+                        _panelChip(
+                          label: DualDate.persianDigits('$size'),
+                          selected: sizeValue is num && sizeValue == size,
+                          onTap: () => _applyAttr(
+                            Attribute.clone(Attribute.size, size.toDouble()),
+                          ),
+                        ),
+                      Container(
+                        width: 1,
+                        height: 22,
+                        margin: const EdgeInsets.symmetric(horizontal: 8),
+                        color: const Color(0xFFE6E1D6),
+                      ),
+                      const Text(
+                        'فونت',
+                        style: TextStyle(fontSize: 11, color: AppTheme.subtle),
+                      ),
+                      const SizedBox(width: 6),
+                      for (final entry in const [
+                        (null, 'پیش‌فرض'),
+                        ('sans-serif', 'ساده'),
+                        ('serif', 'کتابی'),
+                        ('monospace', 'ماشین'),
+                      ])
+                        _panelChip(
+                          label: entry.$2,
+                          selected: font == entry.$1,
+                          onTap: () => _applyAttr(
+                            Attribute.clone(Attribute.font, entry.$1),
+                          ),
+                        ),
+                    ],
                   ),
                 ),
-              ),
-              for (final rule in RepeatRule.all)
-                ListTile(
-                  leading: Icon(
-                    rule == RepeatRule.none ? Icons.block : Icons.repeat,
-                    size: 20,
+                const SizedBox(height: 6),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      _formatButton(
+                        icon: Icons.format_bold,
+                        tooltip: 'پررنگ',
+                        selected: bold,
+                        onTap: () => _toggleInline(Attribute.bold, bold),
+                      ),
+                      _formatButton(
+                        icon: Icons.format_italic,
+                        tooltip: 'کج',
+                        selected: italic,
+                        onTap: () => _toggleInline(Attribute.italic, italic),
+                      ),
+                      _formatButton(
+                        icon: Icons.format_underlined,
+                        tooltip: 'زیرخط‌دار',
+                        selected: underline,
+                        onTap: () =>
+                            _toggleInline(Attribute.underline, underline),
+                      ),
+                      Container(
+                        width: 1,
+                        height: 22,
+                        margin: const EdgeInsets.symmetric(horizontal: 6),
+                        color: const Color(0xFFE6E1D6),
+                      ),
+                      for (final swatch in _textColors)
+                        GestureDetector(
+                          onTap: () => _applyAttr(
+                            Attribute.clone(Attribute.color, swatch),
+                          ),
+                          child: Container(
+                            width: 22,
+                            height: 22,
+                            margin: const EdgeInsets.symmetric(horizontal: 2.5),
+                            decoration: BoxDecoration(
+                              color: _hexColor(swatch),
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: (color ?? '') == swatch
+                                    ? const Color(0xFF1B1D24)
+                                    : Colors.white,
+                                width: (color ?? '') == swatch ? 2.4 : 1.4,
+                              ),
+                              boxShadow: const [
+                                BoxShadow(
+                                  color: Color(0x22000000),
+                                  blurRadius: 2,
+                                  offset: Offset(0, 1),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      if (color != null)
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          tooltip: 'رنگ پیش‌فرض',
+                          onPressed: () => _applyAttr(
+                            Attribute.clone(Attribute.color, null),
+                          ),
+                          icon: const Icon(Icons.format_color_reset, size: 17),
+                        ),
+                      Container(
+                        width: 1,
+                        height: 22,
+                        margin: const EdgeInsets.symmetric(horizontal: 6),
+                        color: const Color(0xFFE6E1D6),
+                      ),
+                      _formatButton(
+                        icon: Icons.format_align_right,
+                        tooltip: 'راست‌چین',
+                        selected: align == 'right' || align == null,
+                        onTap: () => _applyAttr(
+                          Attribute.clone(Attribute.align, 'right'),
+                        ),
+                      ),
+                      _formatButton(
+                        icon: Icons.format_align_center,
+                        tooltip: 'وسط‌چین',
+                        selected: align == 'center',
+                        onTap: () => _applyAttr(
+                          Attribute.clone(Attribute.align, 'center'),
+                        ),
+                      ),
+                      _formatButton(
+                        icon: Icons.format_align_left,
+                        tooltip: 'چپ‌چین',
+                        selected: align == 'left',
+                        onTap: () => _applyAttr(
+                          Attribute.clone(Attribute.align, 'left'),
+                        ),
+                      ),
+                      Container(
+                        width: 1,
+                        height: 22,
+                        margin: const EdgeInsets.symmetric(horizontal: 6),
+                        color: const Color(0xFFE6E1D6),
+                      ),
+                      const Text(
+                        'فاصلهٔ خطوط',
+                        style: TextStyle(fontSize: 11, color: AppTheme.subtle),
+                      ),
+                      const SizedBox(width: 4),
+                      for (final entry in const [
+                        (1.4, 'کم'),
+                        (1.9, 'معمولی'),
+                        (2.3, 'باز'),
+                        (2.8, 'خیلی باز'),
+                      ])
+                        _panelChip(
+                          label: entry.$2,
+                          selected: lineHeight is num &&
+                              (lineHeight - entry.$1).abs() < 0.05,
+                          onTap: () => _applyAttr(
+                            Attribute.clone(Attribute.lineHeight, entry.$1),
+                          ),
+                        ),
+                    ],
                   ),
-                  title: Text(RepeatRule.label(rule)),
-                  trailing: current == rule
-                      ? const Icon(Icons.check, size: 18)
-                      : null,
-                  onTap: () => Navigator.pop(sheetContext, rule),
                 ),
-              const SizedBox(height: 8),
-            ],
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  static const List<String> _textColors = [
+    '#1E2B24',
+    '#C0392B',
+    '#D9772E',
+    '#B08A3E',
+    '#1F7A4D',
+    '#128C7E',
+    '#2B579A',
+    '#2F8FD0',
+    '#7C4DBE',
+    '#C2478B',
+  ];
+
+  Color _hexColor(String hex) {
+    final cleaned = hex.replaceAll('#', '');
+    final value = int.tryParse(cleaned, radix: 16);
+    if (value == null) return AppTheme.ink;
+    return Color(cleaned.length <= 6 ? 0xFF000000 | value : value);
+  }
+
+  Widget _panelChip({
+    required String label,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 2.5),
+      child: GestureDetector(
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+          decoration: BoxDecoration(
+            color: selected ? AppTheme.primarySoft : const Color(0xFFF6F2E9),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: selected ? AppTheme.primary : const Color(0xFFEDE7DA),
+            ),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+              color: selected ? AppTheme.primary : AppTheme.ink,
+            ),
           ),
         ),
       ),
-      rounded: false,
+    );
+  }
+
+  Widget _formatButton({
+    required IconData icon,
+    required String tooltip,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return Tooltip(
+      message: tooltip,
+      child: GestureDetector(
+        onTap: onTap,
+        child: Container(
+          width: 32,
+          height: 30,
+          margin: const EdgeInsets.symmetric(horizontal: 1.5),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: selected ? AppTheme.primarySoft : Colors.transparent,
+            borderRadius: BorderRadius.circular(9),
+            border: Border.all(
+              color: selected ? AppTheme.primary : Colors.transparent,
+            ),
+          ),
+          child: Icon(
+            icon,
+            size: 18,
+            color: selected ? AppTheme.primary : AppTheme.ink,
+          ),
+        ),
+      ),
     );
   }
 
@@ -730,15 +1449,156 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       VerticalSpacing(0, 0),
       null,
     );
+    // فاصلهٔ سمت راست برای شمردن شماره و چک‌باکس تسک‌ها.
     const list = DefaultListBlockStyle(
       textStyle,
-      HorizontalSpacing(0, 0),
+      HorizontalSpacing(0, 68),
       VerticalSpacing(2, 2),
       VerticalSpacing(0, 0),
       null,
       null,
     );
     return const DefaultStyles(paragraph: paragraph, lists: list);
+  }
+
+  /// زیرخط نازک و فیروزه‌ای زیر متنِ یادآوردار.
+  TextStyle _customStyle(Attribute attribute) {
+    if (attribute.key == kAlarmAttrKey) {
+      return const TextStyle(
+        decoration: TextDecoration.underline,
+        decorationColor: _alarmColor,
+        decorationThickness: 1.1,
+      );
+    }
+    return const TextStyle();
+  }
+
+  /// چک‌باکس خوشگل + شمارهٔ ریز کنار هر تسک.
+  Widget? _taskLeading(Node node, LeadingConfig config) {
+    if (config.attribute != Attribute.unchecked &&
+        config.attribute != Attribute.checked) {
+      return null;
+    }
+    final quill = _quill;
+    if (quill == null) return null;
+    final ordinal = _taskOrdinalFor(node.documentOffset);
+    return Padding(
+      padding: const EdgeInsetsDirectional.only(start: 4, end: 6),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          GestureDetector(
+            onTap: (config.enabled ?? true)
+                ? () => config.onCheckboxTap(!config.value)
+                : null,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 150),
+              width: 19,
+              height: 19,
+              decoration: BoxDecoration(
+                color: config.value ? AppTheme.primary : Colors.white,
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(
+                  color: config.value
+                      ? AppTheme.primary
+                      : AppTheme.primary.withValues(alpha: 0.45),
+                  width: 1.5,
+                ),
+              ),
+              child: config.value
+                  ? const Icon(Icons.check, size: 13, color: Colors.white)
+                  : null,
+            ),
+          ),
+          const SizedBox(width: 5),
+          Container(
+            width: 20,
+            height: 20,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: AppTheme.gold.withValues(alpha: 0.16),
+              shape: BoxShape.circle,
+            ),
+            child: Text(
+              DualDate.persianDigits('$ordinal'),
+              style: const TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w700,
+                color: Color(0xFF8A6524),
+                height: 1.2,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// شمارهٔ ترتیبی تسک (از ۱) بر اساس ترتیب خط‌ها.
+  int _taskOrdinalFor(int lineOffset) {
+    final quill = _quill;
+    if (quill == null) return 1;
+    var count = 0;
+    for (final line in _DocLine.parse(quill.document)) {
+      if (line.start > lineOffset) break;
+      if (line.isTask) count++;
+    }
+    return count < 1 ? 1 : count;
+  }
+
+  void _onScroll() {
+    _updateScrollHints();
+  }
+
+  void _updateScrollHints() {
+    if (!mounted || !_scroll.hasClients) return;
+    final position = _scroll.position;
+    final max = position.maxScrollExtent;
+    final top = position.pixels > 4;
+    final bottom = max > 0 && position.pixels < max - 4;
+    if (top != _showTopFade || bottom != _showBottomFade) {
+      setState(() {
+        _showTopFade = top;
+        _showBottomFade = bottom;
+      });
+    }
+  }
+
+  Future<void> _goToBottom() async {
+    if (!_scroll.hasClients) return;
+    await _scroll.animateTo(
+      _scroll.position.maxScrollExtent,
+      duration: const Duration(milliseconds: 320),
+      curve: Curves.easeOutCubic,
+    );
+  }
+
+  Widget _contextMenuBuilder(
+    BuildContext context,
+    QuillRawEditorState rawEditorState,
+  ) {
+    final items = List<ContextMenuButtonItem>.of(
+      rawEditorState.contextMenuButtonItems,
+    );
+    final selection = _quill?.selection;
+    if (selection != null && !selection.isCollapsed) {
+      final captured = selection;
+      items.add(
+        ContextMenuButtonItem(
+          label: 'ساعت',
+          onPressed: () {
+            ContextMenuController.removeAny();
+            _addReminderOnSelection(captured);
+          },
+        ),
+      );
+    }
+    return TextFieldTapRegion(
+      child: AdaptiveTextSelectionToolbar.buttonItems(
+        buttonItems: items,
+        anchors: rawEditorState.contextMenuAnchors,
+      ),
+    );
   }
 
   @override
@@ -830,126 +1690,268 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                             ),
                           ),
                           Expanded(
-                            child: QuillEditor.basic(
-                              controller: quill,
-                              focusNode: _editorFocus,
-                              scrollController: _scroll,
-                              config: QuillEditorConfig(
-                                placeholder: 'اینجا بنویس…',
-                                padding: const EdgeInsets.fromLTRB(
-                                  16,
-                                  8,
-                                  16,
-                                  24,
-                                ),
-                                checkBoxReadOnly: false,
-                                embedBuilders: [
-                                  _MediaEmbedBuilder(
-                                    itemId: _item.id,
-                                    onChanged: _updateMediaData,
-                                    onLongPress: _showMediaMenu,
+                            child: Stack(
+                              children: [
+                                Positioned.fill(
+                                  child: Scrollbar(
+                                    controller: _scroll,
+                                    thumbVisibility: true,
+                                    thickness: 3,
+                                    radius: const Radius.circular(4),
+                                    interactive: false,
+                                    child: QuillEditor.basic(
+                                      controller: quill,
+                                      focusNode: _editorFocus,
+                                      scrollController: _scroll,
+                                      config: QuillEditorConfig(
+                                        placeholder: 'اینجا بنویس…',
+                                        padding: const EdgeInsets.fromLTRB(
+                                          16,
+                                          8,
+                                          16,
+                                          28,
+                                        ),
+                                        checkBoxReadOnly: false,
+                                        embedBuilders: [
+                                          _MediaEmbedBuilder(
+                                            itemId: _item.id,
+                                            onChanged: _updateMediaData,
+                                            onDeleteRequest: (blockId) async {
+                                              final block = _mediaBlock(blockId);
+                                              if (block == null) return;
+                                              final ok = await _confirmDeleteMedia(
+                                                block,
+                                              );
+                                              if (ok) {
+                                                _deleteMedia(blockId);
+                                                await _save();
+                                              }
+                                            },
+                                          ),
+                                          _TaskReminderEmbedBuilder(
+                                            onTap: _editTaskReminder,
+                                          ),
+                                          _TextAlarmEmbedBuilder(
+                                            onTap: _editTextAlarm,
+                                          ),
+                                        ],
+                                        customStyles: _quillStyles(),
+                                        customStyleBuilder: _customStyle,
+                                        // ignore: experimental_member_use
+                                        customLeadingBlockBuilder:
+                                            _taskLeading,
+                                        contextMenuBuilder:
+                                            _contextMenuBuilder,
+                                      ),
+                                    ),
                                   ),
-                                ],
-                                customStyles: _quillStyles(),
-                              ),
+                                ),
+                                // سایهٔ محو لبهٔ بالا.
+                                if (_showTopFade)
+                                  Positioned(
+                                    top: 0,
+                                    left: 0,
+                                    right: 0,
+                                    height: 22,
+                                    child: IgnorePointer(
+                                      child: DecoratedBox(
+                                        decoration: BoxDecoration(
+                                          gradient: LinearGradient(
+                                            begin: Alignment.topCenter,
+                                            end: Alignment.bottomCenter,
+                                            colors: [
+                                              AppTheme.surface,
+                                              AppTheme.surface.withValues(
+                                                alpha: 0,
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                // سایهٔ محو لبهٔ پایین.
+                                if (_showBottomFade)
+                                  Positioned(
+                                    bottom: 0,
+                                    left: 0,
+                                    right: 0,
+                                    height: 26,
+                                    child: IgnorePointer(
+                                      child: DecoratedBox(
+                                        decoration: BoxDecoration(
+                                          gradient: LinearGradient(
+                                            begin: Alignment.bottomCenter,
+                                            end: Alignment.topCenter,
+                                            colors: [
+                                              AppTheme.surface,
+                                              AppTheme.surface.withValues(
+                                                alpha: 0,
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                // دکمهٔ شناور رفتن به پایین: فقط فلش.
+                                if (_showBottomFade)
+                                  PositionedDirectional(
+                                    bottom: 10,
+                                    end: 12,
+                                    child: Material(
+                                      color: AppTheme.primary,
+                                      shape: const CircleBorder(),
+                                      elevation: 3,
+                                      child: InkWell(
+                                        customBorder: const CircleBorder(),
+                                        onTap: _goToBottom,
+                                        child: const Padding(
+                                          padding: EdgeInsets.all(8),
+                                          child: Icon(
+                                            Icons.keyboard_arrow_down,
+                                            size: 22,
+                                            color: Colors.white,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                              ],
                             ),
                           ),
                         ],
                       ),
                     ),
                   ),
-                  _toolbar(),
+                  if (_showTextPanel) _buildTextPanel(quill),
+                  _toolbar(quill),
                 ],
               ),
       ),
     );
   }
 
-  Widget _toolbar() {
-    final tools = <({IconData icon, String label, VoidCallback onTap})>[
-      (
-        icon: Icons.notes,
-        label: 'خط تازه',
-        onTap: _insertNewLine,
-      ),
-      (
-        icon: Icons.check_box_outlined,
-        label: 'تسک',
-        onTap: _insertTask,
-      ),
-      (
-        icon: Icons.alarm_add,
-        label: 'یادآور',
-        onTap: _pickReminderForCurrentTask,
-      ),
-      (
-        icon: Icons.attach_file,
-        label: 'فایل',
-        onTap: _addFileBlock,
-      ),
-      (
-        icon: Icons.link,
-        label: 'لینک',
-        onTap: _addLinkBlock,
-      ),
-      (
-        icon: Icons.grid_on,
-        label: 'شیت',
-        onTap: () => _addMedia(BlockKind.sheet),
-      ),
-      (
-        icon: Icons.mic_none,
-        label: 'ویس',
-        onTap: _addVoiceBlock,
-      ),
-      (
-        icon: Icons.gesture,
-        label: 'طرح',
-        onTap: () => _addMedia(BlockKind.sketch),
-      ),
-    ];
+  Widget _toolbar(QuillController quill) {
+    return ListenableBuilder(
+      listenable: quill,
+      builder: (context, _) {
+        final isTaskLine = isTaskListValue(
+          rawAttributes(quill.getSelectionStyle().attributes)['list'],
+        );
+        final tools = <({
+          IconData icon,
+          String label,
+          VoidCallback onTap,
+          bool active,
+        })>[
+          (
+            icon: Icons.text_fields,
+            label: 'تنظیمات متن',
+            onTap: () => setState(() => _showTextPanel = !_showTextPanel),
+            active: _showTextPanel,
+          ),
+          (
+            icon: Icons.check_box_outlined,
+            label: 'تسک',
+            onTap: _toggleTaskLine,
+            active: isTaskLine,
+          ),
+          (
+            icon: Icons.alarm_add,
+            label: 'یادآور',
+            onTap: _pickReminderForCurrentTask,
+            active: false,
+          ),
+          (
+            icon: Icons.attach_file,
+            label: 'فایل',
+            onTap: _addFileBlock,
+            active: false,
+          ),
+          (
+            icon: Icons.link,
+            label: 'لینک',
+            onTap: _addLinkBlock,
+            active: false,
+          ),
+          (
+            icon: Icons.grid_on,
+            label: 'شیت',
+            onTap: () => _addMedia(BlockKind.sheet),
+            active: false,
+          ),
+          (
+            icon: Icons.mic_none,
+            label: 'ویس',
+            onTap: _addVoiceBlock,
+            active: false,
+          ),
+          (
+            icon: Icons.gesture,
+            label: 'طرح',
+            onTap: () => _addMedia(BlockKind.sketch),
+            active: false,
+          ),
+        ];
 
-    return SafeArea(
-      top: false,
-      minimum: const EdgeInsets.only(bottom: 24),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12),
-        child: Container(
-          decoration: BoxDecoration(
-            color: AppTheme.surface,
-            borderRadius: BorderRadius.circular(28),
-            border: Border.all(color: const Color(0xFFEDEBE5)),
-            boxShadow: [
-              BoxShadow(
-                color: AppTheme.primary.withOpacity(0.12),
-                blurRadius: 18,
-                offset: const Offset(0, 6),
-              ),
-            ],
-          ),
-          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-            children: [
-              for (final tool in tools)
-                Tooltip(
-                  message: tool.label,
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(14),
-                    onTap: tool.onTap,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 10,
-                      ),
-                      child: Icon(tool.icon, size: 21),
+        return SafeArea(
+          top: false,
+          minimum: const EdgeInsets.only(bottom: 24),
+          child: TextFieldTapRegion(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: Container(
+                decoration: BoxDecoration(
+                  color: AppTheme.surface,
+                  borderRadius: BorderRadius.circular(28),
+                  border: Border.all(color: const Color(0xFFEDEBE5)),
+                  boxShadow: [
+                    BoxShadow(
+                      color: AppTheme.primary.withOpacity(0.12),
+                      blurRadius: 18,
+                      offset: const Offset(0, 6),
                     ),
-                  ),
+                  ],
                 ),
-            ],
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  children: [
+                    for (final tool in tools)
+                      Tooltip(
+                        message: tool.label,
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(14),
+                          onTap: tool.onTap,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 10,
+                            ),
+                            decoration: BoxDecoration(
+                              color: tool.active
+                                  ? AppTheme.primarySoft
+                                  : Colors.transparent,
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Icon(
+                              tool.icon,
+                              size: 21,
+                              color: tool.active
+                                  ? AppTheme.primary
+                                  : AppTheme.ink,
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 }
@@ -959,12 +1961,12 @@ class _MediaEmbedBuilder extends EmbedBuilder {
   const _MediaEmbedBuilder({
     required this.itemId,
     required this.onChanged,
-    required this.onLongPress,
+    required this.onDeleteRequest,
   });
 
   final String itemId;
   final void Function(String blockId, Map<String, dynamic> data) onChanged;
-  final void Function(String blockId) onLongPress;
+  final Future<void> Function(String blockId) onDeleteRequest;
 
   @override
   String get key => kMediaEmbedType;
@@ -985,9 +1987,118 @@ class _MediaEmbedBuilder extends EmbedBuilder {
       child: InlineMediaChip(
         block: block,
         onChanged: (data) => onChanged(block.id, data),
-        onLongPress: () => onLongPress(block.id),
+        onLongPress: () => onDeleteRequest(block.id),
       ),
     );
+  }
+}
+
+/// آیکون ساعت کنار خط تسک یادآوردار.
+class _TaskReminderEmbedBuilder extends EmbedBuilder {
+  const _TaskReminderEmbedBuilder({required this.onTap});
+
+  final void Function(Map<String, dynamic> data) onTap;
+
+  @override
+  String get key => kTaskReminderEmbedType;
+
+  @override
+  bool get expanded => false;
+
+  @override
+  Widget build(BuildContext context, EmbedContext embedContext) {
+    final data = decodeReminderEmbed(embedContext.node.value.data);
+    if (data == null) return const SizedBox.shrink();
+    final at = (data['at'] as num?)?.toInt() ?? 0;
+    final repeat = (data['repeat'] as String?) ?? '';
+    final label = at > 0
+        ? '${DualDate.dueLabel(DualDate.fromMs(at))}'
+              '${repeat.isEmpty ? '' : ' · ${_repeatLabel(repeat)}'}'
+        : 'یادآور';
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 3),
+      child: Tooltip(
+        message: label,
+        child: GestureDetector(
+          onTap: () => onTap(data),
+          child: Container(
+            width: 24,
+            height: 24,
+            decoration: BoxDecoration(
+              color: _reminderColor.withValues(alpha: 0.16),
+              shape: BoxShape.circle,
+              border: Border.all(color: _reminderColor.withValues(alpha: 0.5)),
+            ),
+            child: const Icon(Icons.alarm, size: 14, color: _reminderColor),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// آیکون ساعت وسط خط زیر متنِ یادآوردار.
+class _TextAlarmEmbedBuilder extends EmbedBuilder {
+  const _TextAlarmEmbedBuilder({required this.onTap});
+
+  final void Function(Map<String, dynamic> data) onTap;
+
+  @override
+  String get key => kTextAlarmEmbedType;
+
+  @override
+  bool get expanded => false;
+
+  @override
+  Widget build(BuildContext context, EmbedContext embedContext) {
+    final data = decodeReminderEmbed(embedContext.node.value.data);
+    if (data == null) return const SizedBox.shrink();
+    final at = (data['at'] as num?)?.toInt() ?? 0;
+    final repeat = (data['repeat'] as String?) ?? '';
+    final label = at > 0
+        ? '${DualDate.dueLabel(DualDate.fromMs(at))}'
+              '${repeat.isEmpty ? '' : ' · ${_repeatLabel(repeat)}'}'
+        : 'یادآور';
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 1),
+      child: Tooltip(
+        message: label,
+        child: GestureDetector(
+          onTap: () => onTap(data),
+          behavior: HitTestBehavior.opaque,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.alarm, size: 15, color: _alarmColor),
+              Container(
+                width: 30,
+                height: 1.4,
+                margin: const EdgeInsets.only(top: 1),
+                decoration: BoxDecoration(
+                  color: _alarmColor,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+String _repeatLabel(String rule) {
+  switch (rule) {
+    case 'daily':
+      return 'هر روز';
+    case 'weekly':
+      return 'هر هفته';
+    case 'monthly':
+      return 'هر ماه';
+    case 'yearly':
+      return 'هر سال';
+    default:
+      return rule;
   }
 }
 
