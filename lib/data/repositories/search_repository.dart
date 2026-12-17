@@ -119,16 +119,7 @@ class SearchRepository {
       buffer.writeln(row['title'] as String? ?? '');
     }
 
-    final files = await db.query(
-      'files',
-      where: 'item_id = ?',
-      whereArgs: [itemId],
-    );
-    for (final row in files) {
-      buffer.writeln(row['original_name'] as String? ?? '');
-      buffer.writeln(row['extracted_text'] as String? ?? '');
-    }
-
+    // متن فایل‌های پیوست فقط در ایندکس خود فایل می‌آید، نه یادداشت.
     await db.insert('search_index', {
       'doc_id': itemId,
       'kind': 'item',

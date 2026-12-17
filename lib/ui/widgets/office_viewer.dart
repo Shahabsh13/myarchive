@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:open_filex/open_filex.dart';
 
 import '../../core/dates.dart';
+import '../../core/highlight.dart';
 import '../../core/services.dart';
 import '../../data/models/file_record.dart';
 import '../../services/xlsx_reader.dart';
@@ -30,11 +31,15 @@ class XlsxViewer extends StatefulWidget {
     this.maxRows = 500,
     this.maxColumns = 40,
     this.height = 300,
+    this.highlight,
   });
 
   final FileRecord record;
   final int maxRows;
   final int maxColumns;
+
+  /// عبارتی که از جستجو آمده و باید در سلول‌ها هایلایت شود.
+  final String? highlight;
 
   /// اگر null باشد، جدول بقیهٔ ارتفاع موجود را پر می‌کند (حالت تمام‌صفحه).
   final double? height;
@@ -420,6 +425,7 @@ class _XlsxViewerState extends State<XlsxViewer> {
         ? rows[row][column]
         : '';
     final trimmed = value.trim();
+    final matched = textMatchesQuery(trimmed, widget.highlight);
     final isNumber = double.tryParse(
           DualDate.persianDigits(trimmed).replaceAll(',', ''),
         ) !=
@@ -437,7 +443,11 @@ class _XlsxViewerState extends State<XlsxViewer> {
             ? AlignmentDirectional.centerStart
             : AlignmentDirectional.centerEnd,
         decoration: BoxDecoration(
-          color: selected ? _excelGreen.withValues(alpha: 0.06) : Colors.white,
+          color: matched
+              ? const Color(0xFFFFE58A)
+              : (selected
+                    ? _excelGreen.withValues(alpha: 0.06)
+                    : Colors.white),
           border: Border(
             left: const BorderSide(color: _gridLine),
             bottom: const BorderSide(color: _gridLine),
@@ -494,9 +504,10 @@ class _XlsxViewerState extends State<XlsxViewer> {
 
 /// صفحهٔ تمام‌صفحهٔ نمایش فایل اکسل.
 class XlsxPreviewPage extends StatefulWidget {
-  const XlsxPreviewPage({super.key, required this.record});
+  const XlsxPreviewPage({super.key, required this.record, this.highlight});
 
   final FileRecord record;
+  final String? highlight;
 
   @override
   State<XlsxPreviewPage> createState() => _XlsxPreviewPageState();
@@ -559,6 +570,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
             height: null,
             maxRows: 1000,
             maxColumns: 60,
+            highlight: widget.highlight,
           ),
         ),
       ),
@@ -571,9 +583,10 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
 /// متن کامل سند را در یک صفحهٔ ساده نشان می‌دهد و دکمه‌های باز کردن در
 /// برنامهٔ اصلی و جایگزینی نسخهٔ جدید را دارد.
 class WordPreviewPage extends StatefulWidget {
-  const WordPreviewPage({super.key, required this.record});
+  const WordPreviewPage({super.key, required this.record, this.highlight});
 
   final FileRecord record;
+  final String? highlight;
 
   @override
   State<WordPreviewPage> createState() => _WordPreviewPageState();
@@ -630,7 +643,11 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
         top: false,
         child: SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-          child: WordTextView(record: _record, maxHeight: 100000),
+          child: WordTextView(
+            record: _record,
+            maxHeight: 100000,
+            highlight: widget.highlight,
+          ),
         ),
       ),
     );
@@ -643,10 +660,12 @@ class WordTextView extends StatelessWidget {
     super.key,
     required this.record,
     this.maxHeight = 280,
+    this.highlight,
   });
 
   final FileRecord record;
   final double maxHeight;
+  final String? highlight;
 
   @override
   Widget build(BuildContext context) {
@@ -689,9 +708,12 @@ class WordTextView extends StatelessWidget {
             for (final paragraph in paragraphs)
               Padding(
                 padding: const EdgeInsets.only(bottom: 6),
-                child: Text(
-                  paragraph,
-                  style: const TextStyle(fontSize: 12.5, height: 1.9),
+                child: Text.rich(
+                  highlightedTextSpan(
+                    text: paragraph,
+                    query: highlight,
+                    style: const TextStyle(fontSize: 12.5, height: 1.9),
+                  ),
                 ),
               ),
           ],

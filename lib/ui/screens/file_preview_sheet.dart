@@ -22,16 +22,20 @@ class FilePreviewSheet extends StatefulWidget {
 
   final FileRecord record;
 
-  static Future<void> show(BuildContext context, FileRecord record) {
+  static Future<void> show(
+    BuildContext context,
+    FileRecord record, {
+    String? highlight,
+  }) {
     // اکسل، Word و PDF تمام‌صفحه و فقط‌خواندنی باز می‌شوند.
     final group = extGroupOf(record.ext);
     Widget? page;
     if (group == 'excel') {
-      page = XlsxPreviewPage(record: record);
+      page = XlsxPreviewPage(record: record, highlight: highlight);
     } else if (group == 'word') {
-      page = WordPreviewPage(record: record);
+      page = WordPreviewPage(record: record, highlight: highlight);
     } else if (group == 'pdf') {
-      page = PdfPreviewPage(record: record);
+      page = PdfPreviewPage(record: record, highlight: highlight);
     }
     if (page != null) {
       return Navigator.of(context).push(

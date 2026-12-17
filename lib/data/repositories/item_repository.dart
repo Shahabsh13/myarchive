@@ -286,16 +286,8 @@ class ItemRepository {
       buffer.writeln((row['title'] as String?) ?? '');
     }
 
-    final files = await txn.query(
-      'files',
-      where: 'item_id = ?',
-      whereArgs: [itemId],
-    );
-    for (final row in files) {
-      buffer.writeln((row['original_name'] as String?) ?? '');
-      buffer.writeln((row['extracted_text'] as String?) ?? '');
-    }
-
+    // متن فایل‌های پیوست در ایندکس خود فایل می‌ماند؛ اگر این‌جا هم اضافه شود،
+    // هر کلمه‌ای که در فایل باشد یادداشتِ صاحب فایل را هم پیدا می‌کند.
     await txn.insert('search_index', {
       'doc_id': itemId,
       'kind': 'item',

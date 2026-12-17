@@ -66,16 +66,17 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   Future<void> _openHit(SearchHit hit) async {
+    final query = _controller.text.trim();
     if (hit.isFile) {
       final record = await Services.files.byId(hit.docId);
       if (record != null && mounted) {
-        await FilePreviewSheet.show(context, record);
+        await FilePreviewSheet.show(context, record, highlight: query);
       }
       return;
     }
     final item = await Services.items.byId(hit.docId);
     if (item != null && mounted) {
-      await openItemEditor(context, item);
+      await openItemEditor(context, item, highlight: query);
     }
   }
 

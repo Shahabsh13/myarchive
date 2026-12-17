@@ -226,7 +226,7 @@ class _MediaChip extends StatelessWidget {
               badge,
               const SizedBox(width: 5),
               ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 100),
+                constraints: const BoxConstraints(maxWidth: 124),
                 child: Text(
                   label,
                   maxLines: 1,
@@ -387,9 +387,15 @@ class _FileChipState extends State<_FileChip> {
       _record?.ext ??
       extOf(_name);
 
-  String get _shortName {
+  /// نام کوتاه که پسوند همیشه آخرش دیده شود.
+  String get _labelName {
     final dot = _name.lastIndexOf('.');
-    return dot > 0 ? _name.substring(0, dot) : _name;
+    final ext = dot > 0 ? _name.substring(dot) : '';
+    final base = dot > 0 ? _name.substring(0, dot) : _name;
+    if (_name.length <= 20) return _name;
+    final keep = 20 - ext.length - 1;
+    if (keep < 4) return '…$ext';
+    return '${base.substring(0, keep)}…$ext';
   }
 
   Future<void> _openInApp() async {
@@ -482,7 +488,7 @@ class _FileChipState extends State<_FileChip> {
     return _MediaChip(
       accent: style.color,
       badge: style.badge,
-      label: _shortName,
+      label: _labelName,
       fontSize: widget.fontSize,
       onTap: _onTap,
       onLongPress: widget.onLongPress,

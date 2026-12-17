@@ -9,6 +9,7 @@ import 'package:record/record.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../../core/dates.dart';
+import '../../core/highlight.dart';
 import '../../core/services.dart';
 import '../../core/theme.dart';
 import '../../core/utils.dart';
@@ -26,11 +27,15 @@ Future<void> openItemEditor(
   BuildContext context,
   Item item, {
   String? focusBlockId,
+  String? highlight,
 }) {
   return Navigator.of(context).push(
     MaterialPageRoute<void>(
-      builder: (_) =>
-          ItemEditorScreen(item: item, focusBlockId: focusBlockId),
+      builder: (_) => ItemEditorScreen(
+        item: item,
+        focusBlockId: focusBlockId,
+        highlight: highlight,
+      ),
     ),
   );
 }
@@ -116,12 +121,20 @@ class _DocLine {
 /// ویرایشگر سند: یک متن پیوسته با چیپ مدیای درون‌خطی (ویس، فایل، لینک،
 /// شیت و طرح)، خط‌های چک‌لیست، یادآور روی تسک و روی متن و تنظیمات متن.
 class ItemEditorScreen extends StatefulWidget {
-  const ItemEditorScreen({super.key, required this.item, this.focusBlockId});
+  const ItemEditorScreen({
+    super.key,
+    required this.item,
+    this.focusBlockId,
+    this.highlight,
+  });
 
   final Item item;
 
   /// اگر سند از یک تسک باز شده باشد، همان بلوک نشان داده و برجسته می‌شود.
   final String? focusBlockId;
+
+  /// عبارت جستجوشده که باید در متن هایلایت شود.
+  final String? highlight;
 
   @override
   State<ItemEditorScreen> createState() => _ItemEditorScreenState();
@@ -146,6 +159,13 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
 
   /// پنل تنظیمات متن بالای نوار ابزار.
   bool _showTextPanel = false;
+
+  /// ردیف‌های اندازه/فونت و رنگ فقط وقتی باز باشند دیده می‌شوند.
+  bool _textPanelExpanded = false;
+
+  /// چیپ‌هایی که خودمان الان حذفشان کرده‌ایم تا رویداد حذف دوباره پرسیده نشود.
+  final Set<String> _deletingMedia = {};
+  double _lastScrollPixels = 0;
 
   /// جلوی واکنش به ویرایش‌های داخلی خودمان را می‌گیرد.
   bool _internalEdit = false;
@@ -198,7 +218,36 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       _quill = controller;
       _loading = false;
     });
+    final highlight = widget.highlight?.trim() ?? '';
+    if (highlight.isNotEmpty) _applySearchHighlight(highlight);
     WidgetsBinding.instance.addPostFrameCallback((_) => _updateScrollHints());
+  }
+
+  /// رنگ کردن عبارت جستجوشده در متن، فقط برای نمایش (ذخیره نمی‌شود).
+  void _applySearchHighlight(String query) {
+    final quill = _quill;
+    if (quill == null) return;
+    final ranges = <({int start, int end})>[];
+    var offset = 0;
+    for (final op in quill.document.toDelta().toList()) {
+      if (!op.isInsert) continue;
+      final data = op.data;
+      if (data is String) {
+        for (final r in findQueryRanges(data, query)) {
+          ranges.add((start: offset + r.start, end: offset + r.end));
+        }
+        offset += data.length;
+      } else {
+        offset += 1;
+      }
+    }
+    if (ranges.isEmpty) return;
+    _runInternal(() {
+      final attr = Attribute('searchhl', AttributeScope.inline, '1');
+      for (final r in ranges) {
+        if (r.end > r.start) quill.formatText(r.start, r.end - r.start, attr);
+      }
+    });
   }
 
   void _scheduleSave() {
@@ -225,6 +274,8 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
 
     final removed = _removedMediaEmbed(event);
     if (removed != null) {
+      // حذفی که خودمان شروع کرده‌ایم دوباره پنجرهٔ تأیید باز نکند.
+      if (_deletingMedia.contains(removed.block.id)) return;
       WidgetsBinding.instance.addPostFrameCallback(
         (_) => _handleRemovedMedia(removed),
       );
@@ -292,6 +343,8 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     final ok = await _confirmDeleteMedia(removed.block);
     if (!mounted) return;
     if (ok) {
+      _collapseLineAfterDelete(removed.offset);
+      _showDeleted(removed.block);
       await _save();
       return;
     }
@@ -308,6 +361,51 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       );
     });
     await _save();
+  }
+
+  /// اگر بعد از حذف چیپ، خط خالی مانده باشد، خط برداشته می‌شود تا جای خالی نماند.
+  void _collapseLineAfterDelete(int index) {
+    final quill = _quill;
+    if (quill == null) return;
+    final docLen = quill.document.length;
+    final lines = _DocLine.parse(quill.document);
+    _DocLine? target;
+    for (final line in lines) {
+      if (index >= line.start && index <= line.start + line.length) {
+        target = line;
+        break;
+      }
+    }
+    if (target == null || target.contentLength != 0) return;
+    // آخرین خط سند را نمی‌شود حذف کرد؛ خط خالی وسط یا اول برداشته می‌شود.
+    if (target.start + 1 >= docLen) {
+      if (target.start == 0) return;
+      _runInternal(
+        () => quill.replaceText(target!.start - 1, 1, '', null),
+      );
+      return;
+    }
+    _runInternal(() => quill.replaceText(target!.start, 1, '', null));
+  }
+
+  void _showDeleted(Block block) {
+    if (!mounted) return;
+    final label = switch (block.kind) {
+      BlockKind.file => 'فایل',
+      BlockKind.voice => 'ویس',
+      BlockKind.link => 'لینک',
+      BlockKind.sheet => 'جدول',
+      BlockKind.sketch => 'طرح',
+      _ => 'مورد',
+    };
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text('$label حذف شد'),
+          duration: const Duration(milliseconds: 1200),
+        ),
+      );
   }
 
   /// پنجرهٔ قشنگ تأیید حذف مدیا با نام مورد.
@@ -808,11 +906,16 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     final block = _mediaBlock(blockId);
     final index = _embedIndex(blockId);
     if (quill == null || block == null || index == null) return;
+    if (_deletingMedia.contains(blockId)) return;
+    _deletingMedia.add(blockId);
     final embed = encodeMediaBlock(block);
     _runInternal(() => quill.replaceText(index, 1, '', null));
     final ok = await _confirmDeleteMedia(block);
+    _deletingMedia.remove(blockId);
     if (!mounted) return;
     if (ok) {
+      _collapseLineAfterDelete(index);
+      _showDeleted(block);
       await _save();
       return;
     }
@@ -922,8 +1025,8 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     final currentRepeat = (existing?.data['repeat'] as String?) ?? '';
 
     if (existing == null) {
-      // اول خط، درست جلوی متن تسک.
-      final insertAt = line.start;
+      // آخر خط تسک، بعد از متن (سمت چپ متن).
+      final insertAt = line.start + line.length - 1;
       _runInternal(() {
         quill.replaceText(
           insertAt,
@@ -1137,12 +1240,14 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                             _toggleInline(Attribute.underline, underline),
                       ),
                       _panelDivider(),
+                      // در RTL مقدار left همان start (راست) را می‌دهد؛ پس
+                      // دکمه‌های راست/چپ باید برعکس مقدار بدهند.
                       _formatButton(
                         icon: Icons.format_align_right,
                         tooltip: 'راست‌چین',
-                        selected: align == 'right' || align == null,
+                        selected: align == 'left' || align == null,
                         onTap: () => _applyAttr(
-                          Attribute.clone(Attribute.align, 'right'),
+                          Attribute.clone(Attribute.align, 'left'),
                         ),
                       ),
                       _formatButton(
@@ -1156,9 +1261,9 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                       _formatButton(
                         icon: Icons.format_align_left,
                         tooltip: 'چپ‌چین',
-                        selected: align == 'left',
+                        selected: align == 'right',
                         onTap: () => _applyAttr(
-                          Attribute.clone(Attribute.align, 'left'),
+                          Attribute.clone(Attribute.align, 'right'),
                         ),
                       ),
                       _panelDivider(),
@@ -1176,9 +1281,29 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                             Attribute.clone(Attribute.lineHeight, entry.$1),
                           ),
                         ),
+                      _panelDivider(),
+                      _formatButton(
+                        icon: Icons.palette_outlined,
+                        tooltip: 'رنگ متن',
+                        selected: false,
+                        onTap: _showColorPalette,
+                      ),
+                      _formatButton(
+                        icon: _textPanelExpanded
+                            ? Icons.expand_less
+                            : Icons.expand_more,
+                        tooltip: _textPanelExpanded
+                            ? 'بستن تنظیمات بیشتر'
+                            : 'اندازه و فونت',
+                        selected: _textPanelExpanded,
+                        onTap: () => setState(
+                          () => _textPanelExpanded = !_textPanelExpanded,
+                        ),
+                      ),
                     ],
                   ),
                 ),
+                if (_textPanelExpanded) ...[
                 const SizedBox(height: 4),
                 // ردیف دو: اندازه‌ها + دکمهٔ بازشوی فونت.
                 Row(
@@ -1281,22 +1406,95 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                             ),
                           ),
                         ),
-                      if (color != null)
-                        IconButton(
-                          visualDensity: VisualDensity.compact,
-                          padding: EdgeInsets.zero,
-                          constraints: const BoxConstraints.tightFor(
-                            width: 28,
-                            height: 28,
-                          ),
-                          tooltip: 'رنگ پیش‌فرض',
-                          onPressed: () => _applyAttr(
-                            Attribute.clone(Attribute.color, null),
-                          ),
-                          icon: const Icon(Icons.format_color_reset, size: 16),
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints.tightFor(
+                          width: 28,
+                          height: 28,
                         ),
+                        tooltip: 'رنگ پیش‌فرض',
+                        onPressed: () => _applyAttr(
+                          Attribute.clone(Attribute.color, null),
+                        ),
+                        icon: const Icon(Icons.format_color_reset, size: 16),
+                      ),
                     ],
                   ),
+                ),
+                ],
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  /// پالت رنگ کوچک؛ با انتخاب رنگ روی متن اعمال می‌شود.
+  void _showColorPalette() {
+    final quill = _quill;
+    if (quill == null) return;
+    showDialog<void>(
+      context: context,
+      builder: (dialogContext) {
+        final current = rawAttributes(
+          quill.getSelectionStyle().attributes,
+        )['color'] as String?;
+        return Dialog(
+          backgroundColor: AppTheme.surface,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(22),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(18, 16, 18, 14),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text(
+                  'رنگ متن',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  alignment: WrapAlignment.center,
+                  children: [
+                    for (final swatch in _textColors)
+                      GestureDetector(
+                        onTap: () {
+                          Navigator.pop(dialogContext);
+                          _applyAttr(Attribute.clone(Attribute.color, swatch));
+                        },
+                        child: Container(
+                          width: 30,
+                          height: 30,
+                          decoration: BoxDecoration(
+                            color: _hexColor(swatch),
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: current == swatch
+                                  ? const Color(0xFF1B1D24)
+                                  : Colors.white,
+                              width: current == swatch ? 2.4 : 1.6,
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                TextButton.icon(
+                  onPressed: () {
+                    Navigator.pop(dialogContext);
+                    _applyAttr(Attribute.clone(Attribute.color, null));
+                  },
+                  icon: const Icon(Icons.format_color_reset, size: 16),
+                  label: const Text('رنگ پیش‌فرض'),
                 ),
               ],
             ),
@@ -1511,7 +1709,14 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       null,
       null,
     );
-    return const DefaultStyles(paragraph: paragraph, lists: list);
+    return const DefaultStyles(
+      paragraph: paragraph,
+      lists: list,
+      bold: TextStyle(fontWeight: FontWeight.w800),
+      italic: TextStyle(fontStyle: FontStyle.italic),
+      underline: TextStyle(decoration: TextDecoration.underline),
+      strikeThrough: TextStyle(decoration: TextDecoration.lineThrough),
+    );
   }
 
   /// زیرخط نازک و فیروزه‌ای زیر متنِ یادآوردار.
@@ -1521,6 +1726,12 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
         decoration: TextDecoration.underline,
         decorationColor: _alarmColor,
         decorationThickness: 1.1,
+      );
+    }
+    if (attribute.key == 'searchhl') {
+      return const TextStyle(
+        backgroundColor: Color(0xFFFFE58A),
+        fontWeight: FontWeight.w700,
       );
     }
     return const TextStyle();
@@ -1535,11 +1746,15 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     final quill = _quill;
     if (quill == null) return null;
     final ordinal = _taskOrdinalFor(node.documentOffset);
+    final fs = _fontSizeForOffset(node.documentOffset);
     return Padding(
       padding: const EdgeInsetsDirectional.only(start: 2, end: 4),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
+      child: SizedBox(
+        height: fs * 1.9,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
           Container(
             width: 19,
             height: 19,
@@ -1582,9 +1797,64 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                   : null,
             ),
           ),
-        ],
+          ],
+        ),
       ),
     );
+  }
+
+  /// اندازهٔ قلم متنِ خطی که چیپ در آن نشسته؛ چیپ هم‌اندازهٔ همان خط می‌شود.
+  double _fontSizeForOffset(int offset) {
+    final quill = _quill;
+    if (quill == null) return 15.5;
+    final ops = quill.document.toDelta().toList();
+    // اول شمارهٔ خطِ جایگاه را پیدا کن.
+    var pos = 0;
+    var line = 0;
+    for (final op in ops) {
+      if (!op.isInsert) continue;
+      final data = op.data;
+      if (data is String) {
+        final end = pos + data.length;
+        if (offset >= pos && offset < end) {
+          for (var i = 0; i < offset - pos; i++) {
+            if (data[i] == '\n') line++;
+          }
+          pos = end;
+          break;
+        }
+        for (var i = 0; i < data.length; i++) {
+          if (data[i] == '\n') line++;
+        }
+        pos = end;
+      } else {
+        if (offset == pos) {
+          pos += 1;
+          break;
+        }
+        pos += 1;
+      }
+    }
+    // حالا اندازهٔ اولین متن دارای size در همان خط را بردار.
+    var currentLine = 0;
+    for (final op in ops) {
+      if (!op.isInsert) continue;
+      final data = op.data;
+      if (data is String) {
+        for (var i = 0; i <= data.length; i++) {
+          final atBreak = i == data.length || data[i] == '\n';
+          if (atBreak) {
+            if (currentLine == line && i > 0) {
+              final attrs = rawAttributes(op.attributes);
+              final rawSize = attrs['size'];
+              if (rawSize is num) return rawSize.toDouble();
+            }
+            currentLine++;
+          }
+        }
+      }
+    }
+    return 15.5;
   }
 
   /// شمارهٔ ترتیبی تسک (از ۱) بر اساس ترتیب خط‌ها.
@@ -1600,6 +1870,14 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
   }
 
   void _onScroll() {
+    if (_scroll.hasClients) {
+      final pixels = _scroll.position.pixels;
+      // وقتی به پایین اسکرول شد، پنل متن جمع شود تا فضا باز باشد.
+      if (_showTextPanel && pixels > _lastScrollPixels + 8) {
+        _showTextPanel = false;
+      }
+      _lastScrollPixels = pixels;
+    }
     _updateScrollHints();
   }
 
@@ -1823,6 +2101,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                                             itemId: _item.id,
                                             onChanged: _updateMediaData,
                                             onDeleteRequest: _deleteMediaWithConfirm,
+                                            fontSizeAt: _fontSizeForOffset,
                                           ),
                                           _TaskReminderEmbedBuilder(
                                             onTap: _editTaskReminder,
@@ -1948,6 +2227,12 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
             active: _showTextPanel,
           ),
           (
+            icon: Icons.mic_none,
+            label: 'ویس',
+            onTap: _addVoiceBlock,
+            active: false,
+          ),
+          (
             icon: Icons.check_box_outlined,
             label: 'تسک',
             onTap: _toggleTaskLine,
@@ -1975,12 +2260,6 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
             icon: Icons.grid_on,
             label: 'شیت',
             onTap: () => _addMedia(BlockKind.sheet),
-            active: false,
-          ),
-          (
-            icon: Icons.mic_none,
-            label: 'ویس',
-            onTap: _addVoiceBlock,
             active: false,
           ),
           (
@@ -2058,11 +2337,13 @@ class _MediaEmbedBuilder extends EmbedBuilder {
     required this.itemId,
     required this.onChanged,
     required this.onDeleteRequest,
+    required this.fontSizeAt,
   });
 
   final String itemId;
   final void Function(String blockId, Map<String, dynamic> data) onChanged;
   final Future<void> Function(String blockId) onDeleteRequest;
+  final double Function(int offset) fontSizeAt;
 
   @override
   String get key => kMediaEmbedType;
@@ -2078,13 +2359,17 @@ class _MediaEmbedBuilder extends EmbedBuilder {
       itemId: itemId,
     );
     if (block == null) return const SizedBox.shrink();
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 1.5),
-      child: InlineMediaChip(
-        block: block,
-        fontSize: embedContext.textStyle.fontSize ?? 15.5,
-        onChanged: (data) => onChanged(block.id, data),
-        onLongPress: () => onDeleteRequest(block.id),
+    final fs = fontSizeAt(embedContext.node.documentOffset);
+    return Transform.translate(
+      offset: Offset(0, fs * 0.06),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 1.5),
+        child: InlineMediaChip(
+          block: block,
+          fontSize: fs,
+          onChanged: (data) => onChanged(block.id, data),
+          onLongPress: () => onDeleteRequest(block.id),
+        ),
       ),
     );
   }
@@ -2159,27 +2444,29 @@ class _TextAlarmEmbedBuilder extends EmbedBuilder {
               '${repeat.isEmpty ? '' : ' · ${_repeatLabel(repeat)}'}'
         : 'یادآور';
     final fs = embedContext.textStyle.fontSize ?? 15.5;
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 1),
-      child: Tooltip(
-        message: label,
-        child: GestureDetector(
-          onTap: () => onTap(data),
-          behavior: HitTestBehavior.opaque,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.alarm, size: fs * 0.95, color: _alarmColor),
-              Container(
-                width: fs * 1.9,
-                height: 1.4,
-                margin: const EdgeInsets.only(top: 1),
-                decoration: BoxDecoration(
-                  color: _alarmColor,
-                  borderRadius: BorderRadius.circular(2),
-                ),
+    // ساعت کوچک زیر متن انتخاب‌شده دیده می‌شود، نه در امتداد خط.
+    // ارتفاع جعبه ۱ است تا خط بلندتر نشود و ساعت از OverflowBox به پایین
+    // کشیده می‌شود.
+    return SizedBox(
+      width: fs * 0.8,
+      height: 1,
+      child: OverflowBox(
+        minHeight: 0,
+        maxHeight: fs * 1.2,
+        alignment: Alignment.topCenter,
+        child: Transform.translate(
+          offset: Offset(0, fs * 0.62),
+          child: Tooltip(
+            message: label,
+            child: GestureDetector(
+              onTap: () => onTap(data),
+              behavior: HitTestBehavior.opaque,
+              child: Icon(
+                Icons.alarm,
+                size: fs * 0.78,
+                color: _alarmColor,
               ),
-            ],
+            ),
           ),
         ),
       ),

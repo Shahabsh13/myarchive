@@ -3,9 +3,11 @@ import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:open_filex/open_filex.dart';
+import 'package:pdfrx/pdfrx.dart' as prx;
 import 'package:pdfx/pdfx.dart';
 
 import '../../core/dates.dart';
+import '../../core/highlight.dart';
 import '../../core/services.dart';
 import '../../data/models/file_record.dart';
 
@@ -207,12 +209,18 @@ class _PdfPreviewState extends State<PdfPreview> {
   }
 }
 
-/// صفحهٔ تمام‌صفحهٔ PDF، فقط‌خواندنی. صفحه‌ها مثل خود PDF دیده می‌شوند و
-/// متن استخراج‌شده پشت یک دکمه است.
+/// صفحهٔ تمام‌صفحهٔ PDF، فقط‌خواندنی.
+///
+/// با pdfrx نمایش داده می‌شود تا زوم دو انگشتی، دو-ضربه برای زوم و متن
+/// انتخاب‌شدنی داشته باشد. اگر عبارت جستجو داده شود، جای کلمه‌ها روی
+/// صفحه‌ها هایلایت می‌شود و در متن استخراج‌شده هم مشخص است.
 class PdfPreviewPage extends StatefulWidget {
-  const PdfPreviewPage({super.key, required this.record});
+  const PdfPreviewPage({super.key, required this.record, this.highlight});
 
   final FileRecord record;
+
+  /// عبارتی که از صفحهٔ جستجو آمده و باید هایلایت شود.
+  final String? highlight;
 
   @override
   State<PdfPreviewPage> createState() => _PdfPreviewPageState();
@@ -220,6 +228,108 @@ class PdfPreviewPage extends StatefulWidget {
 
 class _PdfPreviewPageState extends State<PdfPreviewPage> {
   late FileRecord _record = widget.record;
+  final prx.PdfViewerController _controller = prx.PdfViewerController();
+  String? _path;
+  String? _error;
+  int _page = 1;
+  int _pageCount = 0;
+
+  /// مستطیل‌های کلمه‌های پیدا‌شده در هر صفحه (مختصات خود PDF).
+  final Map<int, List<prx.PdfRect>> _matches = {};
+  bool _loadingMatches = false;
+  late final List<prx.PdfViewerPagePaintCallback> _painters = [
+    _paintHighlights,
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    _prepare();
+  }
+
+  @override
+  void dispose() {
+    _controller.removeListener(_onControllerChanged);
+    super.dispose();
+  }
+
+  Future<void> _prepare() async {
+    try {
+      await prx.pdfrxFlutterInitialize();
+      final file = await Services.store.absolute(_record.storedPath);
+      if (!await file.exists()) throw StateError('missing file');
+      if (!mounted) return;
+      setState(() {
+        _path = file.path;
+        _error = null;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _error = 'نمایش این PDF در برنامه ممکن نشد');
+    }
+  }
+
+  void _onReady(prx.PdfDocument document, prx.PdfViewerController controller) {
+    _pageCount = document.pages.length;
+    controller.addListener(_onControllerChanged);
+    if (mounted) setState(() {});
+    _loadMatches(document);
+  }
+
+  void _onControllerChanged() {
+    final page = _controller.pageNumber ?? 1;
+    if (page != _page && mounted) setState(() => _page = page);
+  }
+
+  Future<void> _loadMatches(prx.PdfDocument document) async {
+    final query = widget.highlight?.trim() ?? '';
+    if (query.isEmpty || _loadingMatches) return;
+    _loadingMatches = true;
+    final limit =
+        document.pages.length > 80 ? 80 : document.pages.length;
+    for (var i = 0; i < limit; i++) {
+      if (!mounted) break;
+      try {
+        final text = await document.pages[i].loadText();
+        if (text == null) continue;
+        final ranges = findQueryRanges(text.fullText, query);
+        if (ranges.isEmpty) continue;
+        final rects = <prx.PdfRect>[];
+        for (final range in ranges) {
+          for (var c = range.start;
+              c < range.end && c < text.charRects.length;
+              c++) {
+            rects.add(text.charRects[c]);
+          }
+        }
+        if (rects.isNotEmpty) {
+          _matches[document.pages[i].pageNumber] = rects;
+        }
+      } catch (_) {
+        // صفحهٔ بدون متن یا خراب؛ بقیه ادامه پیدا می‌کند.
+      }
+    }
+    _loadingMatches = false;
+    if (mounted) setState(() {});
+  }
+
+  void _paintHighlights(
+    Canvas canvas,
+    Rect pageRect,
+    prx.PdfPage page,
+  ) {
+    final rects = _matches[page.pageNumber];
+    if (rects == null || rects.isEmpty) return;
+    final paint = Paint()
+      ..color = const Color(0x99FFE066)
+      ..style = PaintingStyle.fill;
+    for (final rect in rects) {
+      canvas.drawRect(
+        rect.toRectInDocument(page: page, pageRect: pageRect),
+        paint,
+      );
+    }
+  }
 
   Future<void> _openExternal() async {
     final file = await Services.store.absolute(_record.storedPath);
@@ -237,7 +347,15 @@ class _PdfPreviewPageState extends State<PdfPreviewPage> {
       originalName: pickedFile.name,
     );
     if (!mounted) return;
-    setState(() => _record = updated);
+    setState(() {
+      _record = updated;
+      _path = null;
+      _matches.clear();
+      _page = 1;
+      _pageCount = 0;
+    });
+    await _prepare();
+    if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('نسخهٔ جدید جایگزین شد')),
     );
@@ -245,6 +363,7 @@ class _PdfPreviewPageState extends State<PdfPreviewPage> {
 
   void _showExtractedText() {
     final text = _record.extractedText.trim();
+    final query = widget.highlight?.trim() ?? '';
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -289,9 +408,12 @@ class _PdfPreviewPageState extends State<PdfPreviewPage> {
                     border: Border.all(color: const Color(0xFFEDEBE5)),
                   ),
                   child: SingleChildScrollView(
-                    child: Text(
-                      text,
-                      style: const TextStyle(fontSize: 13, height: 1.9),
+                    child: Text.rich(
+                      highlightedTextSpan(
+                        text: text,
+                        query: query,
+                        style: const TextStyle(fontSize: 13, height: 1.9),
+                      ),
                     ),
                   ),
                 ),
@@ -306,6 +428,32 @@ class _PdfPreviewPageState extends State<PdfPreviewPage> {
   @override
   Widget build(BuildContext context) {
     final hasText = _record.extractedText.trim().isNotEmpty;
+    final query = widget.highlight?.trim() ?? '';
+    final Widget viewer;
+    if (_error != null) {
+      viewer = Center(
+        child: Text(
+          _error!,
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+      );
+    } else if (_path == null) {
+      viewer = const Center(child: CircularProgressIndicator());
+    } else {
+      viewer = ClipRRect(
+        borderRadius: BorderRadius.circular(12),
+        child: prx.PdfViewer.file(
+          _path!,
+          key: ValueKey(_path),
+          controller: _controller,
+          params: prx.PdfViewerParams(
+            backgroundColor: const Color(0xFFEFEDE8),
+            onViewerReady: _onReady,
+            pagePaintCallbacks: _painters,
+          ),
+        ),
+      );
+    }
     return Scaffold(
       appBar: AppBar(
         title: Text(
@@ -329,18 +477,61 @@ class _PdfPreviewPageState extends State<PdfPreviewPage> {
       body: SafeArea(
         top: false,
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(10, 4, 10, 8),
+          padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
           child: Column(
             children: [
-              Expanded(
-                child: PdfPreview(
-                  key: ValueKey(
-                    '${_record.id}-${_record.storedPath}-${_record.size}',
+              if (query.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0x33FFE066),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: const Color(0xFFE6C84F)),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(
+                          Icons.manage_search,
+                          size: 16,
+                          color: Color(0xFF6B5B13),
+                        ),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            'عبارت «$query» در PDF هایلایت شد',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              color: Color(0xFF4A3F08),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-                  record: _record,
-                  height: null,
-                  maxPages: 1000,
                 ),
+              Expanded(child: viewer),
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  Text(
+                    'صفحهٔ ${DualDate.persianDigits('$_page')} از '
+                    '${DualDate.persianDigits('$_pageCount')}',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                  const Spacer(),
+                  Text(
+                    'برای زوم دو انگشت را باز کن',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ],
               ),
               if (hasText) ...[
                 const SizedBox(height: 6),

@@ -168,6 +168,8 @@ Document documentFromBlocks(
     final next = i + 1 < blocks.length ? blocks[i + 1] : null;
 
     if (block.kind == BlockKind.task) {
+      insertText(block);
+      // آیکون ساعت بعد از متن تسک می‌نشیند (سمت چپ متن).
       final remindAt = block.data['remindAt'];
       if (remindAt is num && remindAt.toInt() > 0) {
         final reminderId = (block.data['reminderId'] as String?) ?? newId();
@@ -179,7 +181,6 @@ Document documentFromBlocks(
           ).toJson(),
         );
       }
-      insertText(block);
       final done = tasks[block.id]?.done ?? (block.data['done'] == true);
       delta.insert('\n', <String, dynamic>{
         'list': done ? 'checked' : 'unchecked',
@@ -235,7 +236,11 @@ Map<String, dynamic>? _runAttrs(Map<String, dynamic>? raw) {
   final result = <String, dynamic>{};
   raw.forEach((key, value) {
     if (value == null) return;
-    if (key == 'list' || key == 'indent' || key == 'blockquote') return;
+    if (key == 'list' || key == 'indent' || key == 'blockquote') {
+      return;
+    }
+    // رنگ موقت جستجو ذخیره نمی‌شود.
+    if (key == 'searchhl') return;
     result[key] = value;
   });
   return result.isEmpty ? null : result;
