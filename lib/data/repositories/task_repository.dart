@@ -11,16 +11,16 @@ import '../models/task.dart';
 class TaskRepository {
   Future<Database> get _db => AppDatabase.instance.database;
 
-  /// کارهای امروز: هر چیزی که سررسیدش تا پایان امروز است و انجام نشده،
-  /// به‌همراه کارهای عقب‌افتاده.
+  /// کارهای امروز: کارهای باز که سررسیدشان تا پایان امروز است، به‌همراه
+  /// کارهای عقب‌افتاده و کارهای بدون سررسید (مثل خط تسک در سند).
   Future<List<Task>> today() async {
     final db = await _db;
     final end = DualDate.toMs(DualDate.endOfDay(DateTime.now()));
     final rows = await db.query(
       'tasks',
-      where: 'done = 0 AND due_at IS NOT NULL AND due_at <= ?',
+      where: 'done = 0 AND (due_at IS NULL OR due_at <= ?)',
       whereArgs: [end],
-      orderBy: 'due_at ASC',
+      orderBy: 'due_at IS NULL, due_at ASC',
     );
     return rows.map(Task.fromMap).toList();
   }
