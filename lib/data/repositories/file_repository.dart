@@ -273,6 +273,29 @@ class FileRepository {
     return (await byId(fileId)) ?? current;
   }
 
+  /// نام دلخواه فایل را عوض می‌کند؛ نام اصلی فایل دست‌نخورده می‌ماند.
+  /// رشتهٔ خالی یعنی همان نام اصلی دوباره نشان داده شود.
+  Future<void> rename(String id, String label) async {
+    final db = await _db;
+    await db.update(
+      'files',
+      {'label': label.trim()},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+    final record = await byId(id);
+    if (record != null) {
+      await db.delete('search_index', where: 'doc_id = ?', whereArgs: [id]);
+      await db.insert('search_index', {
+        'doc_id': id,
+        'kind': 'file',
+        'title': indexableText(record.displayName),
+        'body': indexableText(record.extractedText),
+      });
+    }
+    AppEvents.bump();
+  }
+
   /// اتصال یک فایل موجود به آیتم دیگر (بدون کپی مجدد).
   Future<void> attachToItem(String fileId, String? itemId) async {
     final db = await _db;

@@ -18,11 +18,19 @@ class FileRecord {
     this.extractedText = '',
     this.contentHash = '',
     this.ownerTitle,
+    this.label = '',
   });
 
   final String id;
   final String? itemId;
   final String originalName;
+
+  /// نام دلخواهی که کاربر برای نمایش گذاشته؛ نام اصلی فایل دست‌نخورده است.
+  final String label;
+
+  /// نامی که در فهرست‌ها و چیپ‌ها دیده می‌شود: نام دلخواه، وگرنه نام فایل.
+  String get displayName =>
+      label.trim().isNotEmpty ? label.trim() : originalName;
 
   /// مسیر نسبی داخل پوشهٔ فایل‌های اپ.
   final String storedPath;
@@ -41,7 +49,12 @@ class FileRecord {
   String get extGroupLabel => ext.toUpperCase().isEmpty ? 'فایل' : ext.toUpperCase();
   bool get hasText => extractedText.trim().isNotEmpty;
 
-  FileRecord copyWith({String? itemId, String? extractedText, String? ownerTitle}) {
+  FileRecord copyWith({
+    String? itemId,
+    String? extractedText,
+    String? ownerTitle,
+    String? label,
+  }) {
     return FileRecord(
       id: id,
       itemId: itemId ?? this.itemId,
@@ -54,6 +67,7 @@ class FileRecord {
       contentHash: contentHash,
       createdAt: createdAt,
       ownerTitle: ownerTitle ?? this.ownerTitle,
+      label: label ?? this.label,
     );
   }
 
@@ -61,6 +75,7 @@ class FileRecord {
     'id': id,
     'item_id': itemId,
     'original_name': originalName,
+    'label': label,
     'stored_path': storedPath,
     'mime': mime,
     'ext': ext,
@@ -75,6 +90,7 @@ class FileRecord {
       id: map['id'] as String,
       itemId: map['item_id'] as String?,
       originalName: (map['original_name'] as String?) ?? '',
+      label: (map['label'] as String?) ?? '',
       storedPath: (map['stored_path'] as String?) ?? '',
       mime: (map['mime'] as String?) ?? '',
       ext: (map['ext'] as String?) ?? '',

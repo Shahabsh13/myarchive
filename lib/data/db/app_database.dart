@@ -13,7 +13,7 @@ class AppDatabase {
   static final AppDatabase instance = AppDatabase._();
 
   static const String dbName = 'mizkar.db';
-  static const int dbVersion = 5;
+  static const int dbVersion = 6;
 
   Database? _db;
 
@@ -117,6 +117,7 @@ class AppDatabase {
         id TEXT PRIMARY KEY,
         item_id TEXT REFERENCES items(id) ON DELETE CASCADE,
         original_name TEXT NOT NULL,
+        label TEXT NOT NULL DEFAULT '',
         stored_path TEXT NOT NULL,
         mime TEXT NOT NULL DEFAULT '',
         ext TEXT NOT NULL DEFAULT '',
@@ -184,6 +185,12 @@ class AppDatabase {
       );
       await db.execute(
         'CREATE INDEX IF NOT EXISTS idx_items_project_updated ON items(project_id, updated_at DESC)',
+      );
+    }
+    if (oldVersion < 6) {
+      // نام دلخواه فایل؛ جدا از نام اصلی فایل.
+      await db.execute(
+        "ALTER TABLE files ADD COLUMN label TEXT NOT NULL DEFAULT ''",
       );
     }
     if (oldVersion < 4) {

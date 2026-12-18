@@ -261,17 +261,73 @@ class _MediaChip extends StatelessWidget {
   }
 }
 
+/// پنجرهٔ «نام دلخواه» برای عکس یا فایل؛ نام اصلی فایل جدا می‌ماند.
+/// رشتهٔ خالی یعنی نام دلخواه پاک شود. با انصراف null برمی‌گردد.
+Future<String?> showFileLabelDialog(
+  BuildContext context, {
+  required String current,
+  required String originalName,
+}) {
+  final controller = TextEditingController(text: current);
+  return showDialog<String>(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      title: const Text('نام دلخواه'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          TextField(
+            controller: controller,
+            autofocus: true,
+            decoration: InputDecoration(
+              labelText: 'نام نمایشی',
+              hintText: originalName.isEmpty
+                  ? 'مثلاً عکس قرارداد'
+                  : originalName,
+            ),
+            onSubmitted: (_) =>
+                Navigator.pop(dialogContext, controller.text.trim()),
+          ),
+          if (originalName.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Text(
+              'نام فایل: $originalName',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 11.5, color: AppTheme.subtle),
+            ),
+          ],
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(dialogContext),
+          child: const Text('انصراف'),
+        ),
+        FilledButton(
+          onPressed: () =>
+              Navigator.pop(dialogContext, controller.text.trim()),
+          child: const Text('ذخیره'),
+        ),
+      ],
+    ),
+  );
+}
+
 /// چیپ فایل: عکس با لمس تمام‌صفحه باز می‌شود؛ فایل‌های دیگر کارت اطلاعات.
 class _FileChip extends StatefulWidget {
   const _FileChip({
     required this.block,
     required this.fontSize,
     required this.onLongPress,
+    this.onChanged,
   });
 
   final Block block;
   final double fontSize;
   final VoidCallback? onLongPress;
+  final ValueChanged<Map<String, dynamic>>? onChanged;
 
   @override
   State<_FileChip> createState() => _FileChipState();
@@ -306,15 +362,55 @@ class _FileChipState extends State<_FileChip> {
     });
   }
 
-  String get _name =>
-      (widget.block.data['name'] as String?) ??
-      _record?.originalName ??
-      'پیوست';
+  String get _customLabel =>
+      ((widget.block.data['label'] as String?) ?? '').trim();
+
+  /// نام اصلی خود فایل (نه نام دلخواه).
+  String get _originalName {
+    final fromBlock = ((widget.block.data['name'] as String?) ?? '').trim();
+    if (fromBlock.isNotEmpty) return fromBlock;
+    return (_record?.originalName ?? '').trim();
+  }
+
+  /// نامی که نشان داده می‌شود: نام دلخواه، وگرنه نام خود فایل.
+  String get _name {
+    if (_customLabel.isNotEmpty) return _customLabel;
+    final recordLabel = (_record?.label ?? '').trim();
+    if (recordLabel.isNotEmpty) return recordLabel;
+    final original = _originalName;
+    return original.isNotEmpty ? original : 'پیوست';
+  }
 
   String get _ext =>
       (widget.block.data['ext'] as String?) ??
       _record?.ext ??
-      extOf(_name);
+      extOf(_originalName);
+
+  /// تعیین نام دلخواه؛ در بلوک سند و رکورد فایل هر دو ذخیره می‌شود.
+  Future<String?> _rename() async {
+    final result = await showFileLabelDialog(
+      context,
+      current: _customLabel,
+      originalName: _originalName,
+    );
+    if (result == null || !mounted) return null;
+    final data = Map<String, dynamic>.from(widget.block.data);
+    if (result.isEmpty) {
+      data.remove('label');
+    } else {
+      data['label'] = result;
+    }
+    widget.onChanged?.call(data);
+    final fileId = widget.block.fileId;
+    if (fileId != null) {
+      await Services.files.rename(fileId, result);
+    }
+    if (mounted) _load();
+    if (result.isNotEmpty) return result;
+    final original = _originalName;
+    return original.isNotEmpty ? original : 'پیوست';
+  }
+
 
   /// نام کوتاه که پسوند همیشه آخرش دیده شود.
   String get _labelName {
@@ -365,6 +461,18 @@ class _FileChipState extends State<_FileChip> {
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
           ),
+          if (_customLabel.isNotEmpty &&
+              _originalName.isNotEmpty &&
+              _customLabel != _originalName)
+            Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Text(
+                'نام فایل: $_originalName',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ),
           if (record?.size != null) ...[
             const SizedBox(height: 2),
             Text(
@@ -375,8 +483,18 @@ class _FileChipState extends State<_FileChip> {
           const SizedBox(height: 12),
           Wrap(
             spacing: 8,
+            runSpacing: 6,
             alignment: WrapAlignment.end,
             children: [
+              if (widget.onChanged != null)
+                OutlinedButton.icon(
+                  onPressed: () {
+                    Navigator.of(context).pop();
+                    _rename();
+                  },
+                  icon: const Icon(Icons.edit_outlined, size: 16),
+                  label: const Text('نام دلخواه'),
+                ),
               if (record != null && !_isImage)
                 OutlinedButton.icon(
                   onPressed: () {
@@ -403,7 +521,12 @@ class _FileChipState extends State<_FileChip> {
     if (_isImage) {
       if (file != null && await file.exists()) {
         if (!mounted) return;
-        await showImageFullScreen(context, file.path, title: _name);
+        await showImageFullScreen(
+          context,
+          file.path,
+          title: _name,
+          onRename: widget.onChanged == null ? null : _rename,
+        );
         return;
       }
     }
@@ -437,7 +560,9 @@ Future<void> showLinkPreview(
   final uri = Uri.tryParse(raw);
   if (uri == null) return;
   final cleanTitle = title.trim();
-  final host = uri.host.isNotEmpty ? uri.host : raw;
+  // آدرس برای نمایش خوانا می‌شود؛ خود uri برای باز کردن دست‌نخورده می‌ماند.
+  final shownUrl = readableUrl(raw);
+  final host = readableUrl(uri.host.isNotEmpty ? uri.host : raw);
   const accent = Color(0xFF6A8EAE);
 
   final open = await showDialog<bool>(
@@ -499,7 +624,7 @@ Future<void> showLinkPreview(
               child: Directionality(
                 textDirection: TextDirection.ltr,
                 child: Text(
-                  raw,
+                  shownUrl,
                   style: const TextStyle(
                     fontSize: 12,
                     height: 1.5,
@@ -580,7 +705,8 @@ class _LinkChip extends StatelessWidget {
   Widget build(BuildContext context) {
     final url = (block.data['url'] as String?) ?? block.text;
     final title = ((block.data['title'] as String?) ?? '').trim();
-    final host = Uri.tryParse(url)?.host ?? url;
+    final parsedHost = Uri.tryParse(url)?.host ?? '';
+    final host = readableUrl(parsedHost.isEmpty ? url : parsedHost);
     final size = fontSize * 1.08;
 
     return _MediaChip(
@@ -1071,6 +1197,7 @@ class InlineMediaChip extends StatelessWidget {
         return _FileChip(
           block: block,
           fontSize: fontSize,
+          onChanged: onChanged,
           onLongPress: onLongPress,
         );
       case BlockKind.link:

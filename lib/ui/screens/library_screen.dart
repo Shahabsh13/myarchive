@@ -276,7 +276,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      record.originalName,
+                      record.displayName,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
@@ -303,6 +303,12 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 ),
               ),
               IconButton(
+                tooltip: 'نام دلخواه',
+                iconSize: 18,
+                onPressed: () => _renameFile(context, record),
+                icon: const Icon(Icons.edit_outlined),
+              ),
+              IconButton(
                 iconSize: 18,
                 onPressed: () => _confirmDelete(context, record),
                 icon: const Icon(Icons.delete_outline),
@@ -322,7 +328,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
     final block = entry.block;
     final url = ((block.data['url'] as String?) ?? block.text).trim();
     final title = ((block.data['title'] as String?) ?? '').trim();
-    final host = Uri.tryParse(url)?.host ?? '';
+    final parsedHost = Uri.tryParse(url)?.host ?? '';
+    final host = readableUrl(parsedHost.isEmpty ? url : parsedHost);
     const accent = Color(0xFF2F8FD0);
     final owner = entry.itemTitle.trim();
     return Padding(
@@ -390,13 +397,23 @@ class _LibraryScreenState extends State<LibraryScreen> {
     );
   }
 
+  Future<void> _renameFile(BuildContext context, FileRecord record) async {
+    final result = await showFileLabelDialog(
+      context,
+      current: record.label,
+      originalName: record.originalName,
+    );
+    if (result == null) return;
+    await Services.files.rename(record.id, result);
+  }
+
   Future<void> _confirmDelete(BuildContext context, FileRecord record) async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: const Text('حذف فایل؟'),
         content: Text(
-          '«${record.originalName}» از حافظهٔ برنامه حذف می‌شود. این کار '
+          '«${record.displayName}» از حافظهٔ برنامه حذف می‌شود. این کار '
           'قابل بازگشت نیست.',
         ),
         actions: [

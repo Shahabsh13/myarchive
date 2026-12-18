@@ -237,7 +237,9 @@ class ItemRepository {
           piece = '☐ ${block.text}';
           break;
         case BlockKind.file:
-          piece = '📎 ${block.data['name'] ?? 'پیوست'}';
+          final label = ((block.data['label'] as String?) ?? '').trim();
+          final name = ((block.data['name'] as String?) ?? '').trim();
+          piece = '📎 ${label.isNotEmpty ? label : (name.isNotEmpty ? name : 'پیوست')}';
           break;
         case BlockKind.voice:
           piece = '🎙 یادداشت صوتی';
@@ -249,7 +251,8 @@ class ItemRepository {
           piece = '✏️ طرح';
           break;
         case BlockKind.link:
-          piece = '🔗 ${block.data['url'] ?? block.text}';
+          piece =
+              '🔗 ${readableUrl((block.data['url'] as String?) ?? block.text)}';
           break;
       }
       if (piece.trim().isEmpty) continue;
@@ -283,6 +286,8 @@ class ItemRepository {
       buffer.writeln(block.text);
       final name = block.data['name'];
       if (name is String) buffer.writeln(name);
+      final label = block.data['label'];
+      if (label is String) buffer.writeln(label);
       if (block.kind == BlockKind.sheet) {
         final rows = block.data['rows'];
         if (rows is List) {

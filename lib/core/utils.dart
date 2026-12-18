@@ -48,6 +48,16 @@ String extGroupOf(String ext) {
   }
 }
 
+/// آدرس لینک را برای نمایش خوانا برمی‌گرداند؛ حرف‌های فارسیِ کدگذاری‌شده
+/// (مثل %D8%A2) به خود حرف برمی‌گردند. آدرس اصلی برای باز کردن دست‌نخورده است.
+String readableUrl(String url) {
+  try {
+    return Uri.decodeFull(url);
+  } catch (_) {
+    return url;
+  }
+}
+
 String formatBytes(int bytes) {
   if (bytes < 1024) return '$bytes بایت';
   if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(0)} کیلوبایت';

@@ -2072,22 +2072,41 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                       child: Column(
                         children: [
                           Padding(
-                            padding: const EdgeInsets.fromLTRB(20, 14, 20, 4),
+                            padding: const EdgeInsets.fromLTRB(20, 14, 20, 8),
                             child: TextField(
                               controller: _title,
                               onChanged: (_) => _scheduleSave(),
                               style: const TextStyle(
-                                fontSize: 20,
-                                fontWeight: FontWeight.w700,
+                                fontSize: 21,
+                                fontWeight: FontWeight.w800,
                                 height: 1.5,
+                                color: AppTheme.ink,
                               ),
                               decoration: const InputDecoration(
                                 hintText: 'عنوان سند',
+                                hintStyle: TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  color: AppTheme.subtle,
+                                ),
                                 filled: false,
                                 border: InputBorder.none,
                                 enabledBorder: InputBorder.none,
                                 focusedBorder: InputBorder.none,
                                 contentPadding: EdgeInsets.zero,
+                              ),
+                            ),
+                          ),
+                          // خط نرم جداکنندهٔ عنوان از متن سند.
+                          Container(
+                            height: 1,
+                            margin: const EdgeInsets.symmetric(horizontal: 18),
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                colors: [
+                                  AppTheme.border.withValues(alpha: 0),
+                                  AppTheme.border,
+                                  AppTheme.border.withValues(alpha: 0),
+                                ],
                               ),
                             ),
                           ),

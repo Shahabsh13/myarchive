@@ -13,10 +13,14 @@ import '../widgets/office_viewer.dart';
 import '../widgets/pdf_viewer.dart';
 
 /// باز کردن عکس در حالت تمام‌صفحه با امکان بزرگ‌نمایی.
+///
+/// اگر [onRename] داده شود، دکمهٔ «نام دلخواه» کنار عنوان عکس می‌آید و
+/// عنوان بعد از تغییر نام تازه می‌شود.
 Future<void> showImageFullScreen(
   BuildContext context,
   String path, {
   String title = '',
+  Future<String?> Function()? onRename,
 }) {
   return showGeneralDialog<void>(
     context: context,
@@ -24,47 +28,10 @@ Future<void> showImageFullScreen(
     barrierLabel: 'بستن',
     barrierColor: Colors.black,
     transitionDuration: const Duration(milliseconds: 180),
-    pageBuilder: (dialogContext, _, __) => Material(
-      color: Colors.black,
-      child: Stack(
-        children: [
-          Positioned.fill(
-            child: InteractiveViewer(
-              minScale: 1,
-              maxScale: 5,
-              child: Center(
-                child: Image.file(
-                  File(path),
-                  fit: BoxFit.contain,
-                  errorBuilder: (_, __, ___) => const Text(
-                    'عکس باز نشد',
-                    style: TextStyle(color: Colors.white70),
-                  ),
-                ),
-              ),
-            ),
-          ),
-          SafeArea(
-            child: Row(
-              children: [
-                IconButton(
-                  tooltip: 'بستن',
-                  onPressed: () => Navigator.of(dialogContext).pop(),
-                  icon: const Icon(Icons.close, color: Colors.white),
-                ),
-                Expanded(
-                  child: Text(
-                    title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Colors.white, fontSize: 13),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
+    pageBuilder: (dialogContext, _, __) => _ImageFullScreen(
+      path: path,
+      title: title,
+      onRename: onRename,
     ),
     transitionBuilder: (_, animation, __, child) {
       final curved = CurvedAnimation(
@@ -81,6 +48,85 @@ Future<void> showImageFullScreen(
       );
     },
   );
+}
+
+class _ImageFullScreen extends StatefulWidget {
+  const _ImageFullScreen({
+    required this.path,
+    required this.title,
+    this.onRename,
+  });
+
+  final String path;
+  final String title;
+  final Future<String?> Function()? onRename;
+
+  @override
+  State<_ImageFullScreen> createState() => _ImageFullScreenState();
+}
+
+class _ImageFullScreenState extends State<_ImageFullScreen> {
+  late String _title = widget.title;
+
+  Future<void> _rename() async {
+    final rename = widget.onRename;
+    if (rename == null) return;
+    final next = await rename();
+    if (!mounted || next == null) return;
+    setState(() => _title = next);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.black,
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: InteractiveViewer(
+              minScale: 1,
+              maxScale: 5,
+              child: Center(
+                child: Image.file(
+                  File(widget.path),
+                  fit: BoxFit.contain,
+                  errorBuilder: (_, __, ___) => const Text(
+                    'عکس باز نشد',
+                    style: TextStyle(color: Colors.white70),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          SafeArea(
+            child: Row(
+              children: [
+                IconButton(
+                  tooltip: 'بستن',
+                  onPressed: () => Navigator.of(context).pop(),
+                  icon: const Icon(Icons.close, color: Colors.white),
+                ),
+                Expanded(
+                  child: Text(
+                    _title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.white, fontSize: 13),
+                  ),
+                ),
+                if (widget.onRename != null)
+                  IconButton(
+                    tooltip: 'نام دلخواه',
+                    onPressed: _rename,
+                    icon: const Icon(Icons.edit_outlined, color: Colors.white),
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 /// پیش‌نمایش سریع فایل داخل برنامه.
@@ -122,7 +168,7 @@ class FilePreviewSheet extends StatefulWidget {
         await showImageFullScreen(
           context,
           file.path,
-          title: record.originalName,
+          title: record.displayName,
         );
       });
     }
@@ -233,7 +279,7 @@ class _FilePreviewSheetState extends State<FilePreviewSheet> {
                 ),
               ),
               Text(
-                _record.originalName,
+                _record.displayName,
                 style: Theme.of(context).textTheme.titleMedium,
               ),
               const SizedBox(height: 4),
