@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:dart_quill_delta/dart_quill_delta.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/cupertino.dart' show CupertinoIcons, CupertinoTextSelectionToolbarButton;
 import 'package:flutter/material.dart';
 import 'package:flutter_quill/flutter_quill.dart' hide Block;
 import 'package:record/record.dart';
@@ -159,9 +158,6 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
   /// پنل تنظیمات متن بالای نوار ابزار.
   bool _showTextPanel = false;
 
-  /// ردیف‌های اندازه/فونت و رنگ فقط وقتی باز باشند دیده می‌شوند.
-  bool _textPanelExpanded = false;
-
   /// چیپ‌هایی که خودمان الان حذفشان کرده‌ایم تا رویداد حذف دوباره پرسیده نشود.
   final Set<String> _deletingMedia = {};
   double _lastScrollPixels = 0;
@@ -182,8 +178,20 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
   /// سند تازه و خالی باز شده؛ اگر چیزی نوشته نشود، با بستن پاک می‌شود.
   bool _openedEmpty = false;
 
-  /// پاک‌سازی یادآورهای بی‌متن یک بار در هر فریم انجام شود.
-  bool _alarmCleanupScheduled = false;
+  /// بلوک فقط یک خط متنی خالی است (بدون متن، تسک یا مدیا).
+  static bool _isContentlessBlock(Block b) {
+    if (b.kind != BlockKind.text) return false;
+    if (b.text.trim().isNotEmpty) return false;
+    final runs = b.data['runs'];
+    if (runs is List) {
+      for (final r in runs) {
+        if (r is Map && ((r['t'] as String?) ?? '').trim().isNotEmpty) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
 
   @override
   void initState() {
@@ -208,8 +216,11 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     final blocks = await Services.items.blocksOf(_item.id);
     final tasks = await Services.tasks.byItem(_item.id);
     if (!mounted) return;
-    _openedEmpty =
-        _item.isUntitled && blocks.isEmpty && tasks.isEmpty;
+    // آیتم تازه با یک بلوک متنی خالی ساخته می‌شود؛ پس خالی بودن سند را از
+    // روی محتوای بلوک‌ها حساب می‌کنیم، نه فقط از روی خالی بودن فهرست.
+    _openedEmpty = _item.isUntitled &&
+        tasks.isEmpty &&
+        blocks.every(_isContentlessBlock);
     final taskMap = <String, Task>{};
     for (final task in tasks) {
       if (task.blockId != null) taskMap[task.blockId!] = task;
@@ -219,6 +230,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       document: doc,
       selection: const TextSelection.collapsed(offset: 0),
     );
+    _stripLegacyTextAlarms(controller);
     _docSub = controller.changes.listen(_onDocChange);
     setState(() {
       _oldBlocks = blocks;
@@ -228,6 +240,81 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     final highlight = widget.highlight?.trim() ?? '';
     if (highlight.isNotEmpty) _applySearchHighlight(highlight);
     WidgetsBinding.instance.addPostFrameCallback((_) => _updateScrollHints());
+  }
+
+  /// ویژگی‌هایی که دیگر در ویرایشگر نیستند: یادآور درون‌متنی، اندازه، فونت،
+  /// پررنگ، کج و فاصلهٔ خطوط. هنگام باز شدن سند از متن پاک می‌شوند تا فقط
+  /// زیرخط، رنگ و تراز بماند.
+  static const _removedFormatAttrs = <String, Attribute>{
+    'size': Attribute.size,
+    'font': Attribute.font,
+    'bold': Attribute.bold,
+    'italic': Attribute.italic,
+  };
+
+  void _stripLegacyTextAlarms(QuillController controller) {
+    final doc = controller.document;
+    final edits = <({int start, int length, Attribute? attr, bool embed})>[];
+    var pos = 0;
+    for (final op in doc.toDelta().toList()) {
+      if (!op.isInsert) continue;
+      final data = op.data;
+      if (data is String) {
+        final attrs = rawAttributes(op.attributes);
+        for (final entry in _removedFormatAttrs.entries) {
+          if (attrs[entry.key] != null) {
+            edits.add((
+              start: pos,
+              length: data.length,
+              attr: Attribute.clone(entry.value, null),
+              embed: false,
+            ));
+          }
+        }
+        if (attrs['line-height'] != null) {
+          for (var i = 0; i < data.length; i++) {
+            if (data[i] == '\n') {
+              edits.add((
+                start: pos + i,
+                length: 0,
+                attr: Attribute.clone(Attribute.lineHeight, null),
+                embed: false,
+              ));
+            }
+          }
+        }
+        if (attrs[kAlarmAttrKey] != null) {
+          edits.add((
+            start: pos,
+            length: data.length,
+            attr: Attribute(kAlarmAttrKey, AttributeScope.inline, null),
+            embed: false,
+          ));
+        }
+        pos += data.length;
+      } else {
+        Embeddable? embed;
+        if (data is Embeddable) {
+          embed = data;
+        } else if (data is Map) {
+          embed = Embeddable.fromJson(Map<String, dynamic>.from(data));
+        }
+        if (embed != null && embed.type == kTextAlarmEmbedType) {
+          edits.add((start: pos, length: 1, attr: null, embed: true));
+        }
+        pos += 1;
+      }
+    }
+    edits.sort((a, b) => b.start.compareTo(a.start));
+    for (final edit in edits) {
+      if (edit.embed) {
+        if (edit.start < doc.length) {
+          controller.replaceText(edit.start, 1, '', null);
+        }
+      } else if (edit.attr != null) {
+        controller.formatText(edit.start, edit.length, edit.attr!);
+      }
+    }
   }
 
   /// رنگ کردن عبارت جستجوشده در متن، فقط برای نمایش (ذخیره نمی‌شود).
@@ -277,7 +364,6 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
   void _onDocChange(DocChange event) {
     _scheduleSave();
     WidgetsBinding.instance.addPostFrameCallback((_) => _updateScrollHints());
-    _scheduleAlarmCleanup();
     if (_internalEdit || event.source != ChangeSource.local) return;
 
     final removed = _removedMediaEmbed(event);
@@ -329,15 +415,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     return (newlinePos: pos, inline: inline);
   }
 
-  static const _inheritedInlineKeys = {
-    'size',
-    'font',
-    'color',
-    'bold',
-    'italic',
-    'underline',
-    'strike',
-  };
+  static const _inheritedInlineKeys = {'color', 'underline'};
 
   /// بعد از اینتر، قلم و رنگ خط تازه از خط قبل به ارث می‌رسد.
   void _inheritStyleAfterEnter(int newlinePos, Map<String, dynamic> fromToggle) {
@@ -396,23 +474,10 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
 
   Attribute? _cloneInline(String key, Object? value) {
     switch (key) {
-      case 'size':
-        if (value is num) {
-          return Attribute.clone(Attribute.size, value.toDouble());
-        }
-        return null;
-      case 'font':
-        return Attribute.clone(Attribute.font, value);
       case 'color':
         return Attribute.clone(Attribute.color, value);
-      case 'bold':
-        return Attribute.clone(Attribute.bold, value);
-      case 'italic':
-        return Attribute.clone(Attribute.italic, value);
       case 'underline':
         return Attribute.clone(Attribute.underline, value);
-      case 'strike':
-        return Attribute.clone(Attribute.strikeThrough, value);
       default:
         return null;
     }
@@ -431,83 +496,6 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       pos += len;
     }
     return const <String, dynamic>{};
-  }
-
-  void _scheduleAlarmCleanup() {
-    if (_alarmCleanupScheduled) return;
-    _alarmCleanupScheduled = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _alarmCleanupScheduled = false;
-      _cleanupAlarmLinks();
-    });
-  }
-
-  /// یادآور متن و متنِ زیرخط‌دارش جفت‌اند: اگر یکی رفت، آن یکی هم برداشته شود.
-  void _cleanupAlarmLinks() {
-    if (!mounted) return;
-    final quill = _quill;
-    if (quill == null) return;
-    final textRuns = <({int start, int length, String id})>[];
-    final embedOffsets = <String, int>{};
-    final textIds = <String>{};
-    var pos = 0;
-    for (final op in quill.document.toDelta().toList()) {
-      if (!op.isInsert) continue;
-      final data = op.data;
-      if (data is String) {
-        final attrs = rawAttributes(op.attributes);
-        final id = attrs[kAlarmAttrKey];
-        if (id is String &&
-            id.isNotEmpty &&
-            data.replaceAll('\n', '').isNotEmpty) {
-          textIds.add(id);
-          textRuns.add((start: pos, length: data.length, id: id));
-        }
-        pos += data.length;
-      } else {
-        Embeddable? embed;
-        if (data is Embeddable) {
-          embed = data;
-        } else if (data is Map) {
-          embed = Embeddable.fromJson(Map<String, dynamic>.from(data));
-        }
-        if (embed != null && embed.type == kTextAlarmEmbedType) {
-          final map = decodeReminderEmbed(embed.data);
-          final id = map?['id'];
-          if (id is String && id.isNotEmpty) embedOffsets[id] = pos;
-        }
-        pos += 1;
-      }
-    }
-    final orphanRuns = textRuns
-        .where((run) => !embedOffsets.containsKey(run.id))
-        .toList();
-    final orphanEmbeds = embedOffsets.entries
-        .where((entry) => !textIds.contains(entry.key))
-        .map((entry) => entry.value)
-        .toList()
-      ..sort((a, b) => b.compareTo(a));
-    if (orphanRuns.isEmpty && orphanEmbeds.isEmpty) return;
-
-    _runInternal(() {
-      final q = _quill;
-      if (q == null) return;
-      for (final run in orphanRuns) {
-        if (run.start >= q.document.length) continue;
-        final len = run.length.clamp(0, q.document.length - run.start);
-        if (len <= 0) continue;
-        q.formatText(
-          run.start,
-          len,
-          Attribute(kAlarmAttrKey, AttributeScope.inline, null),
-        );
-      }
-      for (final off in orphanEmbeds) {
-        if (off < q.document.length) {
-          q.replaceText(off, 1, '', null);
-        }
-      }
-    });
   }
 
   // ---------------------------------------------------------------------------
@@ -867,7 +855,6 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     final discard = _openedEmpty &&
         quill != null &&
         _title.text.trim().isEmpty &&
-        _oldBlocks.isEmpty &&
         _docIsEmpty(quill.document);
     if (discard) {
       await Services.items.deleteForever(_item.id);
@@ -927,15 +914,52 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
           }
         }
         if (current == null) return;
-        final insertAt = current.start + current.length;
+        // جای خط‌شکنِ خط فعلی؛ درج قبل از آن خط خالیِ تازه را بعد از خط
+        // فعلی می‌سازد (حتی وقتی خط فعلی، خط آخر سند باشد).
+        final last = current.start + current.length - 1;
+        if (last < 0 || last >= quill.document.length) return;
+        final attrs = _attrsAt(quill.document, last);
+        final hasAlign = attrs['align'] != null;
+        final hasLineHeight = attrs['line-height'] != null;
         _runInternal(() {
           quill.replaceText(
-            insertAt,
+            last,
             0,
             '\n',
-            TextSelection.collapsed(offset: insertAt),
+            TextSelection.collapsed(offset: last + 1),
           );
-          quill.formatText(insertAt, 1, Attribute.unchecked);
+          // تراز و فاصلهٔ خط فعلی روی خط‌شکن خودش بماند.
+          if (hasAlign) {
+            quill.formatText(
+              last,
+              0,
+              Attribute.clone(Attribute.align, attrs['align']),
+            );
+          }
+          if (hasLineHeight) {
+            quill.formatText(
+              last,
+              0,
+              Attribute.clone(Attribute.lineHeight, attrs['line-height']),
+            );
+          }
+          // خط خالی تازه فقط تسک باشد؛ اینجا طول ۰ لازم است تا ویژگی فقط
+          // روی خط‌شکنِ همین خط بنشیند و به خط بعدی سرایت نکند.
+          if (hasAlign) {
+            quill.formatText(
+              last + 1,
+              0,
+              Attribute.clone(Attribute.align, null),
+            );
+          }
+          if (hasLineHeight) {
+            quill.formatText(
+              last + 1,
+              0,
+              Attribute.clone(Attribute.lineHeight, null),
+            );
+          }
+          quill.formatText(last + 1, 0, Attribute.unchecked);
         });
         _editorFocus.requestFocus();
         return;
@@ -1382,60 +1406,6 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     await _save();
   }
 
-  /// ویرایش یادآور متنی که روی آیکون ساعتش زده شده.
-  Future<void> _editTextAlarm(Map<String, dynamic> data) async {
-    final quill = _quill;
-    final id = data['id'] as String?;
-    if (quill == null || id == null) return;
-    final at = (data['at'] as num?)?.toInt() ?? 0;
-    final value = await pickReminder(
-      context,
-      current: at > 0 ? DualDate.fromMs(at) : null,
-      repeat: (data['repeat'] as String?) ?? '',
-    );
-    if (value == null || !mounted) return;
-    final found = _findEmbed(type: kTextAlarmEmbedType, id: id);
-    if (found == null) return;
-    _runInternal(() {
-      quill.replaceText(
-        found.index,
-        1,
-        encodeTextAlarm(
-          id: id,
-          at: DualDate.toMs(value.at),
-          repeat: value.repeat,
-        ),
-        null,
-      );
-    });
-    await _save();
-  }
-
-  /// «ساعت» در منوی انتخاب متن: خط زیر کل متن انتخاب‌شده و آیکون ساعت
-  /// بعد از متن (نه وسط کلمه).
-  Future<void> _addReminderOnSelection(TextSelection selection) async {
-    final quill = _quill;
-    if (quill == null || selection.isCollapsed) return;
-    final start = selection.start;
-    final end = selection.end;
-    final value = await pickReminder(context);
-    if (value == null || !mounted) return;
-
-    final id = newId();
-    final at = DualDate.toMs(value.at);
-    _runInternal(() {
-      final attr = Attribute(kAlarmAttrKey, AttributeScope.inline, id);
-      quill.formatText(start, end - start, attr);
-      quill.replaceText(
-        end,
-        0,
-        encodeTextAlarm(id: id, at: at, repeat: value.repeat),
-        null,
-      );
-    });
-    await _save();
-  }
-
   // ---------------------------------------------------------------------------
   // تنظیمات متن
 
@@ -1462,20 +1432,8 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       listenable: quill,
       builder: (context, _) {
         final attrs = rawAttributes(quill.getSelectionStyle().attributes);
-        final bold = attrs['bold'] == true;
-        final italic = attrs['italic'] == true;
         final underline = attrs['underline'] == true;
-        final font = attrs['font'] as String?;
-        final sizeValue = attrs['size'];
-        final color = attrs['color'] as String?;
         final align = attrs['align'] as String?;
-        final lineHeight = attrs['line-height'];
-        final fontLabel = switch (font) {
-          'sans-serif' => 'ساده',
-          'serif' => 'کتابی',
-          'monospace' => 'ماشین',
-          _ => 'پیش‌فرض',
-        };
 
         return TextFieldTapRegion(
           child: Container(
@@ -1496,25 +1454,13 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                // ردیف یک: پررنگ/کج/زیرخط | تراز | فاصلهٔ خطوط.
+                // ردیف یک: زیرخط | تراز | رنگ.
                 FittedBox(
                   fit: BoxFit.scaleDown,
                   alignment: AlignmentDirectional.centerStart,
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      _formatButton(
-                        icon: Icons.format_bold,
-                        tooltip: 'پررنگ',
-                        selected: bold,
-                        onTap: () => _toggleInline(Attribute.bold, bold),
-                      ),
-                      _formatButton(
-                        icon: Icons.format_italic,
-                        tooltip: 'کج',
-                        selected: italic,
-                        onTap: () => _toggleInline(Attribute.italic, italic),
-                      ),
                       _formatButton(
                         icon: Icons.format_underlined,
                         tooltip: 'زیرخط‌دار',
@@ -1550,162 +1496,15 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                         ),
                       ),
                       _panelDivider(),
-                      for (final entry in const [
-                        (1.4, 'کم', Icons.density_small),
-                        (1.9, 'معمولی', Icons.density_medium),
-                        (2.8, 'باز', Icons.density_large),
-                      ])
-                        _formatButton(
-                          icon: entry.$3,
-                          tooltip: 'فاصلهٔ خطوط: ${entry.$2}',
-                          selected: lineHeight is num &&
-                              (lineHeight - entry.$1).abs() < 0.05,
-                          onTap: () => _applyAttr(
-                            Attribute.clone(Attribute.lineHeight, entry.$1),
-                          ),
-                        ),
-                      _panelDivider(),
                       _formatButton(
                         icon: Icons.palette_outlined,
                         tooltip: 'رنگ متن',
                         selected: false,
                         onTap: _showColorPalette,
                       ),
-                      _formatButton(
-                        icon: _textPanelExpanded
-                            ? Icons.expand_less
-                            : Icons.expand_more,
-                        tooltip: _textPanelExpanded
-                            ? 'بستن تنظیمات بیشتر'
-                            : 'اندازه و فونت',
-                        selected: _textPanelExpanded,
-                        onTap: () => setState(
-                          () => _textPanelExpanded = !_textPanelExpanded,
-                        ),
-                      ),
                     ],
                   ),
                 ),
-                if (_textPanelExpanded) ...[
-                const SizedBox(height: 4),
-                // ردیف دو: اندازه‌ها + دکمهٔ بازشوی فونت.
-                Row(
-                  children: [
-                    const Text(
-                      'اندازه',
-                      style: TextStyle(fontSize: 11, color: AppTheme.subtle),
-                    ),
-                    const SizedBox(width: 4),
-                    for (final size in const [14, 16, 18, 22])
-                      _panelChip(
-                        label: DualDate.persianDigits('$size'),
-                        selected: sizeValue is num && sizeValue == size,
-                        onTap: () => _applyAttr(
-                          Attribute.clone(Attribute.size, size.toDouble()),
-                        ),
-                      ),
-                    const Spacer(),
-                    PopupMenuButton<String>(
-                      tooltip: 'فونت',
-                      initialValue: font ?? '',
-                      onSelected: (value) => _applyAttr(
-                        Attribute.clone(
-                          Attribute.font,
-                          value.isEmpty ? null : value,
-                        ),
-                      ),
-                      itemBuilder: (_) => const [
-                        PopupMenuItem(value: '', child: Text('پیش‌فرض')),
-                        PopupMenuItem(value: 'sans-serif', child: Text('ساده')),
-                        PopupMenuItem(value: 'serif', child: Text('کتابی')),
-                        PopupMenuItem(value: 'monospace', child: Text('ماشین')),
-                      ],
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 4,
-                        ),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFF6F2E9),
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(color: const Color(0xFFEDE7DA)),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const Text(
-                              'فونت',
-                              style: TextStyle(
-                                fontSize: 11,
-                                color: AppTheme.subtle,
-                              ),
-                            ),
-                            const SizedBox(width: 4),
-                            Text(
-                              fontLabel,
-                              style: const TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w600,
-                                color: AppTheme.ink,
-                              ),
-                            ),
-                            const Icon(
-                              Icons.arrow_drop_down,
-                              size: 16,
-                              color: AppTheme.subtle,
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 5),
-                // ردیف سه: رنگ‌ها.
-                FittedBox(
-                  fit: BoxFit.scaleDown,
-                  alignment: AlignmentDirectional.centerStart,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      for (final swatch in _textColors)
-                        GestureDetector(
-                          onTap: () => _applyAttr(
-                            Attribute.clone(Attribute.color, swatch),
-                          ),
-                          child: Container(
-                            width: 20,
-                            height: 20,
-                            margin: const EdgeInsets.symmetric(horizontal: 2),
-                            decoration: BoxDecoration(
-                              color: _hexColor(swatch),
-                              shape: BoxShape.circle,
-                              border: Border.all(
-                                color: (color ?? '') == swatch
-                                    ? const Color(0xFF1B1D24)
-                                    : Colors.white,
-                                width: (color ?? '') == swatch ? 2.2 : 1.4,
-                              ),
-                            ),
-                          ),
-                        ),
-                      IconButton(
-                        visualDensity: VisualDensity.compact,
-                        padding: EdgeInsets.zero,
-                        constraints: const BoxConstraints.tightFor(
-                          width: 28,
-                          height: 28,
-                        ),
-                        tooltip: 'رنگ پیش‌فرض',
-                        onPressed: () => _applyAttr(
-                          Attribute.clone(Attribute.color, null),
-                        ),
-                        icon: const Icon(Icons.format_color_reset, size: 16),
-                      ),
-                    ],
-                  ),
-                ),
-                ],
               ],
             ),
           ),
@@ -1812,37 +1611,6 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     final value = int.tryParse(cleaned, radix: 16);
     if (value == null) return AppTheme.ink;
     return Color(cleaned.length <= 6 ? 0xFF000000 | value : value);
-  }
-
-  Widget _panelChip({
-    required String label,
-    required bool selected,
-    required VoidCallback onTap,
-  }) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 2),
-      child: GestureDetector(
-        onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
-          decoration: BoxDecoration(
-            color: selected ? AppTheme.primarySoft : const Color(0xFFF6F2E9),
-            borderRadius: BorderRadius.circular(9),
-            border: Border.all(
-              color: selected ? AppTheme.primary : const Color(0xFFEDE7DA),
-            ),
-          ),
-          child: Text(
-            label,
-            style: TextStyle(
-              fontSize: 11,
-              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-              color: selected ? AppTheme.primary : AppTheme.ink,
-            ),
-          ),
-        ),
-      ),
-    );
   }
 
   Widget _formatButton({
@@ -1996,22 +1764,11 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     return const DefaultStyles(
       paragraph: paragraph,
       lists: list,
-      bold: TextStyle(fontWeight: FontWeight.w800),
-      italic: TextStyle(fontStyle: FontStyle.italic),
       underline: TextStyle(decoration: TextDecoration.underline),
-      strikeThrough: TextStyle(decoration: TextDecoration.lineThrough),
     );
   }
 
-  /// زیرخط نازک و فیروزه‌ای زیر متنِ یادآوردار.
   TextStyle _customStyle(Attribute attribute) {
-    if (attribute.key == kAlarmAttrKey) {
-      return const TextStyle(
-        decoration: TextDecoration.underline,
-        decorationColor: _alarmColor,
-        decorationThickness: 1.1,
-      );
-    }
     if (attribute.key == 'searchhl') {
       return const TextStyle(
         backgroundColor: Color(0xFFFFE58A),
@@ -2085,60 +1842,6 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
         ),
       ),
     );
-  }
-
-  /// پهنای متنِ زیرخط‌دارِ یادآور درست قبل از آیکونش.
-  double _alarmTextWidth(int embedOffset, String id, double fs) {
-    final text = _alarmRunBefore(embedOffset, id);
-    if (text.isEmpty) return 0;
-    final painter = TextPainter(
-      text: TextSpan(
-        text: text,
-        style: TextStyle(
-          fontSize: fs,
-          height: 1.9,
-          color: AppTheme.ink,
-          fontFamilyFallback: const ['Vazirmatn', 'Tahoma'],
-        ),
-      ),
-      textDirection: TextDirection.rtl,
-      textScaler: MediaQuery.textScalerOf(context),
-      maxLines: 1,
-    )..layout();
-    final width = painter.width;
-    painter.dispose();
-    return width;
-  }
-
-  /// متنِ متصلِ دارای ویژگی یادآور با این شناسه که به آیکونش می‌چسبد.
-  String _alarmRunBefore(int embedOffset, String id) {
-    final quill = _quill;
-    if (quill == null) return '';
-    final buf = StringBuffer();
-    var pos = 0;
-    for (final op in quill.document.toDelta().toList()) {
-      if (!op.isInsert) continue;
-      final data = op.data;
-      if (data is String) {
-        final attrs = rawAttributes(op.attributes);
-        final matches = attrs[kAlarmAttrKey] == id;
-        for (var i = 0; i < data.length; i++) {
-          if (pos == embedOffset) return buf.toString();
-          final ch = data[i];
-          if (ch == '\n' || !matches) {
-            buf.clear();
-          } else {
-            buf.write(ch);
-          }
-          pos++;
-        }
-      } else {
-        if (pos == embedOffset) return buf.toString();
-        buf.clear();
-        pos++;
-      }
-    }
-    return buf.toString();
   }
 
   /// اندازهٔ قلم متنِ خطی که چیپ در آن نشسته؛ چیپ هم‌اندازهٔ همان خط می‌شود.
@@ -2251,74 +1954,10 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     BuildContext context,
     QuillRawEditorState rawEditorState,
   ) {
-    final items = List<ContextMenuButtonItem>.of(
-      rawEditorState.contextMenuButtonItems,
-    );
-    final selection = _quill?.selection;
-    final hasSelection = selection != null && !selection.isCollapsed;
-    void addAlarm() {
-      final captured = selection!;
-      ContextMenuController.removeAny();
-      _addReminderOnSelection(captured);
-    }
-
-    final platform = Theme.of(context).platform;
-    final isCupertino = platform == TargetPlatform.iOS ||
-        platform == TargetPlatform.macOS;
-    final isMaterial = platform == TargetPlatform.android ||
-        platform == TargetPlatform.fuchsia;
-    if (isCupertino || isMaterial) {
-      final total = items.length + (hasSelection ? 1 : 0);
-      final children = <Widget>[
-        for (var i = 0; i < items.length; i++)
-          if (isCupertino)
-            CupertinoTextSelectionToolbarButton.buttonItem(buttonItem: items[i])
-          else
-            TextSelectionToolbarTextButton(
-              padding:
-                  TextSelectionToolbarTextButton.getPadding(i, total),
-              onPressed: items[i].onPressed,
-              alignment: AlignmentDirectional.centerStart,
-              child: Text(
-                AdaptiveTextSelectionToolbar.getButtonLabel(context, items[i]),
-              ),
-            ),
-        if (hasSelection)
-          if (isCupertino)
-            CupertinoTextSelectionToolbarButton(
-              onPressed: addAlarm,
-              child: const Icon(CupertinoIcons.alarm, size: 20),
-            )
-          else
-            TextSelectionToolbarTextButton(
-              padding: TextSelectionToolbarTextButton.getPadding(
-                items.length,
-                total,
-              ),
-              onPressed: addAlarm,
-              alignment: Alignment.center,
-              child: const Icon(Icons.alarm_add, size: 20),
-            ),
-      ];
-      return TextFieldTapRegion(
-        child: AdaptiveTextSelectionToolbar(
-          anchors: rawEditorState.contextMenuAnchors,
-          children: children,
-        ),
-      );
-    }
-    if (hasSelection) {
-      items.add(
-        ContextMenuButtonItem(
-          label: '⏰',
-          onPressed: addAlarm,
-        ),
-      );
-    }
     return TextFieldTapRegion(
       child: AdaptiveTextSelectionToolbar.buttonItems(
-        buttonItems: items,
         anchors: rawEditorState.contextMenuAnchors,
+        buttonItems: rawEditorState.contextMenuButtonItems,
       ),
     );
   }
@@ -2444,10 +2083,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                                           _TaskReminderEmbedBuilder(
                                             onTap: _editTaskReminder,
                                           ),
-                                          _TextAlarmEmbedBuilder(
-                                            onTap: _editTextAlarm,
-                                            widthAt: _alarmTextWidth,
-                                          ),
+                                          const _LegacyTextAlarmEmbedBuilder(),
                                         ],
                                         customStyles: _quillStyles(),
                                         customStyleBuilder: _customStyle,
@@ -2750,14 +2386,9 @@ class _TaskReminderEmbedBuilder extends EmbedBuilder {
   }
 }
 
-/// آیکون ساعت وسط خط زیر متنِ یادآوردار.
-class _TextAlarmEmbedBuilder extends EmbedBuilder {
-  const _TextAlarmEmbedBuilder({required this.onTap, required this.widthAt});
-
-  final void Function(Map<String, dynamic> data) onTap;
-
-  /// پهنای متنِ زیرخط‌دار قبل از این آیکون، برای وسط‌چین کردن آیکون زیر متن.
-  final double Function(int embedOffset, String id, double fontSize) widthAt;
+/// سازگاری با سندهای قدیمی: یادآور درون‌متنی دیگر نمایش داده نمی‌شود.
+class _LegacyTextAlarmEmbedBuilder extends EmbedBuilder {
+  const _LegacyTextAlarmEmbedBuilder();
 
   @override
   String get key => kTextAlarmEmbedType;
@@ -2766,54 +2397,8 @@ class _TextAlarmEmbedBuilder extends EmbedBuilder {
   bool get expanded => false;
 
   @override
-  Widget build(BuildContext context, EmbedContext embedContext) {
-    final data = decodeReminderEmbed(embedContext.node.value.data);
-    if (data == null) return const SizedBox.shrink();
-    final at = (data['at'] as num?)?.toInt() ?? 0;
-    final repeat = (data['repeat'] as String?) ?? '';
-    final label = at > 0
-        ? '${DualDate.dueLabel(DualDate.fromMs(at))}'
-              '${repeat.isEmpty ? '' : ' · ${_repeatLabel(repeat)}'}'
-        : 'یادآور';
-    final fs = embedContext.textStyle.fontSize ?? 15.5;
-    // آیکون زیر متن انتخاب‌شده وسط می‌نشیند: از جای خودش (که چسبیده به پایان
-    // متن است) به اندازهٔ نصف پهنای متن به سمت داخل متن جابه‌جا می‌شود.
-    final id = (data['id'] as String?) ?? '';
-    final runWidth = id.isEmpty
-        ? 0.0
-        : widthAt(embedContext.node.documentOffset, id, fs);
-    final rtl = Directionality.of(context) == TextDirection.rtl;
-    final shift = runWidth <= 0
-        ? 0.0
-        : (rtl ? 1 : -1) * (runWidth / 2 + fs * 0.4);
-    // ساعت کوچک زیر متن انتخاب‌شده دیده می‌شود، نه در امتداد خط.
-    // ارتفاع جعبه ۱ است تا خط بلندتر نشود و ساعت از OverflowBox به پایین
-    // کشیده می‌شود.
-    return SizedBox(
-      width: fs * 0.8,
-      height: 1,
-      child: OverflowBox(
-        minHeight: 0,
-        maxHeight: fs * 1.2,
-        alignment: Alignment.topCenter,
-        child: Transform.translate(
-          offset: Offset(shift, fs * 0.62),
-          child: Tooltip(
-            message: label,
-            child: GestureDetector(
-              onTap: () => onTap(data),
-              behavior: HitTestBehavior.opaque,
-              child: Icon(
-                Icons.alarm,
-                size: fs * 0.78,
-                color: _alarmColor,
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
+  Widget build(BuildContext context, EmbedContext embedContext) =>
+      const SizedBox.shrink();
 }
 
 String _repeatLabel(String rule) {

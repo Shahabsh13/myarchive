@@ -40,7 +40,6 @@ class FileRepository {
     'excel': ['xls', 'xlsx', 'xlsm', 'csv'],
     'word': ['doc', 'docx'],
     'image': ['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic'],
-    'audio': ['mp3', 'm4a', 'aac', 'opus', 'wav', 'ogg', 'amr'],
   };
 
   static List<String> get _knownExts =>

@@ -5,7 +5,9 @@ import '../../core/app_events.dart';
 import '../../core/dates.dart';
 import '../../core/services.dart';
 import '../../core/utils.dart';
+import '../../data/models/block.dart';
 import '../../data/models/file_record.dart';
+import '../widgets/blocks/block_views.dart';
 import '../widgets/common.dart';
 import 'file_preview_sheet.dart';
 
@@ -28,7 +30,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     'اکسل': 'excel',
     'ورد': 'word',
     'عکس': 'image',
-    'صوت': 'audio',
+    'لینک': 'links',
     'سایر': 'other',
   };
 
@@ -36,6 +38,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
 
   String _filter = 'همه';
   List<FileRecord> _files = const [];
+  List<({Block block, String itemTitle})> _links = const [];
   bool _loading = true;
   bool _loadingMore = false;
   bool _hasMore = true;
@@ -73,11 +76,25 @@ class _LibraryScreenState extends State<LibraryScreen> {
       if (!_loading) setState(() => _loading = true);
       setState(() {
         _files = const [];
+        _links = const [];
         _hasMore = true;
       });
     } else {
       if (_loadingMore || !_hasMore) return;
       setState(() => _loadingMore = true);
+    }
+
+    // تب «لینک» از فایل‌ها نیست؛ لینک‌های داخل سندها را نشان می‌دهد.
+    if (_group == 'links') {
+      final links = await Services.items.allLinks();
+      if (!mounted) return;
+      setState(() {
+        _links = links;
+        _hasMore = false;
+        _loading = false;
+        _loadingMore = false;
+      });
+      return;
     }
 
     final page = await Services.files.page(
@@ -155,6 +172,24 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   child: Center(child: CircularProgressIndicator()),
                 ),
               )
+            else if (_group == 'links' && _links.isEmpty)
+              const SliverToBoxAdapter(
+                child: Padding(
+                  padding: EdgeInsets.only(top: 28),
+                  child: EmptyHint(
+                    icon: Icons.link_off,
+                    text:
+                        'لینکی در یادداشت‌ها نیست. با دکمهٔ «لینک» داخل هر سند، لینک اضافه کنید.',
+                  ),
+                ),
+              )
+            else if (_group == 'links')
+              SliverList(
+                delegate: SliverChildBuilderDelegate(
+                  (context, index) => _linkTile(context, _links[index]),
+                  childCount: _links.length,
+                ),
+              )
             else if (_files.isEmpty)
               const SliverToBoxAdapter(
                 child: Padding(
@@ -186,7 +221,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   ),
                 ),
               ),
-            if (!_loading && !_hasMore && _files.isNotEmpty)
+            if (!_loading &&
+                !_hasMore &&
+                (_group == 'links'
+                    ? _links.isNotEmpty
+                    : _files.isNotEmpty))
               SliverToBoxAdapter(
                 child: Padding(
                   padding: const EdgeInsets.only(top: 12),
@@ -267,6 +306,82 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 iconSize: 18,
                 onPressed: () => _confirmDelete(context, record),
                 icon: const Icon(Icons.delete_outline),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// ردیف لینک در تب «لینک»؛ لمس، پیش‌نمایش لینک را باز می‌کند.
+  Widget _linkTile(
+    BuildContext context,
+    ({Block block, String itemTitle}) entry,
+  ) {
+    final block = entry.block;
+    final url = ((block.data['url'] as String?) ?? block.text).trim();
+    final title = ((block.data['title'] as String?) ?? '').trim();
+    final host = Uri.tryParse(url)?.host ?? '';
+    const accent = Color(0xFF2F8FD0);
+    final owner = entry.itemTitle.trim();
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 4),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
+        onTap: () => showLinkPreview(context, url: url, title: title),
+        child: Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: const Color(0xFFEDEBE5)),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 40,
+                height: 40,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: accent.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(11),
+                ),
+                child: const Icon(Icons.link, size: 19, color: accent),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title.isEmpty
+                          ? (host.isEmpty ? url : host)
+                          : title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      [
+                        if (host.isNotEmpty) host,
+                        if (owner.isNotEmpty) 'در: $owner',
+                      ].join(' · '),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
+                ),
+              ),
+              const Icon(
+                Icons.chevron_left,
+                size: 20,
+                color: Color(0xFFB4B0A6),
               ),
             ],
           ),

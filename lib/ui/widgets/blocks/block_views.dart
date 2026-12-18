@@ -54,77 +54,6 @@ Future<void> showMediaZoom(BuildContext context, Widget child) {
   );
 }
 
-/// باز کردن عکس در حالت تمام‌صفحه با امکان بزرگ‌نمایی.
-Future<void> showImageFullScreen(
-  BuildContext context,
-  String path, {
-  String title = '',
-}) {
-  return showGeneralDialog<void>(
-    context: context,
-    barrierDismissible: true,
-    barrierLabel: 'بستن',
-    barrierColor: Colors.black,
-    transitionDuration: const Duration(milliseconds: 180),
-    pageBuilder: (dialogContext, _, __) => Material(
-      color: Colors.black,
-      child: Stack(
-        children: [
-          Positioned.fill(
-            child: InteractiveViewer(
-              minScale: 1,
-              maxScale: 5,
-              child: Center(
-                child: Image.file(
-                  File(path),
-                  fit: BoxFit.contain,
-                  errorBuilder: (_, __, ___) => const Text(
-                    'عکس باز نشد',
-                    style: TextStyle(color: Colors.white70),
-                  ),
-                ),
-              ),
-            ),
-          ),
-          SafeArea(
-            child: Row(
-              children: [
-                IconButton(
-                  tooltip: 'بستن',
-                  onPressed: () => Navigator.of(dialogContext).pop(),
-                  icon: const Icon(Icons.close, color: Colors.white),
-                ),
-                Expanded(
-                  child: Text(
-                    title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Colors.white, fontSize: 13),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    ),
-    transitionBuilder: (_, animation, __, child) {
-      final curved = CurvedAnimation(
-        parent: animation,
-        curve: Curves.easeOutCubic,
-        reverseCurve: Curves.easeInCubic,
-      );
-      return FadeTransition(
-        opacity: curved,
-        child: ScaleTransition(
-          scale: Tween<double>(begin: 0.96, end: 1).animate(curved),
-          child: child,
-        ),
-      );
-    },
-  );
-}
-
 /// نشان رنگی کوچک داخل چیپ مدیا ([X] سبز، [W] آبی، PDF قرمز و…).
 class _MediaBadge extends StatelessWidget {
   const _MediaBadge({
@@ -496,7 +425,138 @@ class _FileChipState extends State<_FileChip> {
   }
 }
 
-/// چیپ لینک: متن دلخواه را نشان می‌دهد و نشانی را باز می‌کند.
+/// پیش‌نمایش لینک: اول عنوان و نشانی را نشان می‌دهد؛ باز کردن در مرورگر
+/// فقط با زدن دکمهٔ همان پنجره انجام می‌شود.
+Future<void> showLinkPreview(
+  BuildContext context, {
+  required String url,
+  String title = '',
+}) async {
+  final raw = url.trim();
+  if (raw.isEmpty) return;
+  final uri = Uri.tryParse(raw);
+  if (uri == null) return;
+  final cleanTitle = title.trim();
+  final host = uri.host.isNotEmpty ? uri.host : raw;
+  const accent = Color(0xFF6A8EAE);
+
+  final open = await showDialog<bool>(
+    context: context,
+    barrierColor: Colors.black.withValues(alpha: 0.35),
+    builder: (dialogContext) => Dialog(
+      backgroundColor: AppTheme.surface,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 20, 20, 16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                const _MediaBadge(color: accent, icon: Icons.link, size: 34),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        cleanTitle.isEmpty ? host : cleanTitle,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700,
+                          color: AppTheme.ink,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Directionality(
+                        textDirection: TextDirection.ltr,
+                        child: Text(
+                          host,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            color: Color(0xFF6A8EAE),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: const Color(0xFFF4F1EA),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: const Color(0xFFEDE7DA)),
+              ),
+              child: Directionality(
+                textDirection: TextDirection.ltr,
+                child: Text(
+                  raw,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    height: 1.5,
+                    color: Color(0xFF3A4A57),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton(
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                    ),
+                    onPressed: () => Navigator.pop(dialogContext, false),
+                    child: const Text('بستن'),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  flex: 2,
+                  child: FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                    ),
+                    onPressed: () => Navigator.pop(dialogContext, true),
+                    icon: const Icon(Icons.open_in_new, size: 16),
+                    label: const Text('باز کردن در مرورگر'),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+  if (open != true) return;
+
+  final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
+  if (!ok && context.mounted) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('برنامه‌ای برای باز کردن این لینک پیدا نشد')),
+    );
+  }
+}
+
+/// چیپ لینک: متن دلخواه را نشان می‌دهد؛ لمس، اول پیش‌نمایش لینک را باز
+/// می‌کند و باز کردن در مرورگر فقط با تأیید همان پنجره است.
 class _LinkChip extends StatelessWidget {
   const _LinkChip({
     required this.block,
@@ -508,17 +568,12 @@ class _LinkChip extends StatelessWidget {
   final double fontSize;
   final VoidCallback? onLongPress;
 
+  static const Color _accent = Color(0xFF6A8EAE);
+
   Future<void> _open(BuildContext context) async {
     final raw = (block.data['url'] as String?) ?? block.text;
-    if (raw.isEmpty) return;
-    final uri = Uri.tryParse(raw);
-    if (uri == null) return;
-    final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
-    if (!ok && context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('برنامه‌ای برای باز کردن این لینک پیدا نشد')),
-      );
-    }
+    final title = ((block.data['title'] as String?) ?? '').trim();
+    await showLinkPreview(context, url: raw, title: title);
   }
 
   @override
@@ -526,18 +581,17 @@ class _LinkChip extends StatelessWidget {
     final url = (block.data['url'] as String?) ?? block.text;
     final title = ((block.data['title'] as String?) ?? '').trim();
     final host = Uri.tryParse(url)?.host ?? url;
-    const accent = Color(0xFF6A8EAE);
     final size = fontSize * 1.08;
 
     return _MediaChip(
-      accent: accent,
-      badge: _MediaBadge(color: accent, icon: Icons.link, size: size),
+      accent: _accent,
+      badge: _MediaBadge(color: _accent, icon: Icons.link, size: size),
       label: title.isEmpty ? host : title,
       fontSize: fontSize,
       onTap: () => _open(context),
       onLongPress: onLongPress,
       trailing: Icon(
-        Icons.open_in_new,
+        Icons.visibility_outlined,
         size: fontSize * 0.72,
         color: const Color(0xFF7A8B99),
       ),

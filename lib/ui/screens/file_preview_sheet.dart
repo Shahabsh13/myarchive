@@ -12,6 +12,77 @@ import '../widgets/common.dart';
 import '../widgets/office_viewer.dart';
 import '../widgets/pdf_viewer.dart';
 
+/// باز کردن عکس در حالت تمام‌صفحه با امکان بزرگ‌نمایی.
+Future<void> showImageFullScreen(
+  BuildContext context,
+  String path, {
+  String title = '',
+}) {
+  return showGeneralDialog<void>(
+    context: context,
+    barrierDismissible: true,
+    barrierLabel: 'بستن',
+    barrierColor: Colors.black,
+    transitionDuration: const Duration(milliseconds: 180),
+    pageBuilder: (dialogContext, _, __) => Material(
+      color: Colors.black,
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: InteractiveViewer(
+              minScale: 1,
+              maxScale: 5,
+              child: Center(
+                child: Image.file(
+                  File(path),
+                  fit: BoxFit.contain,
+                  errorBuilder: (_, __, ___) => const Text(
+                    'عکس باز نشد',
+                    style: TextStyle(color: Colors.white70),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          SafeArea(
+            child: Row(
+              children: [
+                IconButton(
+                  tooltip: 'بستن',
+                  onPressed: () => Navigator.of(dialogContext).pop(),
+                  icon: const Icon(Icons.close, color: Colors.white),
+                ),
+                Expanded(
+                  child: Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.white, fontSize: 13),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    ),
+    transitionBuilder: (_, animation, __, child) {
+      final curved = CurvedAnimation(
+        parent: animation,
+        curve: Curves.easeOutCubic,
+        reverseCurve: Curves.easeInCubic,
+      );
+      return FadeTransition(
+        opacity: curved,
+        child: ScaleTransition(
+          scale: Tween<double>(begin: 0.96, end: 1).animate(curved),
+          child: child,
+        ),
+      );
+    },
+  );
+}
+
 /// پیش‌نمایش سریع فایل داخل برنامه.
 ///
 /// تصویر و صوت کاملاً درون‌برنامه‌ای نمایش داده می‌شوند. برای PDF و اسناد
@@ -44,6 +115,16 @@ class FilePreviewSheet extends StatefulWidget {
           builder: (_) => page!,
         ),
       );
+    }
+    if (group == 'image') {
+      return Services.store.absolute(record.storedPath).then((file) async {
+        if (!context.mounted) return;
+        await showImageFullScreen(
+          context,
+          file.path,
+          title: record.originalName,
+        );
+      });
     }
     return showSoftSheet<void>(
       context,

@@ -71,6 +71,26 @@ class ItemRepository {
     return rows.map(Block.fromMap).toList();
   }
 
+  /// همهٔ لینک‌های درون سندهای حذف‌نشده به‌ترتیب تازه‌ترین؛ برای تب «لینک»
+  /// کتابخانه.
+  Future<List<({Block block, String itemTitle})>> allLinks() async {
+    final db = await _db;
+    final rows = await db.rawQuery('''
+      SELECT b.*, i.title AS owner_title
+      FROM blocks b
+      JOIN items i ON i.id = b.item_id
+      WHERE b.kind = 'link' AND i.deleted_at IS NULL
+      ORDER BY b.created_at DESC
+    ''');
+    return [
+      for (final row in rows)
+        (
+          block: Block.fromMap(row),
+          itemTitle: (row['owner_title'] as String?) ?? '',
+        ),
+    ];
+  }
+
   /// ذخیرهٔ اتمیک سند: بلوک‌ها، تسک‌های درون‌متنی و ایندکس جستجو.
   ///
   /// هر بلوک تسک که تازه ساخته شده باشد، یک رکورد در `tasks` می‌سازد و
