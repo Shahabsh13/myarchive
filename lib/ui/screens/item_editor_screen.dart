@@ -41,7 +41,6 @@ Future<void> openItemEditor(
 }
 
 const Color _alarmColor = Color(0xFF3F8A7E);
-const Color _reminderColor = Color(0xFF3F8A7E);
 
 /// یک خط از سند: بازه، نوع تسک و مقدار متن.
 class _DocLine {
@@ -180,6 +179,12 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
   Timer? _saveTimer;
   bool _saveQueued = false;
 
+  /// سند تازه و خالی باز شده؛ اگر چیزی نوشته نشود، با بستن پاک می‌شود.
+  bool _openedEmpty = false;
+
+  /// پاک‌سازی یادآورهای بی‌متن یک بار در هر فریم انجام شود.
+  bool _alarmCleanupScheduled = false;
+
   @override
   void initState() {
     super.initState();
@@ -203,6 +208,8 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     final blocks = await Services.items.blocksOf(_item.id);
     final tasks = await Services.tasks.byItem(_item.id);
     if (!mounted) return;
+    _openedEmpty =
+        _item.isUntitled && blocks.isEmpty && tasks.isEmpty;
     final taskMap = <String, Task>{};
     for (final task in tasks) {
       if (task.blockId != null) taskMap[task.blockId!] = task;
@@ -270,6 +277,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
   void _onDocChange(DocChange event) {
     _scheduleSave();
     WidgetsBinding.instance.addPostFrameCallback((_) => _updateScrollHints());
+    _scheduleAlarmCleanup();
     if (_internalEdit || event.source != ChangeSource.local) return;
 
     final removed = _removedMediaEmbed(event);
@@ -281,7 +289,225 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       );
       return;
     }
+    final enter = _enterChange(event);
     _handleEmptyTaskEnter();
+    if (enter != null) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _inheritStyleAfterEnter(enter.newlinePos, enter.inline),
+      );
+    }
+  }
+
+  /// اگر این تغییر یک اینتر (خط‌شکن تازه) باشد، جای خط‌شکن و ویژگی‌های
+  /// درون‌خطیِ قبل از آن را برمی‌گرداند؛ وگرنه null.
+  ({int newlinePos, Map<String, dynamic> inline})? _enterChange(
+    DocChange event,
+  ) {
+    final quill = _quill;
+    if (quill == null) return null;
+    var offset = 0;
+    int? pos;
+    for (final op in event.change.toList()) {
+      final len = (op.length ?? 0).toInt();
+      if (op.isInsert) {
+        if (op.data is String && op.data == '\n') pos = offset;
+        offset += len;
+      } else if (op.isDelete) {
+        offset += len;
+      } else {
+        offset += len;
+      }
+    }
+    if (pos == null) return null;
+    final before = quill.toggledStyle.attributes;
+    final inline = <String, dynamic>{};
+    for (final attr in before.values) {
+      if (attr.isInline && _inheritedInlineKeys.contains(attr.key)) {
+        inline[attr.key] = attr.value;
+      }
+    }
+    return (newlinePos: pos, inline: inline);
+  }
+
+  static const _inheritedInlineKeys = {
+    'size',
+    'font',
+    'color',
+    'bold',
+    'italic',
+    'underline',
+    'strike',
+  };
+
+  /// بعد از اینتر، قلم و رنگ خط تازه از خط قبل به ارث می‌رسد.
+  void _inheritStyleAfterEnter(int newlinePos, Map<String, dynamic> fromToggle) {
+    if (!mounted) return;
+    final quill = _quill;
+    if (quill == null) return;
+    final doc = quill.document;
+    final lines = _DocLine.parse(doc);
+    final newStart = newlinePos + 1;
+    _DocLine? newLine;
+    for (final line in lines) {
+      if (line.start == newStart) {
+        newLine = line;
+        break;
+      }
+    }
+    if (newLine == null || newLine.contentLength != 0) return;
+    final sel = quill.selection;
+    if (!sel.isValid || !sel.isCollapsed) return;
+    if (sel.baseOffset < newLine.start ||
+        sel.baseOffset > newLine.start + newLine.length - 1) {
+      return;
+    }
+
+    // ویژگی‌های خط قبل: اول از انتخاب فعلی (toggledStyle)، بعد آخرین حرف خط قبل.
+    final fromPrev = _attrsAt(doc, newlinePos - 1);
+    final fromBlock = _attrsAt(doc, newlinePos);
+    final inline = <String, Attribute>{};
+    for (final key in _inheritedInlineKeys) {
+      final value = fromToggle[key] ?? fromPrev[key];
+      if (value == null) continue;
+      final attr = _cloneInline(key, value);
+      if (attr != null) inline[key] = attr;
+    }
+    final block = <Attribute>[];
+    final align = fromBlock['align'];
+    if (align != null) block.add(Attribute.clone(Attribute.align, align));
+    final lineHeight = fromBlock['line-height'];
+    if (lineHeight != null) {
+      block.add(Attribute.clone(Attribute.lineHeight, lineHeight));
+    }
+    if (inline.isEmpty && block.isEmpty) return;
+
+    _runInternal(() {
+      final q = _quill;
+      if (q == null) return;
+      final endIdx = newLine!.start + newLine.length - 1;
+      for (final attr in block) {
+        q.formatText(endIdx, 1, attr);
+      }
+      if (inline.isNotEmpty) {
+        q.forceToggledStyle(Style.attr(Map.of(inline)));
+      }
+    });
+  }
+
+  Attribute? _cloneInline(String key, Object? value) {
+    switch (key) {
+      case 'size':
+        if (value is num) {
+          return Attribute.clone(Attribute.size, value.toDouble());
+        }
+        return null;
+      case 'font':
+        return Attribute.clone(Attribute.font, value);
+      case 'color':
+        return Attribute.clone(Attribute.color, value);
+      case 'bold':
+        return Attribute.clone(Attribute.bold, value);
+      case 'italic':
+        return Attribute.clone(Attribute.italic, value);
+      case 'underline':
+        return Attribute.clone(Attribute.underline, value);
+      case 'strike':
+        return Attribute.clone(Attribute.strikeThrough, value);
+      default:
+        return null;
+    }
+  }
+
+  /// ویژگی‌های کاراکترِ جایگاه مشخص در سند.
+  Map<String, dynamic> _attrsAt(Document doc, int offset) {
+    if (offset < 0) return const <String, dynamic>{};
+    var pos = 0;
+    for (final op in doc.toDelta().toList()) {
+      if (!op.isInsert) continue;
+      final len = (op.length ?? 0).toInt();
+      if (offset >= pos && offset < pos + len) {
+        return rawAttributes(op.attributes);
+      }
+      pos += len;
+    }
+    return const <String, dynamic>{};
+  }
+
+  void _scheduleAlarmCleanup() {
+    if (_alarmCleanupScheduled) return;
+    _alarmCleanupScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _alarmCleanupScheduled = false;
+      _cleanupAlarmLinks();
+    });
+  }
+
+  /// یادآور متن و متنِ زیرخط‌دارش جفت‌اند: اگر یکی رفت، آن یکی هم برداشته شود.
+  void _cleanupAlarmLinks() {
+    if (!mounted) return;
+    final quill = _quill;
+    if (quill == null) return;
+    final textRuns = <({int start, int length, String id})>[];
+    final embedOffsets = <String, int>{};
+    final textIds = <String>{};
+    var pos = 0;
+    for (final op in quill.document.toDelta().toList()) {
+      if (!op.isInsert) continue;
+      final data = op.data;
+      if (data is String) {
+        final attrs = rawAttributes(op.attributes);
+        final id = attrs[kAlarmAttrKey];
+        if (id is String &&
+            id.isNotEmpty &&
+            data.replaceAll('\n', '').isNotEmpty) {
+          textIds.add(id);
+          textRuns.add((start: pos, length: data.length, id: id));
+        }
+        pos += data.length;
+      } else {
+        Embeddable? embed;
+        if (data is Embeddable) {
+          embed = data;
+        } else if (data is Map) {
+          embed = Embeddable.fromJson(Map<String, dynamic>.from(data));
+        }
+        if (embed != null && embed.type == kTextAlarmEmbedType) {
+          final map = decodeReminderEmbed(embed.data);
+          final id = map?['id'];
+          if (id is String && id.isNotEmpty) embedOffsets[id] = pos;
+        }
+        pos += 1;
+      }
+    }
+    final orphanRuns = textRuns
+        .where((run) => !embedOffsets.containsKey(run.id))
+        .toList();
+    final orphanEmbeds = embedOffsets.entries
+        .where((entry) => !textIds.contains(entry.key))
+        .map((entry) => entry.value)
+        .toList()
+      ..sort((a, b) => b.compareTo(a));
+    if (orphanRuns.isEmpty && orphanEmbeds.isEmpty) return;
+
+    _runInternal(() {
+      final q = _quill;
+      if (q == null) return;
+      for (final run in orphanRuns) {
+        if (run.start >= q.document.length) continue;
+        final len = run.length.clamp(0, q.document.length - run.start);
+        if (len <= 0) continue;
+        q.formatText(
+          run.start,
+          len,
+          Attribute(kAlarmAttrKey, AttributeScope.inline, null),
+        );
+      }
+      for (final off in orphanEmbeds) {
+        if (off < q.document.length) {
+          q.replaceText(off, 1, '', null);
+        }
+      }
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -371,12 +597,15 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     final lines = _DocLine.parse(quill.document);
     _DocLine? target;
     for (final line in lines) {
-      if (index >= line.start && index <= line.start + line.length) {
+      // فقط خطی که واقعاً خالی است (فقط خط‌شکن دارد)؛ خطِ چیپ‌دار خالی نیست.
+      if (line.length == 1 &&
+          index >= line.start &&
+          index < line.start + line.length) {
         target = line;
         break;
       }
     }
-    if (target == null || target.contentLength != 0) return;
+    if (target == null) return;
     // آخرین خط سند را نمی‌شود حذف کرد؛ خط خالی وسط یا اول برداشته می‌شود.
     if (target.start + 1 >= docLen) {
       if (target.start == 0) return;
@@ -634,8 +863,32 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
 
   Future<void> _close() async {
     _saveTimer?.cancel();
-    await _save();
+    final quill = _quill;
+    final discard = _openedEmpty &&
+        quill != null &&
+        _title.text.trim().isEmpty &&
+        _oldBlocks.isEmpty &&
+        _docIsEmpty(quill.document);
+    if (discard) {
+      await Services.items.deleteForever(_item.id);
+    } else {
+      await _save();
+    }
     if (mounted) Navigator.of(context).pop();
+  }
+
+  /// سند هیچ متن و چیپی ندارد (فقط خط‌شکن).
+  bool _docIsEmpty(Document doc) {
+    for (final op in doc.toDelta().toList()) {
+      if (!op.isInsert) continue;
+      final data = op.data;
+      if (data is String) {
+        if (data.replaceAll('\n', '').isNotEmpty) return false;
+      } else {
+        return false;
+      }
+    }
+    return true;
   }
 
   // ---------------------------------------------------------------------------
@@ -653,11 +906,41 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
   }
 
   /// دکمهٔ تسک: خط تسک → متن عادی؛ خط عادی → تسک.
+  /// خط عادی فقط وقتی تسک می‌شود که نشانگر اول خط باشد؛ وگرنه یک خط
+  /// تسکِ خالی تازه بعد از خط فعلی ساخته می‌شود.
   void _toggleTaskLine() {
     final quill = _quill;
     if (quill == null) return;
     final style = quill.getSelectionStyle();
     final isTask = isTaskListValue(rawAttributes(style.attributes)['list']);
+    final selection = quill.selection;
+    if (!isTask && selection.isValid && selection.isCollapsed) {
+      final lines = _DocLine.parse(quill.document);
+      final atLineStart = lines.any((l) => selection.baseOffset == l.start);
+      if (!atLineStart) {
+        _DocLine? current;
+        for (final line in lines) {
+          if (selection.baseOffset >= line.start &&
+              selection.baseOffset < line.start + line.length) {
+            current = line;
+            break;
+          }
+        }
+        if (current == null) return;
+        final insertAt = current.start + current.length;
+        _runInternal(() {
+          quill.replaceText(
+            insertAt,
+            0,
+            '\n',
+            TextSelection.collapsed(offset: insertAt),
+          );
+          quill.formatText(insertAt, 1, Attribute.unchecked);
+        });
+        _editorFocus.requestFocus();
+        return;
+      }
+    }
     _runInternal(() {
       quill.formatSelection(
         isTask ? Attribute.clone(Attribute.unchecked, null) : Attribute.unchecked,
@@ -1692,6 +1975,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       fontSize: 15.5,
       height: 1.9,
       color: AppTheme.ink,
+      fontFamilyFallback: ['Vazirmatn', 'Tahoma'],
     );
     const paragraph = DefaultTextBlockStyle(
       textStyle,
@@ -1801,6 +2085,60 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
         ),
       ),
     );
+  }
+
+  /// پهنای متنِ زیرخط‌دارِ یادآور درست قبل از آیکونش.
+  double _alarmTextWidth(int embedOffset, String id, double fs) {
+    final text = _alarmRunBefore(embedOffset, id);
+    if (text.isEmpty) return 0;
+    final painter = TextPainter(
+      text: TextSpan(
+        text: text,
+        style: TextStyle(
+          fontSize: fs,
+          height: 1.9,
+          color: AppTheme.ink,
+          fontFamilyFallback: const ['Vazirmatn', 'Tahoma'],
+        ),
+      ),
+      textDirection: TextDirection.rtl,
+      textScaler: MediaQuery.textScalerOf(context),
+      maxLines: 1,
+    )..layout();
+    final width = painter.width;
+    painter.dispose();
+    return width;
+  }
+
+  /// متنِ متصلِ دارای ویژگی یادآور با این شناسه که به آیکونش می‌چسبد.
+  String _alarmRunBefore(int embedOffset, String id) {
+    final quill = _quill;
+    if (quill == null) return '';
+    final buf = StringBuffer();
+    var pos = 0;
+    for (final op in quill.document.toDelta().toList()) {
+      if (!op.isInsert) continue;
+      final data = op.data;
+      if (data is String) {
+        final attrs = rawAttributes(op.attributes);
+        final matches = attrs[kAlarmAttrKey] == id;
+        for (var i = 0; i < data.length; i++) {
+          if (pos == embedOffset) return buf.toString();
+          final ch = data[i];
+          if (ch == '\n' || !matches) {
+            buf.clear();
+          } else {
+            buf.write(ch);
+          }
+          pos++;
+        }
+      } else {
+        if (pos == embedOffset) return buf.toString();
+        buf.clear();
+        pos++;
+      }
+    }
+    return buf.toString();
   }
 
   /// اندازهٔ قلم متنِ خطی که چیپ در آن نشسته؛ چیپ هم‌اندازهٔ همان خط می‌شود.
@@ -2108,6 +2446,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                                           ),
                                           _TextAlarmEmbedBuilder(
                                             onTap: _editTextAlarm,
+                                            widthAt: _alarmTextWidth,
                                           ),
                                         ],
                                         customStyles: _quillStyles(),
@@ -2398,23 +2737,13 @@ class _TaskReminderEmbedBuilder extends EmbedBuilder {
               '${repeat.isEmpty ? '' : ' · ${_repeatLabel(repeat)}'}'
         : 'یادآور';
     final fs = embedContext.textStyle.fontSize ?? 15.5;
-    final box = fs * 1.45;
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 2),
       child: Tooltip(
         message: label,
         child: GestureDetector(
           onTap: () => onTap(data),
-          child: Container(
-            width: box,
-            height: box,
-            decoration: BoxDecoration(
-              color: _reminderColor.withValues(alpha: 0.10),
-              shape: BoxShape.circle,
-              border: Border.all(color: _reminderColor.withValues(alpha: 0.35)),
-            ),
-            child: Icon(Icons.alarm, size: fs * 0.85, color: _reminderColor),
-          ),
+          child: Icon(Icons.alarm, size: fs * 0.85, color: _alarmColor),
         ),
       ),
     );
@@ -2423,9 +2752,12 @@ class _TaskReminderEmbedBuilder extends EmbedBuilder {
 
 /// آیکون ساعت وسط خط زیر متنِ یادآوردار.
 class _TextAlarmEmbedBuilder extends EmbedBuilder {
-  const _TextAlarmEmbedBuilder({required this.onTap});
+  const _TextAlarmEmbedBuilder({required this.onTap, required this.widthAt});
 
   final void Function(Map<String, dynamic> data) onTap;
+
+  /// پهنای متنِ زیرخط‌دار قبل از این آیکون، برای وسط‌چین کردن آیکون زیر متن.
+  final double Function(int embedOffset, String id, double fontSize) widthAt;
 
   @override
   String get key => kTextAlarmEmbedType;
@@ -2444,6 +2776,16 @@ class _TextAlarmEmbedBuilder extends EmbedBuilder {
               '${repeat.isEmpty ? '' : ' · ${_repeatLabel(repeat)}'}'
         : 'یادآور';
     final fs = embedContext.textStyle.fontSize ?? 15.5;
+    // آیکون زیر متن انتخاب‌شده وسط می‌نشیند: از جای خودش (که چسبیده به پایان
+    // متن است) به اندازهٔ نصف پهنای متن به سمت داخل متن جابه‌جا می‌شود.
+    final id = (data['id'] as String?) ?? '';
+    final runWidth = id.isEmpty
+        ? 0.0
+        : widthAt(embedContext.node.documentOffset, id, fs);
+    final rtl = Directionality.of(context) == TextDirection.rtl;
+    final shift = runWidth <= 0
+        ? 0.0
+        : (rtl ? 1 : -1) * (runWidth / 2 + fs * 0.4);
     // ساعت کوچک زیر متن انتخاب‌شده دیده می‌شود، نه در امتداد خط.
     // ارتفاع جعبه ۱ است تا خط بلندتر نشود و ساعت از OverflowBox به پایین
     // کشیده می‌شود.
@@ -2455,7 +2797,7 @@ class _TextAlarmEmbedBuilder extends EmbedBuilder {
         maxHeight: fs * 1.2,
         alignment: Alignment.topCenter,
         child: Transform.translate(
-          offset: Offset(0, fs * 0.62),
+          offset: Offset(shift, fs * 0.62),
           child: Tooltip(
             message: label,
             child: GestureDetector(

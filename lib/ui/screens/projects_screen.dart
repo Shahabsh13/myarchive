@@ -18,7 +18,7 @@ class ProjectsScreen extends StatelessWidget {
     return SafeArea(
       child: ValueListenableBuilder<int>(
         valueListenable: AppEvents.revision,
-        builder: (context, _, __) {
+        builder: (context, revision, __) {
           return RefreshIndicator(
             onRefresh: () async => AppEvents.bump(),
             child: ListView(
@@ -41,12 +41,12 @@ class ProjectsScreen extends StatelessWidget {
                     ],
                   ),
                 ),
-                const _ProjectList(),
+                _ProjectList(key: ValueKey(revision)),
                 const SectionHeader(
                   title: 'بدون پروژه',
                   icon: Icons.inbox_outlined,
                 ),
-                const _LooseItems(),
+                _LooseItems(key: ValueKey(revision)),
               ],
             ),
           );
@@ -154,7 +154,7 @@ Future<void> askProjectName(
 }
 
 class _ProjectList extends StatelessWidget {
-  const _ProjectList();
+  const _ProjectList({super.key});
 
   @override
   Widget build(BuildContext context) {
@@ -327,7 +327,7 @@ class _FolderRow extends StatelessWidget {
 }
 
 class _LooseItems extends StatelessWidget {
-  const _LooseItems();
+  const _LooseItems({super.key});
 
   @override
   Widget build(BuildContext context) {
