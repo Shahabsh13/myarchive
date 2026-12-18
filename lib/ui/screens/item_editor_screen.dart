@@ -231,8 +231,6 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       selection: const TextSelection.collapsed(offset: 0),
     );
     _stripLegacyTextAlarms(controller);
-    controller.onReplaceText =
-        (index, len, data) => _handleReplaceText(controller, index, len, data);
     _docSub = controller.changes.listen(_onDocChange);
     setState(() {
       _oldBlocks = blocks;
@@ -892,45 +890,6 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       return selection.end.clamp(0, docLen - 1);
     }
     return docLen - 1;
-  }
-
-  /// بک‌اسپیس روی خط تسکِ خالی: فقط حالت تسک از خط برداشته می‌شود و خط سر
-  /// جای خودش می‌ماند؛ نه این‌که خط با خط قبل یکی شود و نشانگر به خط قبل بپرد.
-  bool _handleReplaceText(
-    QuillController controller,
-    int index,
-    int len,
-    Object? data,
-  ) {
-    if (len != 1 || data is! String || data.isNotEmpty) return true;
-    if (index < 0 || index >= controller.document.length) return true;
-    _DocLine? taskLine;
-    for (final line in _DocLine.parse(controller.document)) {
-      final startsHere =
-          line.start == index + 1 || (index == 0 && line.start == 0);
-      if (startsHere &&
-          line.isTask &&
-          line.length == 1 &&
-          line.contentLength == 0) {
-        taskLine = line;
-        break;
-      }
-    }
-    if (taskLine == null) return true;
-    final start = taskLine.start;
-    _runInternal(() {
-      controller.formatText(
-        start,
-        1,
-        Attribute.clone(Attribute.unchecked, null),
-      );
-      controller.updateSelection(
-        TextSelection.collapsed(offset: start),
-        ChangeSource.local,
-      );
-    });
-    _editorFocus.requestFocus();
-    return false;
   }
 
   /// دکمهٔ تسک: خط تسک → متن عادی؛ خط عادی → تسک.
