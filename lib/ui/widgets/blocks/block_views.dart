@@ -280,22 +280,44 @@ Future<String?> showFileLabelDialog(
           TextField(
             controller: controller,
             autofocus: true,
-            decoration: InputDecoration(
-              labelText: 'نام نمایشی',
-              hintText: originalName.isEmpty
-                  ? 'مثلاً عکس قرارداد'
-                  : originalName,
+            decoration: const InputDecoration(
+              labelText: 'نام دلخواه',
+              hintText: 'مثلاً عکس قرارداد',
             ),
             onSubmitted: (_) =>
                 Navigator.pop(dialogContext, controller.text.trim()),
           ),
           if (originalName.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            Text(
-              'نام فایل: $originalName',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 11.5, color: AppTheme.subtle),
+            const SizedBox(height: 12),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+              decoration: BoxDecoration(
+                color: AppTheme.surface,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: AppTheme.border),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'نام اصلی فایل',
+                    style: TextStyle(fontSize: 11, color: AppTheme.subtle),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    originalName,
+                    softWrap: true,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      height: 1.5,
+                      color: AppTheme.ink,
+                    ),
+                  ),
+                ],
+              ),
             ),
           ],
         ],

@@ -996,6 +996,26 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     _clearStaleTaskToggle(quill);
     final isTask = _selectionLineIsTask(quill);
     final selection = quill.selection;
+    // خطی که چیپ مدیا دارد اجازه ندارد تسک شود؛ چیپ داخل خط تسک نمی‌رود.
+    if (!isTask && selection.isValid) {
+      final hasMedia = _DocLine.parse(quill.document).any(
+        (l) =>
+            l.start < selection.end &&
+            l.start + l.length > selection.start &&
+            _rangeHasMediaEmbed(quill.document, l.start, l.start + l.length),
+      );
+      if (hasMedia) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            const SnackBar(
+              content: Text('خطی که فایل، ویس یا لینک دارد تسک نمی‌شود'),
+              duration: Duration(milliseconds: 1800),
+            ),
+          );
+        return;
+      }
+    }
     if (!isTask && selection.isValid && selection.isCollapsed) {
       final lines = _DocLine.parse(quill.document);
       final atLineStart = lines.any((l) => selection.baseOffset == l.start);
@@ -1090,15 +1110,110 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     return false;
   }
 
-  /// درج فایل/عکس؛ اگر نشانگر دقیقاً بعد از یک چیپ در همان خط باشد، اول یک
-  /// خط تازه باز می‌شود تا چیپ تازه خط خودش را داشته باشد و بعد از باز شدن
-  /// دوبارهٔ سند هم جای‌اش عوض نشود.
-  void _insertFileMedia(Block media) {
+  /// خطی که جایگاه [offset] در آن است.
+  _DocLine? _lineAt(Document doc, int offset) {
+    for (final line in _DocLine.parse(doc)) {
+      if (offset >= line.start && offset < line.start + line.length) {
+        return line;
+      }
+    }
+    return null;
+  }
+
+  /// آیا در بازهٔ [start, end) چیپ مدیا هست؟
+  bool _rangeHasMediaEmbed(Document doc, int start, int end) {
+    if (end <= start) return false;
+    var pos = 0;
+    for (final op in doc.toDelta().toList()) {
+      if (!op.isInsert) continue;
+      final len = (op.length ?? 0).toInt();
+      if (pos + len > start && pos < end) {
+        final data = op.data;
+        Embeddable? embed;
+        if (data is Embeddable) {
+          embed = data;
+        } else if (data is Map) {
+          embed = Embeddable.fromJson(Map<String, dynamic>.from(data));
+        }
+        if (embed != null && embed.type == kMediaEmbedType) return true;
+      }
+      pos += len;
+    }
+    return false;
+  }
+
+  /// درج چیپ مدیا (فایل، ویس، لینک، شیت، طرح).
+  ///
+  /// چیپ هیچ‌وقت داخل خط تسک نمی‌رود: اگر نشانگر روی خط تسک باشد، چیپ در یک
+  /// خط تازه درست بعد از همان تسک می‌نشیند. روی خط عادی، اگر [breakAfterMedia]
+  /// روشن باشد و نشانگر دقیقاً بعد از یک چیپ باشد، اول یک خط تازه باز می‌شود تا
+  /// چیپ خط خودش را داشته باشد و بعد از باز شدن دوبارهٔ سند هم جابه‌جا نشود.
+  void _insertMediaChip(Block media, {bool breakAfterMedia = false}) {
     final quill = _quill!;
     final index = _cursorIndex;
+    final doc = quill.document;
+    final line = _lineAt(doc, index);
+    if (line != null && line.isTask) {
+      final embedJson = encodeMediaBlock(media).toJson();
+      if (line.length == 1) {
+        // خط تسکِ خالی (مثل خط خالیِ بعد از اینتر): خط عادی می‌شود و چیپ
+        // همان‌جا می‌نشیند تا خط خالی اضافه نماند و بعد از باز شدن جابه‌جا نشود.
+        _runInternal(() {
+          quill.replaceText(
+            line.start,
+            0,
+            encodeMediaBlock(media),
+            TextSelection.collapsed(offset: line.start + 1),
+          );
+          quill.formatText(
+            line.start + 1,
+            1,
+            Attribute.clone(Attribute.unchecked, null),
+          );
+        });
+        return;
+      }
+      final newlineAt = line.start + line.length - 1;
+      final lineAttrs = _attrsAt(doc, newlineAt);
+      if (newlineAt == doc.length - 1) {
+        // تسک آخرین خط سند است: نمی‌شود بعد از خط‌شکن آخر چیزی درج کرد، پس
+        // خط‌شکن تسک با همان ویژگی‌ها دوباره گذاشته می‌شود و بعد چیپ روی خط
+        // تازهٔ بعد از آن می‌نشیند.
+        final change = Delta()
+          ..retain(newlineAt)
+          ..delete(1)
+          ..insert('\n', lineAttrs.isEmpty ? null : lineAttrs)
+          ..insert(embedJson)
+          ..insert('\n');
+        _runInternal(
+          () => quill.compose(
+            change,
+            TextSelection.collapsed(offset: newlineAt + 2),
+            ChangeSource.local,
+          ),
+        );
+        return;
+      }
+      // بعد از خط‌شکن تسک: چیپ روی خط خودش، بدون ویژگی تسک.
+      final at = line.start + line.length;
+      final change = Delta()
+        ..retain(at)
+        ..insert(embedJson)
+        ..insert('\n');
+      _runInternal(
+        () => quill.compose(
+          change,
+          TextSelection.collapsed(offset: at + 1),
+          ChangeSource.local,
+        ),
+      );
+      return;
+    }
     _runInternal(() {
       var at = index;
-      if (at > 0 && _isMediaEmbedAt(quill.document, at - 1)) {
+      if (breakAfterMedia &&
+          at > 0 &&
+          _isMediaEmbedAt(quill.document, at - 1)) {
         quill.replaceText(
           at,
           0,
@@ -1112,20 +1227,6 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
         0,
         encodeMediaBlock(media),
         TextSelection.collapsed(offset: at + 1),
-      );
-    });
-  }
-
-  /// مدیا را در جای مکان‌نما، وسط متن می‌گذارد.
-  void _insertMedia(Block media) {
-    final quill = _quill!;
-    final index = _cursorIndex;
-    _runInternal(() {
-      quill.replaceText(
-        index,
-        0,
-        encodeMediaBlock(media),
-        TextSelection.collapsed(offset: index + 1),
       );
     });
   }
@@ -1155,7 +1256,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
         'selectedColumn': 0,
       });
       if (result == null || !mounted) return;
-      _insertMedia(_newBlock(kind, data: result));
+      _insertMediaChip(_newBlock(kind, data: result));
       await _save();
       return;
     }
@@ -1163,7 +1264,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       // اول حالت طراحی تمام‌صفحه باز می‌شود؛ با «تمام» چیپ در متن می‌آید.
       final result = await showSketchEditor(context, const <SketchStroke>[]);
       if (result == null || !mounted) return;
-      _insertMedia(
+      _insertMediaChip(
         _newBlock(kind, data: {
           'strokes': result.map((stroke) => stroke.toJson()).toList(),
         }),
@@ -1171,7 +1272,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       await _save();
       return;
     }
-    _insertMedia(_newBlock(kind));
+    _insertMediaChip(_newBlock(kind));
     await _save();
   }
 
@@ -1197,7 +1298,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
         'size': record.size,
       },
     );
-    _insertFileMedia(block);
+    _insertMediaChip(block, breakAfterMedia: true);
     await _save();
     if (!mounted) return;
     // همان لحظهٔ پیوست، نام دلخواه پرسیده می‌شود؛ خالی یا انصراف یعنی
@@ -1298,7 +1399,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     }
     final title = input.title.isEmpty ? uri.host : input.title;
 
-    _insertMedia(
+    _insertMediaChip(
       _newBlock(
         BlockKind.link,
         data: {'url': uri.toString(), 'title': title},
@@ -1312,7 +1413,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       ({String path, int durationMs, List<double> levels})
     >(context, (_) => const _VoiceRecordSheet(), rounded: false);
     if (result == null) return;
-    _insertMedia(
+    _insertMediaChip(
       _newBlock(
         BlockKind.voice,
         data: {
