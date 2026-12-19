@@ -233,6 +233,9 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     _stripLegacyTextAlarms(controller);
     controller.onReplaceText =
         (index, len, data) => _handleReplaceText(controller, index, len, data);
+    // دکمهٔ تسک باید حالت واقعی خط را نشان دهد؛ اگر در toggledStyle جایی
+    // «تسک» مانده باشد ولی خط واقعاً تسک نباشد، پاک می‌شود.
+    controller.addListener(() => _clearStaleTaskToggle(controller));
     _docSub = controller.changes.listen(_onDocChange);
     setState(() {
       _oldBlocks = blocks;
@@ -367,6 +370,9 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     _scheduleSave();
     WidgetsBinding.instance.addPostFrameCallback((_) => _updateScrollHints());
     if (_internalEdit || event.source != ChangeSource.local) return;
+    // تغییر داخلی خود ما روی چیپ‌ها (مثل تعویض نام دلخواه) نباید مثل ویرایش
+    // کاربر دوباره پردازش شود.
+    if (_eventHasMediaInsert(event)) return;
 
     final removed = _removedMediaEmbed(event);
     if (removed != null) {
@@ -384,6 +390,22 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
         (_) => _inheritStyleAfterEnter(enter.newlinePos, enter.inline),
       );
     }
+  }
+
+  /// آیا در این تغییر چیپ مدیا درج شده است؟
+  bool _eventHasMediaInsert(DocChange event) {
+    for (final op in event.change.toList()) {
+      if (!op.isInsert) continue;
+      final data = op.data;
+      Embeddable? embed;
+      if (data is Embeddable) {
+        embed = data;
+      } else if (data is Map) {
+        embed = Embeddable.fromJson(Map<String, dynamic>.from(data));
+      }
+      if (embed != null && embed.type == kMediaEmbedType) return true;
+    }
+    return false;
   }
 
   /// اگر این تغییر یک اینتر (خط‌شکن تازه) باشد، جای خط‌شکن و ویژگی‌های
@@ -637,8 +659,11 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       BlockKind.sketch => 'طرح',
       _ => 'مورد',
     };
+    final customLabel = ((block.data['label'] as String?) ?? '').trim();
     final title = switch (block.kind) {
-      BlockKind.file => ((block.data['name'] as String?) ?? 'پیوست'),
+      BlockKind.file => customLabel.isNotEmpty
+          ? customLabel
+          : ((block.data['name'] as String?) ?? 'پیوست'),
       BlockKind.sheet => 'جدول',
       BlockKind.sketch => 'طرح',
       BlockKind.voice => 'ویس',
@@ -928,9 +953,38 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
         TextSelection.collapsed(offset: start),
         ChangeSource.local,
       );
+      // حالت تسک نباید در toggledStyle بماند تا دکمهٔ تسک خاموش شود.
+      final rest = Map<String, Attribute>.from(
+        controller.toggledStyle.attributes,
+      )..remove('list');
+      controller.toggledStyle = Style.attr(rest);
     });
     _editorFocus.requestFocus();
     return false;
+  }
+
+  /// خط فعلی (خطی که نشانگر در آن است) واقعاً تسک است یا نه؛ از خود سند
+  /// خوانده می‌شود، نه از حالت موقت toggledStyle.
+  bool _selectionLineIsTask(QuillController quill) {
+    final selection = quill.selection;
+    if (!selection.isValid) return false;
+    final offset = selection.baseOffset.clamp(0, quill.document.length - 1);
+    for (final line in _DocLine.parse(quill.document)) {
+      if (offset >= line.start && offset < line.start + line.length) {
+        return line.isTask;
+      }
+    }
+    return false;
+  }
+
+  /// اگر دکمهٔ تسک در toggledStyle روشن مانده ولی خط واقعاً تسک نیست،
+  /// خاموشش می‌کند تا دکمه و تایپ بعدی با خط هم‌خوان باشند.
+  void _clearStaleTaskToggle(QuillController quill) {
+    if (!quill.toggledStyle.containsKey('list')) return;
+    if (_selectionLineIsTask(quill)) return;
+    final rest = Map<String, Attribute>.from(quill.toggledStyle.attributes)
+      ..remove('list');
+    quill.toggledStyle = Style.attr(rest);
   }
 
   /// دکمهٔ تسک: خط تسک → متن عادی؛ خط عادی → تسک.
@@ -939,8 +993,8 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
   void _toggleTaskLine() {
     final quill = _quill;
     if (quill == null) return;
-    final style = quill.getSelectionStyle();
-    final isTask = isTaskListValue(rawAttributes(style.attributes)['list']);
+    _clearStaleTaskToggle(quill);
+    final isTask = _selectionLineIsTask(quill);
     final selection = quill.selection;
     if (!isTask && selection.isValid && selection.isCollapsed) {
       final lines = _DocLine.parse(quill.document);
@@ -1012,6 +1066,54 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       );
     });
     _editorFocus.requestFocus();
+  }
+
+  /// آیا در این جایگاه سند یک چیپ مدیا نشسته است؟
+  bool _isMediaEmbedAt(Document doc, int offset) {
+    if (offset < 0) return false;
+    var pos = 0;
+    for (final op in doc.toDelta().toList()) {
+      if (!op.isInsert) continue;
+      final len = (op.length ?? 0).toInt();
+      if (offset >= pos && offset < pos + len) {
+        final data = op.data;
+        Embeddable? embed;
+        if (data is Embeddable) {
+          embed = data;
+        } else if (data is Map) {
+          embed = Embeddable.fromJson(Map<String, dynamic>.from(data));
+        }
+        return embed != null && embed.type == kMediaEmbedType;
+      }
+      pos += len;
+    }
+    return false;
+  }
+
+  /// درج فایل/عکس؛ اگر نشانگر دقیقاً بعد از یک چیپ در همان خط باشد، اول یک
+  /// خط تازه باز می‌شود تا چیپ تازه خط خودش را داشته باشد و بعد از باز شدن
+  /// دوبارهٔ سند هم جای‌اش عوض نشود.
+  void _insertFileMedia(Block media) {
+    final quill = _quill!;
+    final index = _cursorIndex;
+    _runInternal(() {
+      var at = index;
+      if (at > 0 && _isMediaEmbedAt(quill.document, at - 1)) {
+        quill.replaceText(
+          at,
+          0,
+          '\n',
+          TextSelection.collapsed(offset: at + 1),
+        );
+        at += 1;
+      }
+      quill.replaceText(
+        at,
+        0,
+        encodeMediaBlock(media),
+        TextSelection.collapsed(offset: at + 1),
+      );
+    });
   }
 
   /// مدیا را در جای مکان‌نما، وسط متن می‌گذارد.
@@ -1086,17 +1188,49 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     );
     final record = added.file;
     if (!mounted) return;
-    _insertMedia(
-      _newBlock(
-        BlockKind.file,
-        data: {
-          'fileId': record.id,
-          'name': record.originalName,
-          'ext': record.ext,
-          'size': record.size,
-        },
-      ),
+    final block = _newBlock(
+      BlockKind.file,
+      data: {
+        'fileId': record.id,
+        'name': record.originalName,
+        'ext': record.ext,
+        'size': record.size,
+      },
     );
+    _insertFileMedia(block);
+    await _save();
+    if (!mounted) return;
+    // همان لحظهٔ پیوست، نام دلخواه پرسیده می‌شود؛ خالی یا انصراف یعنی
+    // همان نام اصلی فایل بماند.
+    final label = await showFileLabelDialog(
+      context,
+      current: '',
+      originalName: record.originalName,
+    );
+    if (label == null || label.isEmpty || !mounted) return;
+    await _setMediaLabel(block.id, record.id, label);
+  }
+
+  /// نام دلخواه یک چیپ فایل/عکس را ذخیره می‌کند؛ هم در بلوک سند و هم در
+  /// رکورد فایل، تا کتابخانه و جستجو هم همان نام را نشان بدهند.
+  Future<void> _setMediaLabel(
+    String blockId,
+    String? fileId,
+    String label,
+  ) async {
+    final block = _mediaBlock(blockId);
+    if (block == null) return;
+    final data = Map<String, dynamic>.from(block.data);
+    final clean = label.trim();
+    if (clean.isEmpty) {
+      data.remove('label');
+    } else {
+      data['label'] = clean;
+    }
+    _updateMediaData(blockId, data);
+    if (fileId != null) {
+      await Services.files.rename(fileId, clean);
+    }
     await _save();
   }
 
@@ -1194,10 +1328,11 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
   // ---------------------------------------------------------------------------
   // ویرایش و حذف چیپ‌ها
 
-  /// جایگاه embed با شناسهٔ بلوک در سند.
-  int? _embedIndex(String blockId) {
+  /// همهٔ جایگاه‌های embed با شناسهٔ بلوک در سند.
+  List<int> _embedIndexes(String blockId) {
     final quill = _quill;
-    if (quill == null) return null;
+    if (quill == null) return const [];
+    final result = <int>[];
     var index = 0;
     for (final op in quill.document.toDelta().toList()) {
       final data = op.data;
@@ -1213,11 +1348,17 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       }
       if (embed != null && embed.type == kMediaEmbedType) {
         final block = decodeMediaEmbed(embed.data, itemId: _item.id);
-        if (block != null && block.id == blockId) return index;
+        if (block != null && block.id == blockId) result.add(index);
       }
       index += 1;
     }
-    return null;
+    return result;
+  }
+
+  /// جایگاه اول embed با شناسهٔ بلوک در سند.
+  int? _embedIndex(String blockId) {
+    final indexes = _embedIndexes(blockId);
+    return indexes.isEmpty ? null : indexes.first;
   }
 
   Block? _mediaBlock(String blockId) {
@@ -1240,11 +1381,25 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
 
   void _updateMediaData(String blockId, Map<String, dynamic> data) {
     final quill = _quill;
-    final index = _embedIndex(blockId);
+    final indexes = _embedIndexes(blockId);
     final block = _mediaBlock(blockId);
-    if (quill == null || index == null || block == null) return;
+    if (quill == null || indexes.isEmpty || block == null) return;
     final updated = block.copyWith(data: data);
-    _runInternal(() => quill.replaceText(index, 1, encodeMediaBlock(updated), null));
+    final embed = encodeMediaBlock(updated);
+    // جایگزینی اتمیک: همهٔ نسخه‌های تکراری حذف و فقط یکی در جای اولی
+    // گذاشته می‌شود؛ دیگر چیپ تکراری نمی‌ماند و خط جابه‌جا نمی‌شود.
+    _runInternal(() {
+      final delta = Delta();
+      var cursor = 0;
+      for (var i = 0; i < indexes.length; i++) {
+        final idx = indexes[i];
+        delta.retain(idx - cursor);
+        delta.delete(1);
+        if (i == 0) delta.insert(embed.toJson());
+        cursor = idx + 1;
+      }
+      quill.compose(delta, quill.selection, ChangeSource.local);
+    });
   }
 
   /// حذف چیپ با تأیید: اول حذف می‌شود تا «بله» فوری اثر کند؛ با «خیر»
@@ -2246,9 +2401,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     return ListenableBuilder(
       listenable: quill,
       builder: (context, _) {
-        final isTaskLine = isTaskListValue(
-          rawAttributes(quill.getSelectionStyle().attributes)['list'],
-        );
+        final isTaskLine = _selectionLineIsTask(quill);
         final tools = <({
           IconData icon,
           String label,
