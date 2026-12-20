@@ -27,12 +27,15 @@ class FileRepository {
     final db = await _db;
     final rows = await db.rawQuery('''
       SELECT f.*, i.title AS owner_title,
+        COALESCE(i.project_id, f.project_id) AS effective_project_id,
+        p.name AS project_name, p.color AS project_color,
         (SELECT COUNT(*) FROM files f2
           WHERE f2.content_hash = f.content_hash
             AND f2.content_hash <> ''
             AND f2.id <> f.id) AS dup_count
       FROM files f
       LEFT JOIN items i ON i.id = f.item_id
+      LEFT JOIN projects p ON p.id = COALESCE(i.project_id, f.project_id)
       ORDER BY f.created_at DESC
     ''');
     return rows.map(FileRecord.fromMap).toList();
@@ -57,38 +60,117 @@ class FileRepository {
     int limit = 40,
     int offset = 0,
     String group = 'all',
+    String? projectId,
   }) async {
     final db = await _db;
 
-    String condition = '';
+    final conditions = <String>[];
     final args = <Object>[];
 
     final exts = _groupExts[group];
     if (exts != null) {
-      condition =
-          'WHERE LOWER(f.ext) IN (${List.filled(exts.length, '?').join(',')})';
+      conditions.add(
+        'LOWER(f.ext) IN (${List.filled(exts.length, '?').join(',')})',
+      );
       args.addAll(exts);
     } else if (group == 'other') {
       final known = _knownExts;
-      condition =
-          'WHERE LOWER(f.ext) NOT IN (${List.filled(known.length, '?').join(',')})';
+      conditions.add(
+        'LOWER(f.ext) NOT IN (${List.filled(known.length, '?').join(',')})',
+      );
       args.addAll(known);
     }
 
+    // `projectId == null` یعنی همه؛ رشتهٔ خالی یعنی فایل‌های بدون دسته.
+    if (projectId != null) {
+      if (projectId.isEmpty) {
+        conditions.add('COALESCE(i.project_id, f.project_id) IS NULL');
+      } else {
+        conditions.add('COALESCE(i.project_id, f.project_id) = ?');
+        args.add(projectId);
+      }
+    }
+
+    final condition = conditions.isEmpty
+        ? ''
+        : 'WHERE ${conditions.join(' AND ')}';
+
     final rows = await db.rawQuery('''
       SELECT f.*, i.title AS owner_title,
+        COALESCE(i.project_id, f.project_id) AS effective_project_id,
+        p.name AS project_name, p.color AS project_color,
         (SELECT COUNT(*) FROM files f2
           WHERE f2.content_hash = f.content_hash
             AND f2.content_hash <> ''
             AND f2.id <> f.id) AS dup_count
       FROM files f
       LEFT JOIN items i ON i.id = f.item_id
+      LEFT JOIN projects p ON p.id = COALESCE(i.project_id, f.project_id)
       $condition
       ORDER BY f.created_at DESC
       LIMIT ? OFFSET ?
     ''', [...args, limit, offset]);
     return rows.map(FileRecord.fromMap).toList();
   }
+
+  /// فایل‌های یک پروژه (دسته): فایل‌های مستقیم آن پروژه و فایل‌های داخل
+  /// سندهای همان پروژه.
+  Future<List<FileRecord>> byProject(String projectId, {int limit = 100}) async {
+    final db = await _db;
+    final rows = await db.rawQuery('''
+      SELECT f.*, i.title AS owner_title,
+        COALESCE(i.project_id, f.project_id) AS effective_project_id,
+        p.name AS project_name, p.color AS project_color,
+        (SELECT COUNT(*) FROM files f2
+          WHERE f2.content_hash = f.content_hash
+            AND f2.content_hash <> ''
+            AND f2.id <> f.id) AS dup_count
+      FROM files f
+      LEFT JOIN items i ON i.id = f.item_id
+      LEFT JOIN projects p ON p.id = COALESCE(i.project_id, f.project_id)
+      WHERE COALESCE(i.project_id, f.project_id) = ?
+      ORDER BY f.created_at DESC
+      LIMIT ?
+    ''', [projectId, limit]);
+    return rows.map(FileRecord.fromMap).toList();
+  }
+
+  /// قرار دادن یک فایل در یک دسته (پروژه). `null` یعنی برداشتن دسته.
+  ///
+  /// فایلی که داخل سندِ پروژه‌دار است دسته‌اش را از سند می‌گیرد و اینجا
+  /// تغییری نمی‌کند؛ برای همین تعداد فایل‌های ردشده برمی‌گردد.
+  Future<int> setProjectMany(Iterable<String> ids, String? projectId) async {
+    final db = await _db;
+    var skipped = 0;
+    var changed = false;
+    for (final id in ids) {
+      final owner = await db.rawQuery('''
+        SELECT i.project_id AS project_id
+        FROM files f
+        LEFT JOIN items i ON i.id = f.item_id
+        WHERE f.id = ?
+        LIMIT 1
+      ''', [id]);
+      if (owner.isEmpty) continue;
+      final ownerProject = owner.first['project_id'] as String?;
+      if (ownerProject != null) {
+        skipped++;
+        continue;
+      }
+      await db.update(
+        'files',
+        {'project_id': projectId},
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+      changed = true;
+    }
+    if (changed) AppEvents.bump();
+    return skipped;
+  }
+
+  Future<int> setProject(String id, String? projectId) =>
+      setProjectMany([id], projectId);
 
   Future<FileRecord?> byId(String id) async {
     final db = await _db;
@@ -116,6 +198,7 @@ class FileRepository {
     required String sourcePath,
     required String originalName,
     String? itemId,
+    String? projectId,
   }) async {
     final db = await _db;
     final sourceExt = extOf(originalName);
@@ -166,6 +249,7 @@ class FileRepository {
     final record = FileRecord(
       id: newId(),
       itemId: itemId,
+      projectId: projectId,
       originalName: displayName,
       storedPath: storedPath,
       ext: extOf(displayName),

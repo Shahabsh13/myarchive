@@ -13,7 +13,7 @@ class AppDatabase {
   static final AppDatabase instance = AppDatabase._();
 
   static const String dbName = 'mizkar.db';
-  static const int dbVersion = 6;
+  static const int dbVersion = 7;
 
   Database? _db;
 
@@ -116,6 +116,7 @@ class AppDatabase {
       CREATE TABLE files (
         id TEXT PRIMARY KEY,
         item_id TEXT REFERENCES items(id) ON DELETE CASCADE,
+        project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
         original_name TEXT NOT NULL,
         label TEXT NOT NULL DEFAULT '',
         stored_path TEXT NOT NULL,
@@ -129,6 +130,7 @@ class AppDatabase {
     ''');
 
     batch.execute('CREATE INDEX idx_files_item ON files(item_id)');
+    batch.execute('CREATE INDEX idx_files_project ON files(project_id)');
     batch.execute('CREATE INDEX idx_files_hash ON files(content_hash)');
     batch.execute('CREATE INDEX idx_files_created ON files(created_at DESC)');
 
@@ -191,6 +193,16 @@ class AppDatabase {
       // نام دلخواه فایل؛ جدا از نام اصلی فایل.
       await db.execute(
         "ALTER TABLE files ADD COLUMN label TEXT NOT NULL DEFAULT ''",
+      );
+    }
+    if (oldVersion < 7) {
+      // دسته‌بندی فایل‌های کتابخانه با همان پروژه‌ها؛ فایل‌های قبلی بی‌دسته
+      // می‌مانند و فایل‌های داخل سند همچنان پروژهٔ سند را دارند.
+      await db.execute(
+        'ALTER TABLE files ADD COLUMN project_id TEXT REFERENCES projects(id) ON DELETE SET NULL',
+      );
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_files_project ON files(project_id)',
       );
     }
     if (oldVersion < 4) {

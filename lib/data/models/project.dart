@@ -12,6 +12,7 @@ class Project {
     this.itemCount = 0,
     this.parentId,
     this.folderCount = 0,
+    this.fileCount = 0,
   });
 
   final String id;
@@ -31,6 +32,9 @@ class Project {
   /// تعداد زیرپوشه‌ها؛ فقط برای نمایش.
   final int folderCount;
 
+  /// تعداد فایل‌های این پروژه (مستقیم یا داخل سندها)؛ فقط برای نمایش.
+  final int fileCount;
+
   Project copyWith({
     String? name,
     int? color,
@@ -40,6 +44,7 @@ class Project {
     String? parentId,
     bool clearParent = false,
     int? folderCount,
+    int? fileCount,
   }) {
     return Project(
       id: id,
@@ -52,6 +57,7 @@ class Project {
       updatedAt: DateTime.now(),
       itemCount: itemCount ?? this.itemCount,
       folderCount: folderCount ?? this.folderCount,
+      fileCount: fileCount ?? this.fileCount,
     );
   }
 
@@ -78,6 +84,7 @@ class Project {
       updatedAt: DualDate.fromMs(map['updated_at'] as int?) ?? DateTime.now(),
       itemCount: (map['item_count'] as int?) ?? 0,
       folderCount: (map['folder_count'] as int?) ?? 0,
+      fileCount: (map['file_count'] as int?) ?? 0,
     );
   }
 }

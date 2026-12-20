@@ -20,10 +20,20 @@ class FileRecord {
     this.ownerTitle,
     this.label = '',
     this.duplicateCount = 0,
+    this.projectId,
+    this.projectName,
+    this.projectColor,
   });
 
   final String id;
   final String? itemId;
+
+  /// پروژهٔ مؤثر فایل: پروژهٔ سندِ میزبان، وگرنه دستهٔ مستقیم خود فایل.
+  final String? projectId;
+
+  /// نام و رنگ پروژهٔ مؤثر؛ فقط در فهرست‌ها پر می‌شود.
+  final String? projectName;
+  final int? projectColor;
   final String originalName;
 
   /// نام دلخواهی که کاربر برای نمایش گذاشته؛ نام اصلی فایل دست‌نخورده است.
@@ -60,6 +70,9 @@ class FileRecord {
     String? extractedText,
     String? ownerTitle,
     String? label,
+    String? projectId,
+    String? projectName,
+    int? projectColor,
   }) {
     return FileRecord(
       id: id,
@@ -75,12 +88,16 @@ class FileRecord {
       ownerTitle: ownerTitle ?? this.ownerTitle,
       label: label ?? this.label,
       duplicateCount: duplicateCount,
+      projectId: projectId ?? this.projectId,
+      projectName: projectName ?? this.projectName,
+      projectColor: projectColor ?? this.projectColor,
     );
   }
 
   Map<String, Object?> toMap() => <String, Object?>{
     'id': id,
     'item_id': itemId,
+    'project_id': projectId,
     'original_name': originalName,
     'label': label,
     'stored_path': storedPath,
@@ -107,6 +124,10 @@ class FileRecord {
       createdAt: DualDate.fromMs(map['created_at'] as int?) ?? DateTime.now(),
       ownerTitle: map['owner_title'] as String?,
       duplicateCount: (map['dup_count'] as int?) ?? 0,
+      projectId:
+          (map['effective_project_id'] ?? map['project_id']) as String?,
+      projectName: map['project_name'] as String?,
+      projectColor: map['project_color'] as int?,
     );
   }
 }

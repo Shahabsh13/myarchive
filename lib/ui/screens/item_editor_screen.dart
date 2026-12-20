@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:dart_quill_delta/dart_quill_delta.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show HapticFeedback;
 import 'package:flutter_quill/flutter_quill.dart' hide Block;
 import 'package:record/record.dart';
 import 'package:share_plus/share_plus.dart';
@@ -17,6 +18,7 @@ import '../../data/models/item.dart';
 import '../../data/models/task.dart';
 import '../widgets/blocks/block_views.dart';
 import '../widgets/blocks/quill_blocks.dart';
+import '../widgets/action_sheet.dart';
 import '../widgets/blocks/sheet_editor.dart';
 import '../widgets/blocks/sketch_canvas.dart';
 import '../widgets/common.dart';
@@ -1579,6 +1581,56 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     });
   }
 
+  /// لمس طولانی روی چیپ مدیا: برای فایل کادر گزینه‌ها (تغییر نام برچسب،
+  /// حذف) و برای بقیه همان تأیید حذف.
+  Future<void> _handleMediaLongPress(Block block) async {
+    if (block.kind != BlockKind.file) {
+      await _deleteMediaWithConfirm(block.id);
+      return;
+    }
+    HapticFeedback.mediumImpact();
+    final blockLabel = ((block.data['label'] as String?) ?? '').trim();
+    final blockName = ((block.data['name'] as String?) ?? '').trim();
+    await showActionSheet(
+      context,
+      title: blockLabel.isNotEmpty
+          ? blockLabel
+          : (blockName.isNotEmpty ? blockName : 'پیوست'),
+      actions: [
+        SheetAction(
+          icon: Icons.edit_outlined,
+          label: 'تغییر نام برچسب',
+          onTap: () => _renameMediaBlock(block),
+        ),
+        SheetAction(
+          icon: Icons.delete_outline,
+          label: 'حذف',
+          destructive: true,
+          onTap: () => _deleteMediaWithConfirm(block.id),
+        ),
+      ],
+    );
+  }
+
+  /// نام دلخواه چیپ فایل را می‌پرسد و در بلوک و رکورد فایل ذخیره می‌کند.
+  Future<void> _renameMediaBlock(Block block) async {
+    final fileId = block.fileId;
+    final record = fileId == null ? null : await Services.files.byId(fileId);
+    if (!mounted) return;
+    final custom = ((block.data['label'] as String?) ?? '').trim();
+    final fromBlock = ((block.data['name'] as String?) ?? '').trim();
+    final original = fromBlock.isNotEmpty
+        ? fromBlock
+        : (record?.originalName ?? '');
+    final label = await showFileLabelDialog(
+      context,
+      current: custom.isNotEmpty ? custom : (record?.label ?? ''),
+      originalName: original,
+    );
+    if (label == null || !mounted) return;
+    await _setMediaLabel(block.id, fileId, label);
+  }
+
   /// حذف چیپ با تأیید: اول حذف می‌شود تا «بله» فوری اثر کند؛ با «خیر»
   /// همان چیپ سر جایش برمی‌گردد.
   Future<void> _deleteMediaWithConfirm(String blockId) async {
@@ -2493,7 +2545,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                                           _MediaEmbedBuilder(
                                             itemId: _item.id,
                                             onChanged: _updateMediaData,
-                                            onDeleteRequest: _deleteMediaWithConfirm,
+                                            onLongPress: _handleMediaLongPress,
                                             fontSizeAt: _fontSizeForOffset,
                                           ),
                                           _TaskReminderEmbedBuilder(
@@ -2725,13 +2777,13 @@ class _MediaEmbedBuilder extends EmbedBuilder {
   const _MediaEmbedBuilder({
     required this.itemId,
     required this.onChanged,
-    required this.onDeleteRequest,
+    required this.onLongPress,
     required this.fontSizeAt,
   });
 
   final String itemId;
   final void Function(String blockId, Map<String, dynamic> data) onChanged;
-  final Future<void> Function(String blockId) onDeleteRequest;
+  final Future<void> Function(Block block) onLongPress;
   final double Function(int offset) fontSizeAt;
 
   @override
@@ -2757,7 +2809,7 @@ class _MediaEmbedBuilder extends EmbedBuilder {
           block: block,
           fontSize: fs,
           onChanged: (data) => onChanged(block.id, data),
-          onLongPress: () => onDeleteRequest(block.id),
+          onLongPress: () => onLongPress(block),
         ),
       ),
     );

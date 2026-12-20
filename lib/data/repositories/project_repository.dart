@@ -35,7 +35,10 @@ class ProjectRepository {
         (SELECT COUNT(*) FROM items i
           WHERE i.project_id = p.id AND i.deleted_at IS NULL) AS item_count,
         (SELECT COUNT(*) FROM projects c
-          WHERE c.parent_id = p.id) AS folder_count
+          WHERE c.parent_id = p.id) AS folder_count,
+        (SELECT COUNT(*) FROM files f
+          WHERE COALESCE((SELECT i.project_id FROM items i
+            WHERE i.id = f.item_id), f.project_id) = p.id) AS file_count
       FROM projects p
       ORDER BY p.sort_order ASC, p.updated_at DESC
     ''');

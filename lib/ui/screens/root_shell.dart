@@ -20,6 +20,10 @@ class RootShell extends StatefulWidget {
 class _RootShellState extends State<RootShell> {
   int _index = 0;
 
+  /// یادداشت سریع فقط یک بار در هر بار باز شدن برنامه اجرا می‌شود؛ نه بعد
+  /// از هر بار بازگشت از پس‌زمینه یا قفل.
+  static bool _quickNoteHandled = false;
+
   static const _labels = ['خانه', 'پروژه‌ها', 'کتابخانه', 'بیشتر'];
   static const _outlinedIcons = [
     Icons.home_outlined,
@@ -33,6 +37,23 @@ class _RootShellState extends State<RootShell> {
     Icons.library_books,
     Icons.more_horiz,
   ];
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _maybeOpenQuickNote());
+  }
+
+  /// اگر کاربر «یادداشت سریع» را به‌عنوان صفحهٔ شروع انتخاب کرده باشد،
+  /// مستقیم ویرایشگر یک سند خام تازه باز می‌شود.
+  Future<void> _maybeOpenQuickNote() async {
+    if (_quickNoteHandled) return;
+    _quickNoteHandled = true;
+    final settings = await Services.db.settings();
+    if (settings['start_screen'] != 'quick_note') return;
+    if (!mounted) return;
+    await _capture();
+  }
 
   Future<void> _capture() async {
     final item = await Services.items.create();

@@ -25,6 +25,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   int? _storageBytes;
   bool _autoBackup = true;
 
+  /// صفحهٔ شروع برنامه: `home` یا `quick_note` (سند خام تازه).
+  String _startScreen = 'home';
+
   @override
   void initState() {
     super.initState();
@@ -35,8 +38,72 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _loadAutoBackup() async {
     final settings = await Services.db.settings();
     if (mounted) {
-      setState(() => _autoBackup = (settings['auto_backup'] ?? '1') == '1');
+      setState(() {
+        _autoBackup = (settings['auto_backup'] ?? '1') == '1';
+        _startScreen = settings['start_screen'] == 'quick_note'
+            ? 'quick_note'
+            : 'home';
+      });
     }
+  }
+
+  /// انتخاب صفحهٔ شروع: خانه یا یادداشت سریع (سند خام تازه).
+  Future<void> _pickStartScreen() async {
+    final selected = await showSoftSheet<String>(
+      context,
+      (sheetContext) => Container(
+        decoration: const BoxDecoration(
+          color: Color(0xFFFBFAF7),
+          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+        ),
+        child: SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 16, 20, 6),
+                child: Align(
+                  alignment: Alignment.centerRight,
+                  child: Text(
+                    'صفحهٔ شروع برنامه',
+                    style: Theme.of(sheetContext).textTheme.titleMedium,
+                  ),
+                ),
+              ),
+              ListTile(
+                leading: const Icon(Icons.home_outlined, size: 21),
+                title: const Text('خانه'),
+                subtitle: Text(
+                  'کارت‌ها، کارهای امروز و دسترسی اخیر',
+                  style: Theme.of(sheetContext).textTheme.bodySmall,
+                ),
+                trailing: _startScreen == 'home'
+                    ? const Icon(Icons.check, size: 18)
+                    : null,
+                onTap: () => Navigator.pop(sheetContext, 'home'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.note_add_outlined, size: 21),
+                title: const Text('یادداشت سریع'),
+                subtitle: Text(
+                  'هر بار یک سند خام تازه مستقیم برای نوشتن باز می‌شود',
+                  style: Theme.of(sheetContext).textTheme.bodySmall,
+                ),
+                trailing: _startScreen == 'quick_note'
+                    ? const Icon(Icons.check, size: 18)
+                    : null,
+                onTap: () => Navigator.pop(sheetContext, 'quick_note'),
+              ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        ),
+      ),
+      rounded: false,
+    );
+    if (selected == null) return;
+    await Services.db.setSetting('start_screen', selected);
+    if (mounted) setState(() => _startScreen = selected);
   }
 
   Future<void> _toggleAutoBackup(bool value) async {
@@ -419,6 +486,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
                 onTap: _showBatteryHint,
+              ),
+              const Divider(height: 28),
+              _sectionTitle(context, 'شروع برنامه'),
+              ListTile(
+                leading: const Icon(Icons.home_outlined),
+                title: const Text('صفحهٔ شروع'),
+                subtitle: Text(
+                  _startScreen == 'quick_note'
+                      ? 'یادداشت سریع — سند خام تازه'
+                      : 'خانه',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                onTap: _busy ? null : _pickStartScreen,
               ),
               const Divider(height: 28),
               _sectionTitle(context, 'فضای ذخیره‌سازی'),

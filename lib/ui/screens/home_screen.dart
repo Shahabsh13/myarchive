@@ -1,13 +1,18 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../core/app_events.dart';
+import '../../core/dates.dart';
 import '../../core/services.dart';
 import '../../core/theme.dart';
 import '../../data/models/item.dart';
 import '../../data/models/task.dart';
+import '../widgets/action_sheet.dart';
 import '../widgets/calendar_sheet.dart';
 import '../widgets/common.dart';
 import '../widgets/dual_date_header.dart';
+import '../widgets/item_actions.dart';
+import '../widgets/task_editor_sheet.dart';
 import '../widgets/task_tile.dart';
 import 'item_editor_screen.dart';
 import 'search_screen.dart';
@@ -58,6 +63,9 @@ class _HomeScreenState extends State<HomeScreen> {
     await Future.wait([_pinned, _overdue, _today, _recent]);
   }
 
+  /// ساخت یک کار مستقل (خارج از سند) از کارت کارهای خانه.
+  Future<void> _addTask() => showTaskEditor(context);
+
   @override
   Widget build(BuildContext context) {
     return SafeArea(
@@ -69,7 +77,9 @@ class _HomeScreenState extends State<HomeScreen> {
             SliverToBoxAdapter(child: _header(context)),
             SliverToBoxAdapter(child: _PinnedSection(future: _pinned)),
             SliverToBoxAdapter(child: _OverdueSection(future: _overdue)),
-            SliverToBoxAdapter(child: _TodaySection(future: _today)),
+            SliverToBoxAdapter(
+              child: _TodaySection(future: _today, onAdd: _addTask),
+            ),
             SliverToBoxAdapter(child: _RecentSection(future: _recent)),
             const SliverToBoxAdapter(child: SizedBox(height: 90)),
           ],
@@ -154,6 +164,10 @@ class _PinnedSection extends StatelessWidget {
                       item: item,
                       width: 210,
                       onTap: () => openItemEditor(context, item),
+                      onLongPress: () {
+                        HapticFeedback.mediumImpact();
+                        showItemActions(context, item);
+                      },
                     );
                   },
                 ),
@@ -175,6 +189,71 @@ Future<void> _toggleTask(Task task) async {
 Future<void> _snooze(Task task) async {
   final updated = await Services.tasks.snooze(task.id);
   if (updated != null) await Services.notifications.scheduleTask(updated);
+}
+
+/// باز کردن سندی که کار از آن آمده و رفتن به بلوک همان کار.
+Future<void> _openTaskItem(BuildContext context, Task task) async {
+  final itemId = task.itemId;
+  if (itemId == null) return;
+  final item = await Services.items.byId(itemId);
+  if (item != null && context.mounted) {
+    await openItemEditor(context, item, focusBlockId: task.blockId);
+  }
+}
+
+/// لمس طولانی روی کار: ویرایش/حذف برای کار مستقل، باز کردن سند برای کار
+/// داخل سند، و تعویق برای هر دو.
+Future<void> _showTaskActions(BuildContext context, Task task) async {
+  HapticFeedback.mediumImpact();
+  final standalone = task.itemId == null;
+  await showActionSheet(
+    context,
+    title: task.title,
+    subtitle: standalone ? 'کار مستقل' : 'از سند',
+    actions: [
+      if (standalone)
+        SheetAction(
+          icon: Icons.edit_outlined,
+          label: 'ویرایش',
+          onTap: () => showTaskEditor(context, task: task),
+        )
+      else
+        SheetAction(
+          icon: Icons.open_in_new,
+          label: 'باز کردن سند',
+          onTap: () => _openTaskItem(context, task),
+        ),
+      if (!task.done)
+        SheetAction(
+          icon: Icons.snooze,
+          label: 'تعویق یک ساعت',
+          onTap: () => _snooze(task),
+        ),
+      if (standalone)
+        SheetAction(
+          icon: Icons.delete_outline,
+          label: 'حذف',
+          destructive: true,
+          onTap: () async {
+            await Services.notifications.cancelForTask(task.id);
+            await Services.tasks.delete(task.id);
+            if (!context.mounted) return;
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('کار حذف شد')),
+            );
+          },
+        ),
+    ],
+  );
+}
+
+/// لمس یک کار: ویرایش کار مستقل، یا باز کردن سند برای کار داخل سند.
+Future<void> _tapTask(BuildContext context, Task task) async {
+  if (task.itemId == null) {
+    await showTaskEditor(context, task: task);
+  } else {
+    await _openTaskItem(context, task);
+  }
 }
 
 class _OverdueSection extends StatelessWidget {
@@ -210,21 +289,8 @@ class _OverdueSection extends StatelessWidget {
                     TaskTile(
                       task: task,
                       onToggle: () => _toggleTask(task),
-                      onSnooze: () => _snooze(task),
-                      onTap: task.itemId == null
-                          ? null
-                          : () async {
-                              final item = await Services.items.byId(
-                                task.itemId!,
-                              );
-                              if (item != null && context.mounted) {
-                                await openItemEditor(
-                                  context,
-                                  item,
-                                  focusBlockId: task.blockId,
-                                );
-                              }
-                            },
+                      onTap: () => _tapTask(context, task),
+                      onLongPress: () => _showTaskActions(context, task),
                     ),
                 ],
               ),
@@ -237,9 +303,10 @@ class _OverdueSection extends StatelessWidget {
 }
 
 class _TodaySection extends StatelessWidget {
-  const _TodaySection({required this.future});
+  const _TodaySection({required this.future, required this.onAdd});
 
   final Future<List<Task>> future;
+  final VoidCallback onAdd;
 
   @override
   Widget build(BuildContext context) {
@@ -253,15 +320,30 @@ class _TodaySection extends StatelessWidget {
             SectionHeader(
               title: 'تمرکز امروز',
               icon: Icons.task_alt,
-              trailing: Text(
-                '${tasks.where((t) => !t.done).length} کار',
-                style: Theme.of(context).textTheme.bodySmall,
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    '${DualDate.persianDigits('${tasks.where((t) => !t.done).length}')} کار',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                  const SizedBox(width: 4),
+                  IconButton(
+                    tooltip: 'افزودن کار',
+                    onPressed: onAdd,
+                    visualDensity: VisualDensity.compact,
+                    iconSize: 22,
+                    color: AppTheme.primary,
+                    icon: const Icon(Icons.add_circle_outline),
+                  ),
+                ],
               ),
             ),
             if (tasks.isEmpty)
               const EmptyHint(
                 icon: Icons.task_alt,
-                text: 'کاری برای امروز نیست. از دکمهٔ + یک تسک با ساعت بسازید.',
+                text:
+                    'کاری برای امروز نیست. از دکمهٔ + کنار همین عنوان، کار تازه بسازید.',
               )
             else
               Container(
@@ -274,21 +356,8 @@ class _TodaySection extends StatelessWidget {
                       TaskTile(
                         task: task,
                         onToggle: () => _toggleTask(task),
-                        onSnooze: () => _snooze(task),
-                        onTap: task.itemId == null
-                            ? null
-                            : () async {
-                                final item = await Services.items.byId(
-                                  task.itemId!,
-                                );
-                                if (item != null && context.mounted) {
-                                  await openItemEditor(
-                                    context,
-                                    item,
-                                    focusBlockId: task.blockId,
-                                  );
-                                }
-                              },
+                        onTap: () => _tapTask(context, task),
+                        onLongPress: () => _showTaskActions(context, task),
                       ),
                   ],
                 ),
@@ -334,7 +403,10 @@ class _RecentSection extends StatelessWidget {
                       item: item,
                       width: 200,
                       onTap: () => openItemEditor(context, item),
-                      onLongPress: () => _showActions(context, item),
+                      onLongPress: () {
+                        HapticFeedback.mediumImpact();
+                        showItemActions(context, item);
+                      },
                     );
                   },
                 ),
@@ -345,37 +417,4 @@ class _RecentSection extends StatelessWidget {
     );
   }
 
-  Future<void> _showActions(BuildContext context, Item item) async {
-    await showSoftSheet<void>(
-      context,
-      (sheetContext) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: Icon(item.isPinned ? Icons.push_pin : Icons.push_pin_outlined),
-              title: Text(item.isPinned ? 'برداشتن سنجاق' : 'سنجاق کردن'),
-              onTap: () {
-                Navigator.pop(sheetContext);
-                Services.items.setPinned(item.id, !item.isPinned);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.delete_outline),
-              title: const Text('انتقال به سطل بازیافت'),
-              onTap: () {
-                Navigator.pop(sheetContext);
-                Services.items.softDelete(item.id);
-                showUndoSnackBar(
-                  context,
-                  'به سطل بازیافت منتقل شد',
-                  onUndo: () => Services.items.restore(item.id),
-                );
-              },
-            ),
-          ],
-        ),
-      ),
-    );
-  }
 }

@@ -10,16 +10,14 @@ class TaskTile extends StatelessWidget {
     required this.task,
     required this.onToggle,
     this.onTap,
-    this.onSnooze,
+    this.onLongPress,
     this.showDate = true,
   });
 
   final Task task;
   final VoidCallback onToggle;
   final VoidCallback? onTap;
-
-  /// دکمهٔ «تعویق» فقط برای کارهای عقب‌افتاده نشان داده می‌شود.
-  final VoidCallback? onSnooze;
+  final VoidCallback? onLongPress;
   final bool showDate;
 
   @override
@@ -29,6 +27,7 @@ class TaskTile extends StatelessWidget {
 
     return InkWell(
       onTap: onTap,
+      onLongPress: onLongPress,
       borderRadius: BorderRadius.circular(12),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
@@ -87,13 +86,6 @@ class TaskTile extends StatelessWidget {
                 ],
               ),
             ),
-            if (overdue && onSnooze != null)
-              IconButton(
-                tooltip: 'تعویق یک ساعت',
-                visualDensity: VisualDensity.compact,
-                onPressed: onSnooze,
-                icon: const Icon(Icons.snooze, size: 18),
-              ),
           ],
         ),
       ),
