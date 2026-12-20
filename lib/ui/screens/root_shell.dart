@@ -63,54 +63,61 @@ class _RootShellState extends State<RootShell> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      body: Stack(
-        children: [
-          IndexedStack(
-            index: _index,
-            children: const [
-              HomeScreen(),
-              ProjectsScreen(),
-              LibraryScreen(),
-              SettingsScreen(),
+    // در تب‌های دیگر، دکمهٔ بک گوشی اول به تب خانه برمی‌گردد و از برنامه خارج نمی‌شود.
+    return PopScope(
+      canPop: _index == 0,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _index != 0) setState(() => _index = 0);
+      },
+      child: Scaffold(
+        body: Stack(
+          children: [
+            IndexedStack(
+              index: _index,
+              children: const [
+                HomeScreen(),
+                ProjectsScreen(),
+                LibraryScreen(),
+                SettingsScreen(),
+              ],
+            ),
+            Positioned(
+              right: 18,
+              bottom: 14,
+              child: FloatingActionButton.small(
+                heroTag: 'assistant',
+                backgroundColor: AppTheme.gold,
+                foregroundColor: Colors.white,
+                onPressed: () => AssistantSheet.show(context),
+                child: const Icon(Icons.auto_awesome, size: 18),
+              ),
+            ),
+          ],
+        ),
+        floatingActionButtonLocation: FloatingActionButtonLocation.centerDocked,
+        floatingActionButton: FloatingActionButton(
+          heroTag: 'capture',
+          onPressed: _capture,
+          shape: const CircleBorder(),
+          child: const Icon(Icons.add, size: 28),
+        ),
+        bottomNavigationBar: BottomAppBar(
+          color: AppTheme.surface,
+          surfaceTintColor: Colors.transparent,
+          elevation: 8,
+          shape: const CircularNotchedRectangle(),
+          notchMargin: 8,
+          height: 68,
+          padding: EdgeInsets.zero,
+          child: Row(
+            children: [
+              Expanded(child: _navItem(0)),
+              Expanded(child: _navItem(1)),
+              const SizedBox(width: 76),
+              Expanded(child: _navItem(2)),
+              Expanded(child: _navItem(3)),
             ],
           ),
-          Positioned(
-            right: 18,
-            bottom: 14,
-            child: FloatingActionButton.small(
-              heroTag: 'assistant',
-              backgroundColor: AppTheme.gold,
-              foregroundColor: Colors.white,
-              onPressed: () => AssistantSheet.show(context),
-              child: const Icon(Icons.auto_awesome, size: 18),
-            ),
-          ),
-        ],
-      ),
-      floatingActionButtonLocation: FloatingActionButtonLocation.centerDocked,
-      floatingActionButton: FloatingActionButton(
-        heroTag: 'capture',
-        onPressed: _capture,
-        shape: const CircleBorder(),
-        child: const Icon(Icons.add, size: 28),
-      ),
-      bottomNavigationBar: BottomAppBar(
-        color: AppTheme.surface,
-        surfaceTintColor: Colors.transparent,
-        elevation: 8,
-        shape: const CircularNotchedRectangle(),
-        notchMargin: 8,
-        height: 68,
-        padding: EdgeInsets.zero,
-        child: Row(
-          children: [
-            Expanded(child: _navItem(0)),
-            Expanded(child: _navItem(1)),
-            const SizedBox(width: 76),
-            Expanded(child: _navItem(2)),
-            Expanded(child: _navItem(3)),
-          ],
         ),
       ),
     );
@@ -118,9 +125,7 @@ class _RootShellState extends State<RootShell> {
 
   Widget _navItem(int index) {
     final selected = _index == index;
-    final color = selected
-        ? AppTheme.primary
-        : AppTheme.subtle;
+    final color = selected ? AppTheme.primary : AppTheme.subtle;
     return InkWell(
       onTap: () => setState(() => _index = index),
       splashColor: AppTheme.primary.withOpacity(0.08),
