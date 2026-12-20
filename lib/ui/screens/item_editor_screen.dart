@@ -987,105 +987,126 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     quill.toggledStyle = Style.attr(rest);
   }
 
-  /// دکمهٔ تسک: خط تسک → متن عادی؛ خط عادی → تسک.
-  /// خط عادی فقط وقتی تسک می‌شود که نشانگر اول خط باشد؛ وگرنه یک خط
-  /// تسکِ خالی تازه بعد از خط فعلی ساخته می‌شود.
+  /// دکمهٔ تسک:
+  /// - خط تسک → متن عادی.
+  /// - خط عادیِ بی‌چیپ: نشانگر اول خط (یا انتخاب چندخطی) → همان خط(ها)
+  ///   تسک؛ وگرنه یک خط تسکِ خالی بعد از خط فعلی.
+  /// - خطی که چیپ مدیا دارد هیچ‌وقت تسک نمی‌شود و پیامی هم نمی‌دهد؛ از هر جای
+  ///   خط که نشانگر باشد، یک خط تسکِ خالی بعد از آن ساخته می‌شود.
   void _toggleTaskLine() {
     final quill = _quill;
     if (quill == null) return;
     _clearStaleTaskToggle(quill);
-    final isTask = _selectionLineIsTask(quill);
     final selection = quill.selection;
-    // خطی که چیپ مدیا دارد اجازه ندارد تسک شود؛ چیپ داخل خط تسک نمی‌رود.
-    if (!isTask && selection.isValid) {
-      final hasMedia = _DocLine.parse(quill.document).any(
-        (l) =>
-            l.start < selection.end &&
-            l.start + l.length > selection.start &&
-            _rangeHasMediaEmbed(quill.document, l.start, l.start + l.length),
-      );
-      if (hasMedia) {
-        ScaffoldMessenger.of(context)
-          ..hideCurrentSnackBar()
-          ..showSnackBar(
-            const SnackBar(
-              content: Text('خطی که فایل، ویس یا لینک دارد تسک نمی‌شود'),
-              duration: Duration(milliseconds: 1800),
-            ),
-          );
+    if (!selection.isValid) return;
+    final doc = quill.document;
+    final offset = selection.baseOffset.clamp(0, doc.length - 1);
+    final current = _lineAt(doc, offset);
+    if (current == null) return;
+
+    final isTask = current.isTask;
+    final currentHasMedia = _rangeHasMediaEmbed(
+      doc,
+      current.start,
+      current.start + current.length,
+    );
+
+    if (!isTask) {
+      // خط دارای چیپ مدیا هرگز تسک نمی‌شود (حتی با نشانگر اول خط یا انتخاب
+      // چندخطی)؛ فقط خط تسک خالی بعد از آن ساخته می‌شود.
+      if (currentHasMedia) {
+        _insertTaskLineAfter(current);
+        _editorFocus.requestFocus();
         return;
       }
-    }
-    if (!isTask && selection.isValid && selection.isCollapsed) {
-      final lines = _DocLine.parse(quill.document);
-      final atLineStart = lines.any((l) => selection.baseOffset == l.start);
-      if (!atLineStart) {
-        _DocLine? current;
-        for (final line in lines) {
-          if (selection.baseOffset >= line.start &&
-              selection.baseOffset < line.start + line.length) {
-            current = line;
-            break;
-          }
+      if (!selection.isCollapsed) {
+        final lines = _DocLine.parse(doc);
+        final rangeHasMedia = lines.any(
+          (l) =>
+              l.start < selection.end &&
+              l.start + l.length > selection.start &&
+              _rangeHasMediaEmbed(doc, l.start, l.start + l.length),
+        );
+        if (!rangeHasMedia) {
+          _runInternal(() {
+            quill.formatSelection(Attribute.unchecked);
+          });
+          _editorFocus.requestFocus();
+          return;
         }
-        if (current == null) return;
-        // جای خط‌شکنِ خط فعلی؛ درج قبل از آن خط خالیِ تازه را بعد از خط
-        // فعلی می‌سازد (حتی وقتی خط فعلی، خط آخر سند باشد).
-        final last = current.start + current.length - 1;
-        if (last < 0 || last >= quill.document.length) return;
-        final attrs = _attrsAt(quill.document, last);
-        final hasAlign = attrs['align'] != null;
-        final hasLineHeight = attrs['line-height'] != null;
+        _insertTaskLineAfter(current);
+        _editorFocus.requestFocus();
+        return;
+      }
+      if (selection.baseOffset == current.start) {
         _runInternal(() {
-          quill.replaceText(
-            last,
-            0,
-            '\n',
-            TextSelection.collapsed(offset: last + 1),
-          );
-          // تراز و فاصلهٔ خط فعلی روی خط‌شکن خودش بماند.
-          if (hasAlign) {
-            quill.formatText(
-              last,
-              0,
-              Attribute.clone(Attribute.align, attrs['align']),
-            );
-          }
-          if (hasLineHeight) {
-            quill.formatText(
-              last,
-              0,
-              Attribute.clone(Attribute.lineHeight, attrs['line-height']),
-            );
-          }
-          // خط خالی تازه فقط تسک باشد؛ اینجا طول ۰ لازم است تا ویژگی فقط
-          // روی خط‌شکنِ همین خط بنشیند و به خط بعدی سرایت نکند.
-          if (hasAlign) {
-            quill.formatText(
-              last + 1,
-              0,
-              Attribute.clone(Attribute.align, null),
-            );
-          }
-          if (hasLineHeight) {
-            quill.formatText(
-              last + 1,
-              0,
-              Attribute.clone(Attribute.lineHeight, null),
-            );
-          }
-          quill.formatText(last + 1, 0, Attribute.unchecked);
+          quill.formatSelection(Attribute.unchecked);
         });
         _editorFocus.requestFocus();
         return;
       }
+      _insertTaskLineAfter(current);
+      _editorFocus.requestFocus();
+      return;
     }
+
     _runInternal(() {
-      quill.formatSelection(
-        isTask ? Attribute.clone(Attribute.unchecked, null) : Attribute.unchecked,
-      );
+      quill.formatSelection(Attribute.clone(Attribute.unchecked, null));
     });
     _editorFocus.requestFocus();
+  }
+
+  /// یک خط تسکِ خالی بعد از خط [current] می‌سازد و نشانگر را داخل آن می‌گذارد.
+  void _insertTaskLineAfter(_DocLine current) {
+    final quill = _quill;
+    if (quill == null) return;
+    // جای خط‌شکنِ خط فعلی؛ درج قبل از آن خط خالیِ تازه را بعد از خط فعلی
+    // می‌سازد (حتی وقتی خط فعلی، خط آخر سند باشد).
+    final last = current.start + current.length - 1;
+    if (last < 0 || last >= quill.document.length) return;
+    final attrs = _attrsAt(quill.document, last);
+    final hasAlign = attrs['align'] != null;
+    final hasLineHeight = attrs['line-height'] != null;
+    _runInternal(() {
+      quill.replaceText(
+        last,
+        0,
+        '\n',
+        TextSelection.collapsed(offset: last + 1),
+      );
+      // تراز و فاصلهٔ خط فعلی روی خط‌شکن خودش بماند.
+      if (hasAlign) {
+        quill.formatText(
+          last,
+          0,
+          Attribute.clone(Attribute.align, attrs['align']),
+        );
+      }
+      if (hasLineHeight) {
+        quill.formatText(
+          last,
+          0,
+          Attribute.clone(Attribute.lineHeight, attrs['line-height']),
+        );
+      }
+      // خط خالی تازه فقط تسک باشد؛ اینجا طول ۰ لازم است تا ویژگی فقط
+      // روی خط‌شکنِ همین خط بنشیند و به خط بعدی سرایت نکند.
+      if (hasAlign) {
+        quill.formatText(
+          last + 1,
+          0,
+          Attribute.clone(Attribute.align, null),
+        );
+      }
+      if (hasLineHeight) {
+        quill.formatText(
+          last + 1,
+          0,
+          Attribute.clone(Attribute.lineHeight, null),
+        );
+      }
+      quill.formatText(last + 1, 0, Attribute.unchecked);
+    });
   }
 
   /// آیا در این جایگاه سند یک چیپ مدیا نشسته است؟
