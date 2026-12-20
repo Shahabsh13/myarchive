@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:share_plus/share_plus.dart';
 
@@ -8,6 +9,7 @@ import '../../core/dates.dart';
 import '../../core/services.dart';
 import '../../core/utils.dart';
 import '../../data/models/item.dart';
+import '../../services/backup_service.dart';
 import '../widgets/common.dart';
 
 /// تب «بیشتر»: پشتیبان‌گیری، بازیابی، سطل بازیافت و امنیت.
@@ -21,11 +23,25 @@ class SettingsScreen extends StatefulWidget {
 class _SettingsScreenState extends State<SettingsScreen> {
   bool _busy = false;
   int? _storageBytes;
+  bool _autoBackup = true;
 
   @override
   void initState() {
     super.initState();
     _loadStorage();
+    _loadAutoBackup();
+  }
+
+  Future<void> _loadAutoBackup() async {
+    final settings = await Services.db.settings();
+    if (mounted) {
+      setState(() => _autoBackup = (settings['auto_backup'] ?? '1') == '1');
+    }
+  }
+
+  Future<void> _toggleAutoBackup(bool value) async {
+    await Services.db.setSetting('auto_backup', value ? '1' : '0');
+    if (mounted) setState(() => _autoBackup = value);
   }
 
   /// راهنمای کوتاه: چرا و کجا باید استثنا گذاشت.
@@ -158,6 +174,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
               padding: EdgeInsets.fromLTRB(20, 16, 20, 8),
               child: Text('بازیابی از پشتیبان'),
             ),
+            ListTile(
+              leading: const Icon(Icons.folder_open_outlined),
+              title: const Text('انتخاب فایل پشتیبان از گوشی'),
+              subtitle: Text(
+                'فایل zip یا mzk را از هر پوشه‌ای انتخاب کنید',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              onTap: () async {
+                Navigator.pop(sheetContext);
+                await _restoreFromFile();
+              },
+            ),
+            const Divider(height: 1),
             for (final file in backups)
               ListTile(
                 leading: Icon(
@@ -181,6 +210,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
       ),
     );
+  }
+
+  /// بازیابی از فایلی که کاربر از حافظهٔ گوشی انتخاب کرده (مثلاً بعد از نصب
+  /// دوبارهٔ برنامه که پشتیبان‌های داخلی دیگر نیستند).
+  Future<void> _restoreFromFile() async {
+    final picked = await FilePicker.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: const ['zip', 'mzk'],
+    );
+    if (picked.isEmpty) return;
+    final path = picked.first.path;
+    if (path == null) return;
+    await _restore(File(path));
   }
 
   Future<void> _restore(File file) async {
@@ -221,15 +263,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       final report = await Services.backup.restoreFrom(file, password: password);
       AppEvents.bump();
       if (!mounted) return;
-      final trust = report.hashVerified
-          ? 'اثر انگشت تأیید شد'
-          : 'این نسخه Manifest ندارد';
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('بازیابی کامل شد — ${report.summary} · $trust'),
-          duration: const Duration(seconds: 6),
-        ),
-      );
+      await _showRestoreReport(report);
     } catch (error) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -238,6 +272,51 @@ class _SettingsScreenState extends State<SettingsScreen> {
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  /// گزارش کامل نتیجهٔ بازیابی: چه چیزی برگشت، اثر انگشت تأیید شد یا نه و
+  /// کدام فایل‌ها خراب یا ناقص بودند.
+  Future<void> _showRestoreReport(RestoreReport report) async {
+    final lines = <String>[
+      if (report.createdAt != null)
+        'تاریخ پشتیبان: ${DualDate.jalaliShort(report.createdAt!)}',
+      'سندها: ${DualDate.persianDigits('${report.items}')}',
+      'بلوک‌ها: ${DualDate.persianDigits('${report.blocks}')}',
+      'کارها: ${DualDate.persianDigits('${report.tasks}')}',
+      'فایل‌ها: ${DualDate.persianDigits('${report.files}')} '
+          '(بازیابی‌شده: ${DualDate.persianDigits('${report.filesRestored}')})',
+      report.hashVerified
+          ? 'اثر انگشت دیتابیس: تأیید شد'
+          : 'اثر انگشت دیتابیس: این نسخه Manifest ندارد',
+      if (report.skippedFiles.isNotEmpty)
+        '${DualDate.persianDigits('${report.skippedFiles.length}')} فایل خراب یا '
+            'ناقص بود و بازگردانی نشد: ${report.skippedFiles.take(5).join('، ')}'
+            '${report.skippedFiles.length > 5 ? ' و…' : ''}',
+    ];
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('گزارش بازیابی'),
+        content: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (final line in lines)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Text(line, style: const TextStyle(height: 1.7)),
+                ),
+            ],
+          ),
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('باشه'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _toggleBiometric(bool value) async {
@@ -286,6 +365,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
                 onTap: _busy ? null : _createBackup,
+              ),
+              SwitchListTile(
+                secondary: const Icon(Icons.schedule),
+                title: const Text('پشتیبان خودکار روزانه'),
+                subtitle: Text(
+                  'روزی یک بار، بدون رمز، در حافظهٔ برنامه ساخته می‌شود',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                value: _autoBackup,
+                onChanged: _busy ? null : _toggleAutoBackup,
               ),
               ListTile(
                 leading: const Icon(Icons.restore),

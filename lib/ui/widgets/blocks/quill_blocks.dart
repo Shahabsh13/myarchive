@@ -502,3 +502,97 @@ List<bool> taskLineStates(Document doc) {
   }
   return result;
 }
+
+/// شمارهٔ خط سند برای هر بلوک؛ دقیقاً با همان قاعدهٔ [documentFromBlocks]
+/// (تسک یک خط، مدیای چسبیده به خط بعد یک خط، متنِ ادامه با مدیا یک خط).
+/// برای پریدن از تسک به بلوک اصلی در ویرایشگر لازم است.
+Map<String, int> blockLineIndexes(List<Block> blocks) {
+  final map = <String, int>{};
+  var line = 0;
+  for (var i = 0; i < blocks.length; i++) {
+    final block = blocks[i];
+    final next = i + 1 < blocks.length ? blocks[i + 1] : null;
+    map[block.id] = line;
+    if (block.kind == BlockKind.task) {
+      line++;
+      continue;
+    }
+    if (isMediaKind(block.kind)) {
+      final joinNext = next != null &&
+          ((next.kind == BlockKind.text && next.data['cont'] == true) ||
+              (isMediaKind(next.kind) && next.data['join'] != false));
+      if (!joinNext) line++;
+      continue;
+    }
+    final mediaOnSameLine = next != null &&
+        isMediaKind(next.kind) &&
+        next.data['join'] != false;
+    if (!mediaOnSameLine) line++;
+  }
+  return map;
+}
+
+/// جابه‌جایی خط [lineIndex] با خط بالایی ([direction] = -1) یا پایینی (+1).
+///
+/// خروجی دلتای تازه و بازهٔ خط جابه‌جاشده (بدون خط‌شکن) است؛ اگر ممکن نباشد
+/// null برمی‌گردد. همهٔ ویژگی‌های خط و متن (تسک، تراز، رنگ، چیپ مدیا و…)
+/// همراه خط جابه‌جا می‌شوند.
+({Delta delta, int start, int contentEnd})? moveLineInDelta(
+  Delta source,
+  int lineIndex,
+  int direction,
+) {
+  if (direction != -1 && direction != 1) return null;
+  final lines = <List<Operation>>[];
+  var current = <Operation>[];
+  for (final op in source.toList()) {
+    if (!op.isInsert) return null;
+    final data = op.data;
+    if (data is String) {
+      final parts = data.split('\n');
+      for (var i = 0; i < parts.length; i++) {
+        final hasNewline = i < parts.length - 1;
+        final piece = hasNewline ? '${parts[i]}\n' : parts[i];
+        if (piece.isNotEmpty) {
+          current.add(Operation.insert(piece, op.attributes));
+        }
+        if (hasNewline) {
+          lines.add(current);
+          current = <Operation>[];
+        }
+      }
+    } else {
+      current.add(Operation.insert(data, op.attributes));
+    }
+  }
+  // سند باید همیشه با خط‌شکن تمام شود.
+  if (current.isNotEmpty) return null;
+  final target = lineIndex + direction;
+  if (lineIndex < 0 || lineIndex >= lines.length) return null;
+  if (target < 0 || target >= lines.length) return null;
+
+  final order = List<int>.generate(lines.length, (i) => i);
+  order[lineIndex] = target;
+  order[target] = lineIndex;
+
+  final delta = Delta();
+  var offset = 0;
+  int? start;
+  int? contentEnd;
+  for (final index in order) {
+    final length = lines[index].fold<int>(
+      0,
+      (sum, op) => sum + (op.length ?? 0),
+    );
+    if (index == lineIndex) {
+      start = offset;
+      contentEnd = offset + (length > 0 ? length - 1 : 0);
+    }
+    for (final op in lines[index]) {
+      delta.insert(op.data, op.attributes);
+    }
+    offset += length;
+  }
+  if (start == null || contentEnd == null) return null;
+  return (delta: delta, start: start, contentEnd: contentEnd);
+}

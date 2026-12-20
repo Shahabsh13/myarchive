@@ -244,7 +244,62 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     });
     final highlight = widget.highlight?.trim() ?? '';
     if (highlight.isNotEmpty) _applySearchHighlight(highlight);
+    final focusId = widget.focusBlockId;
+    if (focusId != null && focusId.isNotEmpty) {
+      _focusOnBlock(controller, blocks, focusId);
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) => _updateScrollHints());
+  }
+
+  /// اگر سند از یک تسک باز شده باشد، خط بلوک اصلی را انتخاب و در دید قرار
+  /// می‌دهد تا کاربر بداند این تسک از کدام خط آمده است.
+  void _focusOnBlock(
+    QuillController controller,
+    List<Block> blocks,
+    String blockId,
+  ) {
+    final doc = controller.document;
+    final lines = _DocLine.parse(doc);
+    final index = blockLineIndexes(blocks)[blockId];
+    if (index == null || index < 0 || index >= lines.length) return;
+    final line = lines[index];
+    final end = (line.start + line.length - 1).clamp(line.start, doc.length);
+    controller.updateSelection(
+      TextSelection(baseOffset: line.start, extentOffset: end),
+      ChangeSource.local,
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _editorFocus.requestFocus();
+    });
+  }
+
+  /// جابه‌جایی خطی که نشانگر در آن است با خط بالایی (-1) یا پایینی (+1).
+  /// همهٔ ویژگی‌های خط (تسک، چیپ مدیا، رنگ، تراز) با آن جابه‌جا می‌شوند.
+  void _moveCurrentLine(int direction) {
+    final quill = _quill;
+    if (quill == null) return;
+    final selection = quill.selection;
+    if (!selection.isValid) return;
+    final doc = quill.document;
+    final offset = selection.baseOffset.clamp(0, doc.length - 1);
+    final lines = _DocLine.parse(doc);
+    final index = lines.indexWhere(
+      (line) => offset >= line.start && offset < line.start + line.length,
+    );
+    if (index < 0) return;
+    final moved = moveLineInDelta(doc.toDelta(), index, direction);
+    if (moved == null) return;
+    _runInternal(() {
+      quill.document = Document.fromJson(moved.delta.toJson());
+      quill.updateSelection(
+        TextSelection(
+          baseOffset: moved.start,
+          extentOffset: moved.contentEnd,
+        ),
+        ChangeSource.local,
+      );
+    });
+    _editorFocus.requestFocus();
   }
 
   /// ویژگی‌هایی که دیگر در ویرایشگر نیستند: یادآور درون‌متنی، اندازه، فونت،
@@ -1992,6 +2047,30 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
               onTap: () async {
                 Navigator.pop(sheetContext);
                 await _moveToProject();
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.arrow_upward),
+              title: const Text('بردن خط فعلی به بالا'),
+              subtitle: Text(
+                'خطی که نشانگر در آن است با خط بالایی جابه‌جا می‌شود',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              onTap: () {
+                Navigator.pop(sheetContext);
+                _moveCurrentLine(-1);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.arrow_downward),
+              title: const Text('بردن خط فعلی به پایین'),
+              subtitle: Text(
+                'خطی که نشانگر در آن است با خط پایینی جابه‌جا می‌شود',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              onTap: () {
+                Navigator.pop(sheetContext);
+                _moveCurrentLine(1);
               },
             ),
             ListTile(

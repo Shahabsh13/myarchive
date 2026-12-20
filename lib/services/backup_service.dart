@@ -23,6 +23,8 @@ class RestoreReport {
     required this.files,
     required this.hashVerified,
     this.createdAt,
+    this.filesRestored = 0,
+    this.skippedFiles = const <String>[],
   });
 
   final int items;
@@ -31,6 +33,12 @@ class RestoreReport {
   final int files;
   final bool hashVerified;
   final DateTime? createdAt;
+
+  /// چند فایل از زیپ بازیابی شد.
+  final int filesRestored;
+
+  /// فایل‌هایی که اثر انگشت‌شان با Manifest نخواند یا در زیپ نبودند.
+  final List<String> skippedFiles;
 
   /// خلاصهٔ فارسی برای نمایش به کاربر.
   String get summary =>
@@ -163,6 +171,7 @@ class BackupService {
 
     var hashVerified = false;
     DateTime? createdAt;
+    var expectedFiles = <String, String>{};
 
     final manifests = archive.files
         .where((f) => f.name == manifestName)
@@ -184,6 +193,13 @@ class BackupService {
         }
         final created = decoded['created_at'] as String?;
         createdAt = created == null ? null : DateTime.tryParse(created);
+        final filesMap = decoded['files'];
+        if (filesMap is Map) {
+          expectedFiles = <String, String>{
+            for (final entry in filesMap.entries)
+              '${entry.key}': '${entry.value ?? ''}',
+          };
+        }
       }
     }
 
@@ -201,15 +217,35 @@ class BackupService {
     }
     await filesDir.create(recursive: true);
 
+    // هر فایل با اثر انگشت ثبت‌شده در Manifest مقایسه می‌شود؛ فایل خراب
+    // بازیابی نمی‌شود و در گزارش می‌آید.
+    var filesRestored = 0;
+    final skippedFiles = <String>[];
+    final presentNames = <String>{};
     for (final entry in archive.files) {
       if (!entry.name.startsWith('files/') || entry.isFile == false) {
+        continue;
+      }
+      presentNames.add(entry.name);
+      final content = entry.content as List<int>;
+      final expected = expectedFiles[entry.name];
+      if (expected != null &&
+          expected.isNotEmpty &&
+          sha256.convert(content).toString() != expected) {
+        skippedFiles.add(entry.name.substring('files/'.length));
         continue;
       }
       final target = File(
         p.join(filesDir.path, entry.name.substring('files/'.length)),
       );
       await target.parent.create(recursive: true);
-      await target.writeAsBytes(entry.content as List<int>, flush: true);
+      await target.writeAsBytes(content, flush: true);
+      filesRestored++;
+    }
+    for (final name in expectedFiles.keys) {
+      if (!presentNames.contains(name)) {
+        skippedFiles.add(name.replaceFirst('files/', ''));
+      }
     }
 
     // دیتابیس تازه باز می‌شود (و در صورت قدیمی بودن، مهاجرت‌ها اجرا
@@ -226,6 +262,8 @@ class BackupService {
       files: counts['files'] ?? 0,
       hashVerified: hashVerified,
       createdAt: createdAt,
+      filesRestored: filesRestored,
+      skippedFiles: skippedFiles,
     );
   }
 

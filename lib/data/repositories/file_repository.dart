@@ -26,7 +26,11 @@ class FileRepository {
   Future<List<FileRecord>> all() async {
     final db = await _db;
     final rows = await db.rawQuery('''
-      SELECT f.*, i.title AS owner_title
+      SELECT f.*, i.title AS owner_title,
+        (SELECT COUNT(*) FROM files f2
+          WHERE f2.content_hash = f.content_hash
+            AND f2.content_hash <> ''
+            AND f2.id <> f.id) AS dup_count
       FROM files f
       LEFT JOIN items i ON i.id = f.item_id
       ORDER BY f.created_at DESC
@@ -72,7 +76,11 @@ class FileRepository {
     }
 
     final rows = await db.rawQuery('''
-      SELECT f.*, i.title AS owner_title
+      SELECT f.*, i.title AS owner_title,
+        (SELECT COUNT(*) FROM files f2
+          WHERE f2.content_hash = f.content_hash
+            AND f2.content_hash <> ''
+            AND f2.id <> f.id) AS dup_count
       FROM files f
       LEFT JOIN items i ON i.id = f.item_id
       $condition

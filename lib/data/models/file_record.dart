@@ -19,6 +19,7 @@ class FileRecord {
     this.contentHash = '',
     this.ownerTitle,
     this.label = '',
+    this.duplicateCount = 0,
   });
 
   final String id;
@@ -46,6 +47,11 @@ class FileRecord {
   /// فقط در لیست کتابخانه پر می‌شود.
   final String? ownerTitle;
 
+  /// تعداد رکوردهای دیگری که همان محتوای این فایل را دارند (فقط در کتابخانه).
+  final int duplicateCount;
+
+  bool get isDuplicate => duplicateCount > 0;
+
   String get extGroupLabel => ext.toUpperCase().isEmpty ? 'فایل' : ext.toUpperCase();
   bool get hasText => extractedText.trim().isNotEmpty;
 
@@ -68,6 +74,7 @@ class FileRecord {
       createdAt: createdAt,
       ownerTitle: ownerTitle ?? this.ownerTitle,
       label: label ?? this.label,
+      duplicateCount: duplicateCount,
     );
   }
 
@@ -99,6 +106,7 @@ class FileRecord {
       contentHash: (map['content_hash'] as String?) ?? '',
       createdAt: DualDate.fromMs(map['created_at'] as int?) ?? DateTime.now(),
       ownerTitle: map['owner_title'] as String?,
+      duplicateCount: (map['dup_count'] as int?) ?? 0,
     );
   }
 }

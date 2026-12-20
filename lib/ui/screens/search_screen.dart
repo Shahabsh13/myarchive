@@ -30,11 +30,46 @@ class _SearchScreenState extends State<SearchScreen> {
   /// فیلتر نوع نتیجه: همه، یادداشت‌ها، فایل‌ها.
   String _filter = 'all';
 
+  /// جستجوی صوتی: میکروفون متن را پر می‌کند و همان جستجوی متنی اجرا می‌شود.
+  bool _listening = false;
+
   @override
   void dispose() {
+    Services.speech.cancel();
     _debounce?.cancel();
     _controller.dispose();
     super.dispose();
+  }
+
+  Future<void> _toggleMic() async {
+    if (_listening) {
+      await Services.speech.stop();
+      if (mounted) setState(() => _listening = false);
+      return;
+    }
+    final started = await Services.speech.start(
+      onText: (text, isFinal) {
+        if (!mounted) return;
+        _controller.text = text;
+        _controller.selection = TextSelection.collapsed(
+          offset: text.length,
+        );
+        setState(() => _listening = !isFinal && _listening);
+        _debounce?.cancel();
+        _run(text);
+      },
+    );
+    if (!mounted) return;
+    setState(() => _listening = started);
+    if (!started) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'جستجوی صوتی روی این گوشی آماده نیست. عبارت را بنویسید.',
+          ),
+        ),
+      );
+    }
   }
 
   void _onChanged(String value) {
@@ -94,9 +129,18 @@ class _SearchScreenState extends State<SearchScreen> {
               textInputAction: TextInputAction.search,
               onChanged: _onChanged,
               onSubmitted: _run,
-              decoration: const InputDecoration(
+              decoration: InputDecoration(
                 hintText: 'نام، متن یادداشت، سلول اکسل یا متن فایل…',
-                prefixIcon: Icon(Icons.search, size: 20),
+                prefixIcon: const Icon(Icons.search, size: 20),
+                suffixIcon: IconButton(
+                  tooltip: _listening ? 'توقف شنیدن' : 'جستجوی صوتی',
+                  onPressed: _toggleMic,
+                  icon: Icon(
+                    _listening ? Icons.mic : Icons.mic_none,
+                    size: 20,
+                    color: _listening ? const Color(0xFFC0392B) : null,
+                  ),
+                ),
               ),
             ),
           ),

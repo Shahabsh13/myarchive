@@ -61,5 +61,8 @@ flutter_launcher_icons:
   android: true
   ios: true
   image_path: "assets/icon/app_icon.png"
+  # آیکون تطبیقی اندروید ۸ به بالا: پس‌زمینهٔ کرم و همان آیکون با حاشیهٔ شفاف.
+  adaptive_icon_background: "#F7F1E4"
+  adaptive_icon_foreground: "assets/icon/app_icon_foreground.png"
   remove_alpha_ios: true
 
