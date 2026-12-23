@@ -29,6 +29,7 @@ class _HomeScreenState extends State<HomeScreen> {
   late Future<List<Item>> _pinned;
   late Future<List<Task>> _overdue;
   late Future<List<Task>> _today;
+  late Future<List<Task>> _done;
   late Future<List<Item>> _recent;
 
   @override
@@ -50,6 +51,7 @@ class _HomeScreenState extends State<HomeScreen> {
     _pinned = Services.items.pinned();
     _overdue = Services.tasks.overdue();
     _today = Services.tasks.today();
+    _done = Services.tasks.done();
     _recent = Services.items.recent(limit: 12);
   }
 
@@ -60,7 +62,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _refresh() async {
     setState(_load);
-    await Future.wait([_pinned, _overdue, _today, _recent]);
+    await Future.wait([_pinned, _overdue, _today, _done, _recent]);
   }
 
   /// ساخت یک کار مستقل (خارج از سند) از کارت کارهای خانه.
@@ -74,14 +76,38 @@ class _HomeScreenState extends State<HomeScreen> {
         child: CustomScrollView(
           physics: const AlwaysScrollableScrollPhysics(),
           slivers: [
-            SliverToBoxAdapter(child: _header(context)),
-            SliverToBoxAdapter(child: _PinnedSection(future: _pinned)),
-            SliverToBoxAdapter(child: _OverdueSection(future: _overdue)),
+            SliverToBoxAdapter(child: Reveal(child: _header(context))),
             SliverToBoxAdapter(
-              child: _TodaySection(future: _today, onAdd: _addTask),
+              child: Reveal(
+                delay: const Duration(milliseconds: 50),
+                child: _PinnedSection(future: _pinned),
+              ),
             ),
-            SliverToBoxAdapter(child: _RecentSection(future: _recent)),
-            const SliverToBoxAdapter(child: SizedBox(height: 90)),
+            SliverToBoxAdapter(
+              child: Reveal(
+                delay: const Duration(milliseconds: 100),
+                child: _OverdueSection(future: _overdue),
+              ),
+            ),
+            SliverToBoxAdapter(
+              child: Reveal(
+                delay: const Duration(milliseconds: 150),
+                child: _TodaySection(future: _today, onAdd: _addTask),
+              ),
+            ),
+            SliverToBoxAdapter(
+              child: Reveal(
+                delay: const Duration(milliseconds: 200),
+                child: _DoneSection(future: _done),
+              ),
+            ),
+            SliverToBoxAdapter(
+              child: Reveal(
+                delay: const Duration(milliseconds: 250),
+                child: _RecentSection(future: _recent),
+              ),
+            ),
+            const SliverToBoxAdapter(child: SizedBox(height: 110)),
           ],
         ),
       ),
@@ -346,6 +372,76 @@ class _TodaySection extends StatelessWidget {
                     'کاری برای امروز نیست. از دکمهٔ + کنار همین عنوان، کار تازه بسازید.',
               )
             else
+              Container(
+                margin: const EdgeInsets.symmetric(horizontal: 20),
+                padding: const EdgeInsets.symmetric(vertical: 6),
+                decoration: AppTheme.card(),
+                child: Column(
+                  children: [
+                    for (final task in tasks)
+                      TaskTile(
+                        task: task,
+                        onToggle: () => _toggleTask(task),
+                        onTap: () => _tapTask(context, task),
+                        onLongPress: () => _showTaskActions(context, task),
+                      ),
+                  ],
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// کارهای تیک‌خورده؛ بسته است و با زدن عنوانش باز می‌شود. تیک هر کار را
+/// می‌شود از همین‌جا برداشت تا به لیست بازها برگردد.
+class _DoneSection extends StatefulWidget {
+  const _DoneSection({required this.future});
+
+  final Future<List<Task>> future;
+
+  @override
+  State<_DoneSection> createState() => _DoneSectionState();
+}
+
+class _DoneSectionState extends State<_DoneSection> {
+  bool _expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<List<Task>>(
+      future: widget.future,
+      builder: (context, snapshot) {
+        final tasks = snapshot.data ?? const <Task>[];
+        if (tasks.isEmpty) return const SizedBox.shrink();
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            InkWell(
+              onTap: () => setState(() => _expanded = !_expanded),
+              child: SectionHeader(
+                title: 'انجام‌شده‌ها',
+                icon: Icons.done_all,
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      '${DualDate.persianDigits('${tasks.length}')} کار',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    const SizedBox(width: 2),
+                    Icon(
+                      _expanded ? Icons.expand_less : Icons.expand_more,
+                      size: 20,
+                      color: AppTheme.subtle,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            if (_expanded)
               Container(
                 margin: const EdgeInsets.symmetric(horizontal: 20),
                 padding: const EdgeInsets.symmetric(vertical: 6),

@@ -652,11 +652,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
         onTap: () => showLinkPreview(context, url: url, title: title),
         child: Container(
           padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: const Color(0xFFEDEBE5)),
-          ),
+          decoration: AppTheme.card(radius: 20),
           child: Row(
             children: [
               Container(

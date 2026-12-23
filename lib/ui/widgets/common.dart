@@ -72,6 +72,83 @@ class _SoftSheetTransition extends StatelessWidget {
   }
 }
 
+/// ورود نرم یک بخش: محو شدن همراه با کمی بالا آمدن، بعد از [delay].
+class Reveal extends StatefulWidget {
+  const Reveal({super.key, required this.child, this.delay = Duration.zero});
+
+  final Widget child;
+  final Duration delay;
+
+  @override
+  State<Reveal> createState() => _RevealState();
+}
+
+class _RevealState extends State<Reveal> with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 380),
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.delay == Duration.zero) {
+      _controller.forward();
+    } else {
+      Future<void>.delayed(widget.delay, () {
+        if (mounted) _controller.forward();
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final curved = CurvedAnimation(
+      parent: _controller,
+      curve: Curves.easeOutCubic,
+    );
+    return FadeTransition(
+      opacity: curved,
+      child: SlideTransition(
+        position: Tween<Offset>(
+          begin: const Offset(0, 0.04),
+          end: Offset.zero,
+        ).animate(curved),
+        child: widget.child,
+      ),
+    );
+  }
+}
+
+/// دستگیرهٔ کوچک وسط بالای پنجره‌های پایین.
+class SheetGrabber extends StatelessWidget {
+  const SheetGrabber({super.key, this.top = 10, this.bottom = 8});
+
+  final double top;
+  final double bottom;
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Container(
+        width: 42,
+        height: 4.5,
+        margin: EdgeInsets.only(top: top, bottom: bottom),
+        decoration: BoxDecoration(
+          color: const Color(0xFFD8D2C6),
+          borderRadius: BorderRadius.circular(3),
+        ),
+      ),
+    );
+  }
+}
+
 class SectionHeader extends StatelessWidget {
   const SectionHeader({
     super.key,

@@ -17,13 +17,14 @@ class AppTheme {
   static const Color sky = Color(0xFF3E7CA6);
   static const Color spice = Color(0xFFB06E4C);
 
-  /// سایهٔ نرم کارت‌ها؛ خط حاشیهٔ خشک را جایگزین می‌کند.
+  /// سایهٔ نرم کارت‌ها؛ دو لایه تا لبه‌ها نرم‌تر دیده شوند.
   static const List<BoxShadow> cardShadow = [
-    BoxShadow(color: Color(0x140E2418), blurRadius: 18, offset: Offset(0, 6)),
+    BoxShadow(color: Color(0x0F0E2418), blurRadius: 26, offset: Offset(0, 10)),
+    BoxShadow(color: Color(0x0A0E2418), blurRadius: 4, offset: Offset(0, 1)),
   ];
 
   /// قاب مشترک کارت‌ها.
-  static BoxDecoration card({Color? border, double radius = 20}) {
+  static BoxDecoration card({Color? border, double radius = 24}) {
     return BoxDecoration(
       color: surface,
       borderRadius: BorderRadius.circular(radius),
@@ -59,15 +60,29 @@ class AppTheme {
       colorScheme: scheme,
       scaffoldBackgroundColor: cream,
       fontFamilyFallback: const ['Vazirmatn', 'Tahoma'],
+      // جابه‌جایی صفحه‌ها نرم و آرام: محو شدن همراه با کمی بالا آمدن.
+      pageTransitionsTheme: PageTransitionsTheme(
+        builders: {
+          for (final platform in TargetPlatform.values)
+            platform: const _SoftPageTransitionsBuilder(),
+        },
+      ),
       textTheme: const TextTheme(
         headlineSmall: TextStyle(
-          fontSize: 22,
+          fontSize: 28,
           fontWeight: FontWeight.w700,
           color: ink,
-          height: 1.35,
+          height: 1.25,
+          letterSpacing: -0.3,
         ),
         titleMedium: TextStyle(
-          fontSize: 16,
+          fontSize: 17,
+          fontWeight: FontWeight.w700,
+          color: ink,
+          height: 1.4,
+        ),
+        titleSmall: TextStyle(
+          fontSize: 15,
           fontWeight: FontWeight.w700,
           color: ink,
           height: 1.4,
@@ -80,6 +95,12 @@ class AppTheme {
         surfaceTintColor: Colors.transparent,
         elevation: 0,
         centerTitle: false,
+        iconTheme: IconThemeData(color: ink),
+        titleTextStyle: TextStyle(
+          fontSize: 18,
+          fontWeight: FontWeight.w700,
+          color: ink,
+        ),
         // آیکون‌های نوار وضعیت و دکمه‌های سیستم تیره باشند تا روی زمینهٔ
         // روشن دیده شوند.
         systemOverlayStyle: SystemUiOverlayStyle(
@@ -106,7 +127,7 @@ class AppTheme {
           backgroundColor: primary,
           foregroundColor: Colors.white,
           shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(14),
+            borderRadius: BorderRadius.circular(16),
           ),
           textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
         ),
@@ -204,6 +225,36 @@ class AppTheme {
         contentTextStyle: const TextStyle(color: Colors.white),
         behavior: SnackBarBehavior.floating,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      ),
+    );
+  }
+}
+
+/// انیمیشن یکدست برای باز شدن صفحه‌ها در همهٔ پلتفرم‌ها.
+class _SoftPageTransitionsBuilder extends PageTransitionsBuilder {
+  const _SoftPageTransitionsBuilder();
+
+  @override
+  Widget buildTransitions<T>(
+    PageRoute<T> route,
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) {
+    final curved = CurvedAnimation(
+      parent: animation,
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInCubic,
+    );
+    return FadeTransition(
+      opacity: curved,
+      child: SlideTransition(
+        position: Tween<Offset>(
+          begin: const Offset(0, 0.03),
+          end: Offset.zero,
+        ).animate(curved),
+        child: child,
       ),
     );
   }

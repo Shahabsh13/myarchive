@@ -2,10 +2,12 @@ import 'package:sqflite_ffi/sqflite_ffi.dart';
 
 import '../../core/app_events.dart';
 import '../../core/dates.dart';
+import '../../core/text_normalizer.dart';
 import '../../core/repeat.dart';
 import '../../core/utils.dart';
 import '../db/app_database.dart';
 import '../models/task.dart';
+import 'item_repository.dart';
 
 /// تنها نقطهٔ نوشتن روی تسک‌ها.
 class TaskRepository {
@@ -58,6 +60,32 @@ class TaskRepository {
       whereArgs: [itemId],
     );
     return rows.map(Task.fromMap).toList();
+  }
+
+  /// کارهای انجام‌شده، تازه‌ترین اول.
+  Future<List<Task>> done({int limit = 50}) async {
+    final db = await _db;
+    final rows = await db.query(
+      'tasks',
+      where: 'done = 1',
+      orderBy: 'COALESCE(completed_at, updated_at) DESC',
+      limit: limit,
+    );
+    return rows.map(Task.fromMap).toList();
+  }
+
+  /// کارهایی که عنوانشان دقیقاً (کلمه به کلمه) با [title] یکی است.
+  ///
+  /// برای تشخیص کار تکراری هنگام نوشتن عنوان استفاده می‌شود.
+  Future<List<Task>> byExactTitle(String title, {String? excludeId}) async {
+    final key = normalizeFa(title);
+    if (key.isEmpty) return const <Task>[];
+    final db = await _db;
+    final rows = await db.query('tasks', orderBy: 'done ASC, updated_at DESC');
+    return rows
+        .map(Task.fromMap)
+        .where((t) => t.id != excludeId && normalizeFa(t.title) == key)
+        .toList();
   }
 
   Future<Task?> byId(String id) async {
@@ -136,6 +164,10 @@ class TaskRepository {
       where: 'id = ?',
       whereArgs: [id],
     );
+    // تیک در پیش‌نمایش کارت سند هم باید دیده شود.
+    if (task.itemId != null) {
+      await refreshItemPreview(db, task.itemId!);
+    }
     AppEvents.bump();
     return null;
   }

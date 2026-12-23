@@ -66,6 +66,11 @@ class ProjectRepository {
 
   Future<Project> create(String name, {String? parentId}) async {
     final db = await _db;
+    // پوشه فقط یک سطح است: داخل پوشه نمی‌شود پوشهٔ جدید ساخت.
+    if (parentId != null) {
+      final parent = await byId(parentId);
+      if (parent == null || parent.parentId != null) parentId = null;
+    }
     final now = DateTime.now();
     final countRows = await db.rawQuery('SELECT COUNT(*) AS c FROM projects');
     final count = (countRows.first['c'] as int?) ?? 0;
@@ -103,19 +108,15 @@ class ProjectRepository {
 
   /// جابه‌جایی پروژه به زیر یک والد دیگر، یا به سطح اول با `null`.
   ///
-  /// اگر [parentId] خود پروژه یا یکی از زیرپوشه‌هایش باشد، کاری انجام نمی‌شود
-  /// تا حلقه ساخته نشود.
+  /// پوشه‌بندی فقط یک سطح است: والد باید پروژهٔ اصلی باشد و پروژه‌ای که
+  /// پوشه دارد نباید داخل پروژهٔ دیگری برود.
   Future<bool> moveTo(String id, String? parentId) async {
     if (parentId != null) {
       if (parentId == id) return false;
-      var cursor = parentId;
-      for (var guard = 0; guard < 50; guard++) {
-        final parent = await byId(cursor);
-        if (parent == null) break;
-        if (parent.parentId == id) return false;
-        if (parent.parentId == null) break;
-        cursor = parent.parentId!;
-      }
+      final parent = await byId(parentId);
+      if (parent == null || parent.parentId != null) return false;
+      final children = await childrenOf(id);
+      if (children.isNotEmpty) return false;
     }
     final db = await _db;
     await db.update(

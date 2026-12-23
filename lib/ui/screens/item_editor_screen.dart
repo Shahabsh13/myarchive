@@ -11,6 +11,7 @@ import 'package:share_plus/share_plus.dart';
 import '../../core/dates.dart';
 import '../../core/highlight.dart';
 import '../../core/services.dart';
+import '../../core/text_normalizer.dart';
 import '../../core/theme.dart';
 import '../../core/utils.dart';
 import '../../data/models/block.dart';
@@ -23,6 +24,7 @@ import '../widgets/blocks/sheet_editor.dart';
 import '../widgets/blocks/sketch_canvas.dart';
 import '../widgets/common.dart';
 import '../widgets/reminder_picker.dart';
+import '../widgets/task_tile.dart';
 
 Future<void> openItemEditor(
   BuildContext context,
@@ -160,6 +162,12 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
   /// پنل تنظیمات متن بالای نوار ابزار.
   bool _showTextPanel = false;
 
+  /// کارهای هم‌نام با خط تسکی که کاربر دارد می‌نویسد.
+  List<Task> _duplicateTasks = const <Task>[];
+  Timer? _dupTimer;
+  int _dupSeq = 0;
+  String _dupKey = '';
+
   /// چیپ‌هایی که خودمان الان حذفشان کرده‌ایم تا رویداد حذف دوباره پرسیده نشود.
   final Set<String> _deletingMedia = {};
   double _lastScrollPixels = 0;
@@ -206,6 +214,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
   @override
   void dispose() {
     _saveTimer?.cancel();
+    _dupTimer?.cancel();
     _docSub?.cancel();
     _title.dispose();
     _quill?.dispose();
@@ -237,7 +246,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
         (index, len, data) => _handleReplaceText(controller, index, len, data);
     // دکمهٔ تسک باید حالت واقعی خط را نشان دهد؛ اگر در toggledStyle جایی
     // «تسک» مانده باشد ولی خط واقعاً تسک نباشد، پاک می‌شود.
-    controller.addListener(() => _clearStaleTaskToggle(controller));
+    controller.addListener(() => _onQuillTick(controller));
     _docSub = controller.changes.listen(_onDocChange);
     setState(() {
       _oldBlocks = blocks;
@@ -447,6 +456,82 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
         (_) => _inheritStyleAfterEnter(enter.newlinePos, enter.inline),
       );
     }
+  }
+
+  void _onQuillTick(QuillController quill) {
+    _clearStaleTaskToggle(quill);
+    _dupTimer?.cancel();
+    _dupTimer = Timer(const Duration(milliseconds: 250), _checkDuplicateTask);
+  }
+
+  /// اگر نشانگر روی خط تسکی باشد و متنش دقیقاً با کار ثبت‌شده‌ای یکی باشد،
+  /// همان کار را زیر ویرایشگر نشان می‌دهد.
+  Future<void> _checkDuplicateTask() async {
+    final quill = _quill;
+    if (!mounted || quill == null) return;
+    final selection = quill.selection;
+    final doc = quill.document;
+    var text = '';
+    String? excludeId;
+    if (selection.isValid) {
+      final offset = selection.baseOffset.clamp(0, doc.length - 1);
+      final line = _lineAt(doc, offset);
+      if (line != null && line.isTask) {
+        text = _lineText(doc, line);
+        if (text.trim().isNotEmpty) excludeId = _taskIdAtLine(doc, line);
+      }
+    }
+    final key = '${normalizeFa(text)}|${excludeId ?? ''}';
+    if (normalizeFa(text).isEmpty) {
+      _dupKey = '';
+      _dupSeq++;
+      if (_duplicateTasks.isNotEmpty) {
+        setState(() => _duplicateTasks = const <Task>[]);
+      }
+      return;
+    }
+    if (key == _dupKey) return;
+    _dupKey = key;
+    final seq = ++_dupSeq;
+    final found = await Services.tasks.byExactTitle(text, excludeId: excludeId);
+    if (!mounted || seq != _dupSeq) return;
+    setState(() => _duplicateTasks = found);
+  }
+
+  /// متن یک خط از سند، بدون خط‌شکن و چیپ‌ها.
+  String _lineText(Document doc, _DocLine line) {
+    final buffer = StringBuffer();
+    final end = line.start + line.length - 1;
+    var pos = 0;
+    for (final op in doc.toDelta().toList()) {
+      if (!op.isInsert) continue;
+      final len = (op.length ?? 0).toInt();
+      final opEnd = pos + len;
+      if (opEnd > line.start && pos < end) {
+        final data = op.data;
+        if (data is String) {
+          final from = (line.start - pos).clamp(0, data.length);
+          final to = (end - pos).clamp(0, data.length);
+          if (to > from) buffer.write(data.substring(from, to));
+        }
+      }
+      pos = opEnd;
+    }
+    return buffer.toString().trim();
+  }
+
+  /// شناسهٔ تسکِ همین خط (اگر دارد) تا خودش تکراری حساب نشود.
+  String? _taskIdAtLine(Document doc, _DocLine line) {
+    final lines = _DocLine.parse(doc);
+    final lineIndex = lines.indexWhere((l) => l.start == line.start);
+    if (lineIndex < 0) return null;
+    final indexes = blockLineIndexes(_oldBlocks);
+    for (final block in _oldBlocks) {
+      if (block.kind != BlockKind.task) continue;
+      if (indexes[block.id] != lineIndex) continue;
+      return block.data['taskId'] as String?;
+    }
+    return null;
   }
 
   /// آیا در این تغییر چیپ مدیا درج شده است؟
@@ -2085,6 +2170,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            const SheetGrabber(),
             ListTile(
               leading: const Icon(Icons.ios_share),
               title: const Text('اشتراک‌گذاری سند'),
@@ -2164,6 +2250,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
         child: ListView(
           shrinkWrap: true,
           children: [
+            const SheetGrabber(),
             ListTile(
               title: const Text('بدون پروژه'),
               onTap: () => Navigator.pop(sheetContext, ''),
@@ -2642,6 +2729,11 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                       ),
                     ),
                   ),
+                  if (_duplicateTasks.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+                      child: DuplicateTaskNotice(tasks: _duplicateTasks),
+                    ),
                   if (_showTextPanel) _buildTextPanel(quill),
                   _toolbar(quill),
                 ],

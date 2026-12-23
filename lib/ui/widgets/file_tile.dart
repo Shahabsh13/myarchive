@@ -162,25 +162,28 @@ class _FileTileCardState extends State<FileTileCard> {
         horizontal: widget.embedded ? 0 : 20,
         vertical: 3,
       ),
-      child: Material(
-        color: widget.selected
-            ? AppTheme.primarySoft.withValues(alpha: 0.55)
-            : Colors.white,
-        borderRadius: BorderRadius.circular(16),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: widget.onTap,
-          onLongPress: widget.onLongPress,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(
-                color: widget.selected
-                    ? AppTheme.primary
-                    : const Color(0xFFEDEBE5),
+      child: Container(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(20),
+          boxShadow: widget.embedded ? null : AppTheme.cardShadow,
+        ),
+        child: Material(
+          color: widget.selected
+              ? AppTheme.primarySoft.withValues(alpha: 0.55)
+              : AppTheme.surface,
+          borderRadius: BorderRadius.circular(20),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: widget.onTap,
+            onLongPress: widget.onLongPress,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(20),
+                border: widget.selected
+                    ? Border.all(color: AppTheme.primary)
+                    : null,
               ),
-            ),
             child: Row(
               children: [
                 if (_thumb != null)
@@ -292,6 +295,7 @@ class _FileTileCardState extends State<FileTileCard> {
               ],
             ),
           ),
+        ),
         ),
       ),
     );

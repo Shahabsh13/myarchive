@@ -10,6 +10,44 @@ import '../models/block.dart';
 import '../models/item.dart';
 import '../models/task.dart';
 
+/// وضعیت تیک تسک‌های یک سند، بر اساس شناسهٔ بلوک.
+Future<Map<String, bool>> _taskDoneByBlock(
+  DatabaseExecutor db,
+  String itemId,
+) async {
+  final rows = await db.query(
+    'tasks',
+    columns: ['block_id', 'done'],
+    where: 'item_id = ? AND block_id IS NOT NULL',
+    whereArgs: [itemId],
+  );
+  return <String, bool>{
+    for (final row in rows)
+      row['block_id'] as String: (row['done'] as int? ?? 0) == 1,
+  };
+}
+
+/// پیش‌نمایش سند (متن کارت بیرونی) را از روی بلوک‌ها و وضعیت تیک تسک‌ها
+/// دوباره می‌سازد.
+Future<void> refreshItemPreview(DatabaseExecutor db, String itemId) async {
+  final rows = await db.query(
+    'blocks',
+    where: 'item_id = ?',
+    whereArgs: [itemId],
+    orderBy: 'position ASC',
+  );
+  if (rows.isEmpty) return;
+  final blocks = rows.map(Block.fromMap).toList();
+  final doneByBlock = await _taskDoneByBlock(db, itemId);
+  final preview = ItemRepository()._buildPreview(blocks, doneByBlock);
+  await db.update(
+    'items',
+    {'preview': preview},
+    where: 'id = ?',
+    whereArgs: [itemId],
+  );
+}
+
 /// هستهٔ منطق آیتم‌ها: ساخت، ذخیره، سنجاق، سطل بازیافت و همگام‌سازی ایندکس.
 class ItemRepository {
   Future<Database> get _db => AppDatabase.instance.database;
@@ -104,11 +142,14 @@ class ItemRepository {
     for (var i = 0; i < blocks.length; i++) {
       incoming.add(blocks[i].copyWith(position: i, updatedAt: now));
     }
-    final preview = _buildPreview(incoming);
-    final saved = item.copyWith(updatedAt: now, preview: preview);
+    var saved = item.copyWith(updatedAt: now);
 
     await db.transaction((txn) async {
       await _syncBlocks(txn, item.id, incoming);
+      // تیک خط‌های تسک در جدول tasks است، نه در بلوک؛ پس پیش‌نمایش از روی
+      // تسک‌ها ساخته می‌شود تا تیک در کارت بیرونی هم دیده شود.
+      final doneByBlock = await _taskDoneByBlock(txn, item.id);
+      saved = saved.copyWith(preview: _buildPreview(incoming, doneByBlock));
       await txn.update(
         'items',
         saved.toMap(),
@@ -225,7 +266,10 @@ class ItemRepository {
     return block;
   }
 
-  String _buildPreview(List<Block> blocks) {
+  String _buildPreview(
+    List<Block> blocks,
+    Map<String, bool> doneByBlock,
+  ) {
     final buffer = StringBuffer();
     for (final block in blocks) {
       String piece = '';
@@ -234,7 +278,8 @@ class ItemRepository {
           piece = block.text;
           break;
         case BlockKind.task:
-          piece = '☐ ${block.text}';
+          final done = doneByBlock[block.id] ?? (block.data['done'] == true);
+          piece = '${done ? '☑' : '☐'} ${block.text}';
           break;
         case BlockKind.file:
           final label = ((block.data['label'] as String?) ?? '').trim();

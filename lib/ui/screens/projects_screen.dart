@@ -84,8 +84,9 @@ class ProjectsScreen extends StatelessWidget {
           child: ListView(
             shrinkWrap: true,
             children: [
+              const SheetGrabber(),
               Padding(
-                padding: const EdgeInsets.fromLTRB(20, 16, 20, 6),
+                padding: const EdgeInsets.fromLTRB(20, 6, 20, 6),
                 child: Align(
                   alignment: Alignment.centerRight,
                   child: Text(
@@ -189,15 +190,16 @@ Future<void> showProjectActions(
           await Services.projects.rename(project.id, name);
         },
       ),
-      SheetAction(
-        icon: Icons.drive_file_move_outline,
-        label: 'انتقال به پوشه…',
-        onTap: () => moveProjectToFolder(
-          context,
-          project,
-          popIfNested: popIfNested,
+      if (project.folderCount == 0)
+        SheetAction(
+          icon: Icons.drive_file_move_outline,
+          label: 'انتقال به پوشه…',
+          onTap: () => moveProjectToFolder(
+            context,
+            project,
+            popIfNested: popIfNested,
+          ),
         ),
-      ),
       SheetAction(
         icon: Icons.delete_outline,
         label: 'حذف',
@@ -239,6 +241,8 @@ Future<void> moveProjectToFolder(
   Project project, {
   bool popIfNested = false,
 }) async {
+  // پروژه‌ای که پوشه دارد نمی‌تواند داخل پروژهٔ دیگری برود (پوشه فقط یک سطح).
+  if (project.folderCount > 0) return;
   final roots = await Services.projects.roots();
   if (!context.mounted) return;
   final navigator = Navigator.of(context);
@@ -254,8 +258,9 @@ Future<void> moveProjectToFolder(
         child: ListView(
           shrinkWrap: true,
           children: [
+            const SheetGrabber(),
             Padding(
-              padding: const EdgeInsets.fromLTRB(20, 16, 20, 6),
+              padding: const EdgeInsets.fromLTRB(20, 6, 20, 6),
               child: Align(
                 alignment: Alignment.centerRight,
                 child: Text(
@@ -338,9 +343,9 @@ class _ProjectList extends StatelessWidget {
                   child: Container(
                     padding: const EdgeInsets.all(14),
                     decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(18),
-                      border: Border.all(color: const Color(0xFFEDEBE5)),
+                      color: AppTheme.surface,
+                      borderRadius: BorderRadius.circular(20),
+                      boxShadow: AppTheme.cardShadow,
                     ),
                     child: Row(
                       children: [
@@ -416,9 +421,8 @@ class _FolderRow extends StatelessWidget {
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
         decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: const Color(0xFFEDEBE5)),
+          color: AppTheme.surface,
+          borderRadius: BorderRadius.circular(16),
         ),
         child: Row(
           children: [
@@ -502,30 +506,33 @@ class ProjectDetailScreen extends StatelessWidget {
       appBar: AppBar(
         title: Text(project.name),
         actions: [
-          IconButton(
-            tooltip: 'پوشهٔ جدید',
-            onPressed: () => askProjectName(context, parentId: project.id),
-            icon: const Icon(Icons.create_new_folder_outlined),
-          ),
+          // پوشه فقط یک سطح است: داخل پوشه دکمهٔ «پوشهٔ جدید» نیست.
+          if (project.parentId == null)
+            IconButton(
+              tooltip: 'پوشهٔ جدید',
+              onPressed: () => askProjectName(context, parentId: project.id),
+              icon: const Icon(Icons.create_new_folder_outlined),
+            ),
           IconButton(
             tooltip: 'افزودن فایل به پروژه',
             onPressed: () => _importFile(context),
             icon: const Icon(Icons.upload_file_outlined),
           ),
-          PopupMenuButton<String>(
-            tooltip: 'بیشتر',
-            onSelected: (value) {
-              if (value == 'move') {
-                moveProjectToFolder(context, project, popIfNested: true);
-              }
-            },
-            itemBuilder: (_) => const [
-              PopupMenuItem(
-                value: 'move',
-                child: Text('انتقال به پوشه…'),
-              ),
-            ],
-          ),
+          if (project.folderCount == 0)
+            PopupMenuButton<String>(
+              tooltip: 'بیشتر',
+              onSelected: (value) {
+                if (value == 'move') {
+                  moveProjectToFolder(context, project, popIfNested: true);
+                }
+              },
+              itemBuilder: (_) => const [
+                PopupMenuItem(
+                  value: 'move',
+                  child: Text('انتقال به پوشه…'),
+                ),
+              ],
+            ),
         ],
       ),
       floatingActionButton: FloatingActionButton(
@@ -554,11 +561,13 @@ class ProjectDetailScreen extends StatelessWidget {
               final files = snapshot.data![2] as List<FileRecord>;
 
               if (folders.isEmpty && items.isEmpty && files.isEmpty) {
-                return const Center(
+                return Center(
                   child: Padding(
-                    padding: EdgeInsets.all(32),
+                    padding: const EdgeInsets.all(32),
                     child: Text(
-                      'این پروژه هنوز پوشه، سند یا فایلی ندارد. با آیکون بارگذاری بالا فایل اضافه کنید.',
+                      project.parentId == null
+                          ? 'این پروژه هنوز پوشه، سند یا فایلی ندارد. با آیکون بارگذاری بالا فایل اضافه کنید.'
+                          : 'این پوشه هنوز سند یا فایلی ندارد. با آیکون بارگذاری بالا فایل اضافه کنید.',
                     ),
                   ),
                 );

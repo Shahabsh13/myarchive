@@ -60,8 +60,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+              const SheetGrabber(),
               Padding(
-                padding: const EdgeInsets.fromLTRB(20, 16, 20, 6),
+                padding: const EdgeInsets.fromLTRB(20, 6, 20, 6),
                 child: Align(
                   alignment: Alignment.centerRight,
                   child: Text(
@@ -237,8 +238,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
         child: ListView(
           shrinkWrap: true,
           children: [
+            const SheetGrabber(),
             const Padding(
-              padding: EdgeInsets.fromLTRB(20, 16, 20, 8),
+              padding: EdgeInsets.fromLTRB(20, 6, 20, 8),
               child: Text('بازیابی از پشتیبان'),
             ),
             ListTile(
@@ -576,6 +578,7 @@ class _TrashSheet extends StatelessWidget {
                 controller: controller,
                 padding: const EdgeInsets.all(16),
                 children: [
+                  const SheetGrabber(bottom: 12),
                   Text(
                     'سطل بازیافت',
                     style: Theme.of(context).textTheme.titleMedium,

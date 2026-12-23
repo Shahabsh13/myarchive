@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../core/services.dart';
+import '../../core/theme.dart';
 import '../../data/models/file_record.dart';
 import '../../data/models/item.dart';
 import '../../data/repositories/search_repository.dart';
@@ -219,9 +220,9 @@ class _SearchScreenState extends State<SearchScreen> {
       itemBuilder: (context, index) {
         final hit = visible[index];
         return ListTile(
-          tileColor: Colors.white,
+          tileColor: AppTheme.surface,
           shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(14),
+            borderRadius: BorderRadius.circular(20),
           ),
           leading: Icon(
             hit.isFile ? Icons.attach_file : Icons.description_outlined,

@@ -6,6 +6,7 @@ import '../../core/theme.dart';
 import '../../data/models/task.dart';
 import 'common.dart';
 import 'reminder_picker.dart';
+import 'task_tile.dart';
 
 /// پنجرهٔ ساخت یا ویرایش یک کار مستقل (خارج از سند).
 ///
@@ -36,6 +37,10 @@ class _TaskEditorSheetState extends State<_TaskEditorSheet> {
   String _repeat = '';
   bool _saving = false;
 
+  /// کارهای هم‌نامی که از قبل ثبت شده‌اند.
+  List<Task> _matches = const <Task>[];
+  int _matchSeq = 0;
+
   bool get _isNew => widget.task == null;
 
   @override
@@ -53,6 +58,26 @@ class _TaskEditorSheetState extends State<_TaskEditorSheet> {
   void dispose() {
     _title.dispose();
     super.dispose();
+  }
+
+  Future<void> _checkDuplicate() async {
+    final text = _title.text.trim();
+    final seq = ++_matchSeq;
+    if (text.isEmpty) {
+      if (_matches.isNotEmpty) setState(() => _matches = const <Task>[]);
+      return;
+    }
+    final found = await Services.tasks.byExactTitle(
+      text,
+      excludeId: widget.task?.id,
+    );
+    if (!mounted || seq != _matchSeq) return;
+    final same = found.length == _matches.length &&
+        List.generate(
+          found.length,
+          (i) => found[i].id == _matches[i].id,
+        ).every((same) => same);
+    if (!same) setState(() => _matches = found);
   }
 
   String _format(DateTime at) {
@@ -181,8 +206,13 @@ class _TaskEditorSheetState extends State<_TaskEditorSheet> {
                     labelText: 'عنوان کار',
                     hintText: 'مثلاً خرید نان',
                   ),
+                  onChanged: (_) => _checkDuplicate(),
                   onSubmitted: (_) => _save(),
                 ),
+                if (_matches.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  DuplicateTaskNotice(tasks: _matches),
+                ],
                 const SizedBox(height: 8),
                 ListTile(
                   contentPadding: EdgeInsets.zero,
