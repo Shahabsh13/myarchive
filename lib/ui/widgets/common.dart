@@ -19,10 +19,10 @@ Future<T?> showSoftSheet<T>(
     useSafeArea: true,
     backgroundColor: Colors.transparent,
     elevation: 0,
-    barrierColor: const Color(0x661E2B24),
+    barrierColor: const Color(0x7A1E2B24),
     sheetAnimationStyle: const AnimationStyle(
-      duration: Duration(milliseconds: 320),
-      reverseDuration: Duration(milliseconds: 220),
+      duration: Duration(milliseconds: 360),
+      reverseDuration: Duration(milliseconds: 240),
     ),
     builder: (sheetContext) {
       Widget child = builder(sheetContext);
@@ -54,12 +54,17 @@ class _SoftSheetTransition extends StatelessWidget {
       animation: animation,
       child: child,
       builder: (context, inner) {
-        final t = Curves.easeOutCubic.transform(animation.value.clamp(0.0, 1.0));
+        final t =
+            Curves.easeOutCubic.transform(animation.value.clamp(0.0, 1.0));
         return Opacity(
-          opacity: t,
+          opacity: (t * 1.15).clamp(0.0, 1.0),
           child: Transform.translate(
-            offset: Offset(0, (1 - t) * 20),
-            child: inner,
+            offset: Offset(0, (1 - t) * 34),
+            child: Transform.scale(
+              scale: 0.965 + 0.035 * t,
+              alignment: Alignment.bottomCenter,
+              child: inner,
+            ),
           ),
         );
       },
@@ -221,7 +226,8 @@ class _ItemCardState extends State<ItemCard> {
               child: Stack(
                 children: [
                   Padding(
-                    padding: const EdgeInsetsDirectional.fromSTEB(18, 14, 14, 14),
+                    padding:
+                        const EdgeInsetsDirectional.fromSTEB(18, 14, 14, 14),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       mainAxisSize: MainAxisSize.min,

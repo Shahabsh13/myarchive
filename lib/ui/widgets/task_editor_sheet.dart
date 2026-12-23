@@ -139,7 +139,14 @@ class _TaskEditorSheetState extends State<_TaskEditorSheet> {
     return Container(
       decoration: const BoxDecoration(
         color: Color(0xFFFBFAF7),
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+        boxShadow: [
+          BoxShadow(
+            color: Color(0x290E2418),
+            blurRadius: 32,
+            offset: Offset(0, -10),
+          ),
+        ],
       ),
       child: SafeArea(
         top: false,
@@ -152,12 +159,12 @@ class _TaskEditorSheetState extends State<_TaskEditorSheet> {
               children: [
                 Center(
                   child: Container(
-                    width: 44,
-                    height: 4,
-                    margin: const EdgeInsets.only(bottom: 12),
+                    width: 42,
+                    height: 4.5,
+                    margin: const EdgeInsets.only(bottom: 14),
                     decoration: BoxDecoration(
-                      color: const Color(0xFFDCD8CE),
-                      borderRadius: BorderRadius.circular(2),
+                      color: const Color(0xFFD8D2C6),
+                      borderRadius: BorderRadius.circular(3),
                     ),
                   ),
                 ),
@@ -185,9 +192,7 @@ class _TaskEditorSheetState extends State<_TaskEditorSheet> {
                     color: AppTheme.primary,
                   ),
                   title: Text(
-                    _due == null
-                        ? 'تاریخ و ساعت (اختیاری)'
-                        : _format(_due!),
+                    _due == null ? 'تاریخ و ساعت (اختیاری)' : _format(_due!),
                   ),
                   trailing: _due == null
                       ? null

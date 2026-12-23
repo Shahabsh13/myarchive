@@ -1,6 +1,9 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 
 import '../../core/dates.dart';
+import '../../core/services.dart';
 import '../../core/theme.dart';
 import '../../core/utils.dart';
 import '../../data/models/file_record.dart';
@@ -43,11 +46,25 @@ Color fileGroupColor(String group) {
   }
 }
 
+/// نام فایل را از وسط کوتاه می‌کند تا ابتدای نام و پسوندش بماند.
+String shortenFileName(String name, {int max = 34}) {
+  if (name.length <= max) return name;
+  final dot = name.lastIndexOf('.');
+  final ext = (dot > 0 && name.length - dot <= 8) ? name.substring(dot) : '';
+  final base = ext.isEmpty ? name : name.substring(0, dot);
+  final keep = max - ext.length - 1;
+  if (keep < 6) return name;
+  final head = (keep * 0.45).floor();
+  final tail = keep - head;
+  return '${base.substring(0, head)}…'
+      '${base.substring(base.length - tail)}$ext';
+}
+
 /// کارت یک فایل در کتابخانه و صفحهٔ پروژه.
 ///
 /// آیکون قلم و سطل روی کارت نیست؛ کارها با لمس طولانی باز می‌شوند. در حالت
 /// انتخاب چندتایی، به‌جای لمس طولانی با لمس ساده انتخاب/لغو می‌شود.
-class FileTileCard extends StatelessWidget {
+class FileTileCard extends StatefulWidget {
   const FileTileCard({
     super.key,
     required this.record,
@@ -56,6 +73,7 @@ class FileTileCard extends StatelessWidget {
     this.showProjectTag = true,
     this.selecting = false,
     this.selected = false,
+    this.embedded = false,
   });
 
   final FileRecord record;
@@ -68,45 +86,118 @@ class FileTileCard extends StatelessWidget {
   final bool selecting;
   final bool selected;
 
+  /// وقتی فهرست خودش حاشیهٔ افقی دارد (مثل صفحهٔ پروژه)، حاشیهٔ کارت حذف می‌شود.
+  final bool embedded;
+
+  @override
+  State<FileTileCard> createState() => _FileTileCardState();
+}
+
+class _FileTileCardState extends State<FileTileCard> {
+  File? _thumb;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadThumb();
+  }
+
+  @override
+  void didUpdateWidget(covariant FileTileCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.record.storedPath != widget.record.storedPath) {
+      _loadThumb();
+    }
+  }
+
+  /// تصویر کوچک کش‌شده برای عکس‌ها؛ برای بقیه فایل‌ها null می‌ماند.
+  Future<void> _loadThumb() async {
+    final record = widget.record;
+    final isImage = extGroupOf(record.ext) == 'image';
+    if (!isImage) {
+      if (_thumb != null) setState(() => _thumb = null);
+      return;
+    }
+    final thumb =
+        await Services.store.thumbnailOf(record.storedPath, width: 200);
+    if (!mounted) return;
+    if (widget.record.storedPath != record.storedPath) return;
+    if (thumb?.path != _thumb?.path) setState(() => _thumb = thumb);
+  }
+
   @override
   Widget build(BuildContext context) {
+    final record = widget.record;
     final group = extGroupOf(record.ext);
     final color = fileGroupColor(group);
     final projectName = (record.projectName ?? '').trim();
-    final projectColor = Color(record.projectColor ?? AppTheme.primary.toARGB32());
-    final tagColor = projectColor;
+    final projectColor =
+        Color(record.projectColor ?? AppTheme.primary.toARGB32());
+    final customLabel = record.label.trim();
+    final name = customLabel.isNotEmpty
+        ? customLabel
+        : shortenFileName(record.originalName);
+    final meta = [
+      formatBytes(record.size),
+      DualDate.persianDigits(
+        '${record.createdAt.year}-${record.createdAt.month}',
+      ),
+      if (record.ownerTitle != null && record.ownerTitle!.isNotEmpty)
+        'در: ${record.ownerTitle}',
+    ].join(' · ');
+
+    final iconBox = Container(
+      width: 44,
+      height: 44,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Icon(fileGroupIcon(group), size: 20, color: color),
+    );
+
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 4),
+      padding: EdgeInsets.symmetric(
+        horizontal: widget.embedded ? 0 : 20,
+        vertical: 3,
+      ),
       child: Material(
-        color: selected
+        color: widget.selected
             ? AppTheme.primarySoft.withValues(alpha: 0.55)
             : Colors.white,
         borderRadius: BorderRadius.circular(16),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
-          onTap: onTap,
-          onLongPress: onLongPress,
+          onTap: widget.onTap,
+          onLongPress: widget.onLongPress,
           child: Container(
-            padding: const EdgeInsets.all(12),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(16),
               border: Border.all(
-                color: selected ? AppTheme.primary : const Color(0xFFEDEBE5),
+                color: widget.selected
+                    ? AppTheme.primary
+                    : const Color(0xFFEDEBE5),
               ),
             ),
             child: Row(
               children: [
-                Container(
-                  width: 40,
-                  height: 40,
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: color.withValues(alpha: 0.14),
-                    borderRadius: BorderRadius.circular(11),
-                  ),
-                  child: Icon(fileGroupIcon(group), size: 19, color: color),
-                ),
-                const SizedBox(width: 12),
+                if (_thumb != null)
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(12),
+                    child: Image.file(
+                      _thumb!,
+                      width: 44,
+                      height: 44,
+                      fit: BoxFit.cover,
+                      gaplessPlayback: true,
+                      errorBuilder: (_, __, ___) => iconBox,
+                    ),
+                  )
+                else
+                  iconBox,
+                const SizedBox(width: 11),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -115,12 +206,13 @@ class FileTileCard extends StatelessWidget {
                         children: [
                           Flexible(
                             child: Text(
-                              record.displayName,
+                              name,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
-                                fontSize: 13.5,
+                                fontSize: 13.2,
                                 fontWeight: FontWeight.w600,
+                                height: 1.4,
                               ),
                             ),
                           ),
@@ -146,7 +238,8 @@ class FileTileCard extends StatelessWidget {
                               ),
                             ),
                           ],
-                          if (showProjectTag && projectName.isNotEmpty) ...[
+                          if (widget.showProjectTag &&
+                              projectName.isNotEmpty) ...[
                             const SizedBox(width: 6),
                             Flexible(
                               child: Container(
@@ -155,7 +248,7 @@ class FileTileCard extends StatelessWidget {
                                   vertical: 1,
                                 ),
                                 decoration: BoxDecoration(
-                                  color: tagColor.withValues(alpha: 0.14),
+                                  color: projectColor.withValues(alpha: 0.14),
                                   borderRadius: BorderRadius.circular(6),
                                 ),
                                 child: Text(
@@ -165,7 +258,7 @@ class FileTileCard extends StatelessWidget {
                                   style: TextStyle(
                                     fontSize: 10.5,
                                     fontWeight: FontWeight.w600,
-                                    color: tagColor,
+                                    color: projectColor,
                                   ),
                                 ),
                               ),
@@ -173,32 +266,27 @@ class FileTileCard extends StatelessWidget {
                           ],
                         ],
                       ),
-                      const SizedBox(height: 2),
+                      const SizedBox(height: 1),
                       Text(
-                        [
-                          formatBytes(record.size),
-                          DualDate.persianDigits(
-                            '${record.createdAt.year}-${record.createdAt.month}',
-                          ),
-                          if (record.ownerTitle != null &&
-                              record.ownerTitle!.isNotEmpty)
-                            'در: ${record.ownerTitle}',
-                        ].join(' · '),
+                        meta,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.bodySmall,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              fontSize: 11.4,
+                              height: 1.45,
+                            ),
                       ),
                     ],
                   ),
                 ),
-                if (selecting) ...[
+                if (widget.selecting) ...[
                   const SizedBox(width: 8),
                   Icon(
-                    selected
+                    widget.selected
                         ? Icons.check_circle
                         : Icons.radio_button_unchecked,
                     size: 22,
-                    color: selected ? AppTheme.primary : AppTheme.subtle,
+                    color: widget.selected ? AppTheme.primary : AppTheme.subtle,
                   ),
                 ],
               ],

@@ -6,6 +6,8 @@ import '../../core/app_events.dart';
 import '../../core/dates.dart';
 import '../../core/project_templates.dart';
 import '../../core/services.dart';
+import '../../core/theme.dart';
+import '../../core/utils.dart';
 import '../../data/models/file_record.dart';
 import '../../data/models/item.dart';
 import '../../data/models/project.dart';
@@ -178,9 +180,8 @@ Future<void> showProjectActions(
         onTap: () async {
           final name = await showNameDialog(
             context,
-            title: project.parentId == null
-                ? 'تغییر نام پروژه'
-                : 'تغییر نام پوشه',
+            title:
+                project.parentId == null ? 'تغییر نام پروژه' : 'تغییر نام پوشه',
             initial: project.name,
             hint: 'نام',
           );
@@ -321,7 +322,8 @@ class _ProjectList extends StatelessWidget {
           children: [
             for (final project in projects)
               Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 4),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 20, vertical: 4),
                 child: InkWell(
                   borderRadius: BorderRadius.circular(18),
                   onTap: () => Navigator.of(context).push(
@@ -391,7 +393,6 @@ class _ProjectList extends StatelessWidget {
       },
     );
   }
-
 }
 
 /// ردیف یک پوشه در صفحهٔ پروژه.
@@ -472,7 +473,8 @@ class _LooseItems extends StatelessWidget {
           children: [
             for (final item in items)
               Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 3),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 20, vertical: 3),
                 child: ItemCard(
                   item: item,
                   onTap: () => openItemEditor(context, item),
@@ -596,21 +598,7 @@ class ProjectDetailScreen extends StatelessWidget {
                       const SizedBox(height: 10),
                   ],
                   if (files.isNotEmpty) ...[
-                    Text(
-                      'فایل‌ها',
-                      style: Theme.of(context).textTheme.titleSmall,
-                    ),
-                    const SizedBox(height: 4),
-                    for (final file in files)
-                      FileTileCard(
-                        record: file,
-                        showProjectTag: false,
-                        onTap: () => FilePreviewSheet.show(context, file),
-                        onLongPress: () {
-                          HapticFeedback.mediumImpact();
-                          showFileActions(context, file);
-                        },
-                      ),
+                    _ProjectFilesSection(files: files),
                     if (items.isNotEmpty) const SizedBox(height: 10),
                   ],
                   if (items.isNotEmpty) ...[
@@ -661,6 +649,190 @@ class ProjectDetailScreen extends StatelessWidget {
               : '«${file.name}» به پروژه اضافه شد',
         ),
       ),
+    );
+  }
+}
+
+/// بخش فایل‌های صفحهٔ پروژه: همراه با مرتب‌سازی و فیلتر نوع فایل.
+class _ProjectFilesSection extends StatefulWidget {
+  const _ProjectFilesSection({required this.files});
+
+  final List<FileRecord> files;
+
+  @override
+  State<_ProjectFilesSection> createState() => _ProjectFilesSectionState();
+}
+
+class _ProjectFilesSectionState extends State<_ProjectFilesSection> {
+  String _sort = 'new';
+  String _group = 'all';
+
+  static const Map<String, String> _sortLabels = {
+    'new': 'جدیدترین',
+    'name': 'نام',
+    'size': 'حجم',
+  };
+
+  static const Map<String, String> _groupLabels = {
+    'all': 'همه نوع‌ها',
+    'image': 'عکس‌ها',
+    'pdf': 'PDF',
+    'excel': 'اکسل',
+    'word': 'ورد',
+    'other': 'سایر',
+  };
+
+  List<FileRecord> get _visible {
+    final list = widget.files
+        .where((f) => _group == 'all' || extGroupOf(f.ext) == _group)
+        .toList();
+    switch (_sort) {
+      case 'name':
+        list.sort(
+          (a, b) => a.displayName.toLowerCase().compareTo(
+                b.displayName.toLowerCase(),
+              ),
+        );
+      case 'size':
+        list.sort((a, b) => b.size.compareTo(a.size));
+      default:
+        list.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    }
+    return list;
+  }
+
+  /// دکمهٔ کوچک منوی مرتب‌سازی یا فیلتر، هم‌سبک با دکمهٔ دستهٔ کتابخانه.
+  Widget _menuButton({
+    required IconData icon,
+    required String label,
+    required List<PopupMenuEntry<String>> Function() itemBuilder,
+    required ValueChanged<String> onSelected,
+  }) {
+    return PopupMenuButton<String>(
+      tooltip: '',
+      position: PopupMenuPosition.under,
+      color: AppTheme.surface,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      onSelected: onSelected,
+      itemBuilder: (_) => itemBuilder(),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+        decoration: BoxDecoration(
+          color: AppTheme.surface,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: AppTheme.border),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 15, color: AppTheme.primary),
+            const SizedBox(width: 4),
+            Text(
+              label,
+              style: const TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: AppTheme.ink,
+              ),
+            ),
+            const Icon(Icons.arrow_drop_down, size: 17, color: AppTheme.subtle),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final files = _visible;
+    final groupActive = _group != 'all';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Text(
+              'فایل‌ها',
+              style: Theme.of(context).textTheme.titleSmall,
+            ),
+            const Spacer(),
+            _menuButton(
+              icon: Icons.swap_vert,
+              label: _sortLabels[_sort]!,
+              itemBuilder: () => [
+                for (final entry in _sortLabels.entries)
+                  PopupMenuItem(
+                    value: entry.key,
+                    child: Row(
+                      children: [
+                        Icon(
+                          _sort == entry.key
+                              ? Icons.check_circle_rounded
+                              : Icons.circle_outlined,
+                          size: 18,
+                          color: _sort == entry.key
+                              ? AppTheme.primary
+                              : AppTheme.subtle,
+                        ),
+                        const SizedBox(width: 8),
+                        Text(entry.value),
+                      ],
+                    ),
+                  ),
+              ],
+              onSelected: (value) => setState(() => _sort = value),
+            ),
+            const SizedBox(width: 6),
+            _menuButton(
+              icon: groupActive ? Icons.filter_alt : Icons.filter_alt_outlined,
+              label: _groupLabels[_group]!,
+              itemBuilder: () => [
+                for (final entry in _groupLabels.entries)
+                  PopupMenuItem(
+                    value: entry.key,
+                    child: Row(
+                      children: [
+                        Icon(
+                          _group == entry.key
+                              ? Icons.check_circle_rounded
+                              : Icons.circle_outlined,
+                          size: 18,
+                          color: _group == entry.key
+                              ? AppTheme.primary
+                              : AppTheme.subtle,
+                        ),
+                        const SizedBox(width: 8),
+                        Text(entry.value),
+                      ],
+                    ),
+                  ),
+              ],
+              onSelected: (value) => setState(() => _group = value),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        if (files.isEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 10),
+            child: Text(
+              'فایلی در این نوع نیست.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          )
+        else
+          for (final file in files)
+            FileTileCard(
+              record: file,
+              embedded: true,
+              showProjectTag: false,
+              onTap: () => FilePreviewSheet.show(context, file),
+              onLongPress: () {
+                HapticFeedback.mediumImpact();
+                showFileActions(context, file);
+              },
+            ),
+      ],
     );
   }
 }

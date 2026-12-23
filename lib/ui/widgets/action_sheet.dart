@@ -40,90 +40,246 @@ Future<void> showActionSheet(
 }) {
   return showSoftSheet<void>(
     context,
-    (sheetContext) => Container(
-      decoration: const BoxDecoration(
-        color: Color(0xFFFBFAF7),
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
+    (sheetContext) => _SheetSurface(
       child: SafeArea(
         top: false,
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 44,
-                height: 4,
-                margin: const EdgeInsets.only(top: 10, bottom: 8),
-                decoration: BoxDecoration(
-                  color: const Color(0xFFDCD8CE),
-                  borderRadius: BorderRadius.circular(2),
-                ),
-              ),
-              if (title != null && title.trim().isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 4, 20, 10),
-                  child: Align(
-                    alignment: Alignment.centerRight,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          title.trim(),
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(sheetContext).textTheme.titleMedium,
-                        ),
-                        if (subtitle != null && subtitle.trim().isNotEmpty) ...[
-                          const SizedBox(height: 2),
-                          Text(
-                            subtitle.trim(),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: Theme.of(sheetContext).textTheme.bodySmall,
-                          ),
-                        ],
-                      ],
-                    ),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(sheetContext).height * 0.78,
+          ),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const _SheetHandle(),
+                if (title != null && title.trim().isNotEmpty)
+                  _SheetHeader(title: title.trim(), subtitle: subtitle?.trim()),
+                for (var i = 0; i < actions.length; i++) ...[
+                  if (actions[i].destructive &&
+                      i > 0 &&
+                      !actions[i - 1].destructive)
+                    const _SheetSectionDivider(),
+                  _SheetOption(
+                    icon: actions[i].icon,
+                    label: actions[i].label,
+                    subtitle: actions[i].subtitle,
+                    destructive: actions[i].destructive,
+                    onTap: () {
+                      Navigator.pop(sheetContext);
+                      Future<void>.microtask(actions[i].onTap);
+                    },
                   ),
-                ),
-              for (final action in actions)
-                ListTile(
-                  leading: Icon(
-                    action.icon,
-                    size: 21,
-                    color: action.destructive
-                        ? const Color(0xFFC0392B)
-                        : AppTheme.ink,
-                  ),
-                  title: Text(
-                    action.label,
-                    style: TextStyle(
-                      color: action.destructive
-                          ? const Color(0xFFC0392B)
-                          : AppTheme.ink,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                  subtitle: action.subtitle == null
-                      ? null
-                      : Text(
-                          action.subtitle!,
-                          style: Theme.of(sheetContext).textTheme.bodySmall,
-                        ),
-                  onTap: () {
-                    Navigator.pop(sheetContext);
-                    Future<void>.microtask(action.onTap);
-                  },
-                ),
-              const SizedBox(height: 8),
-            ],
+                ],
+              ],
+            ),
           ),
         ),
       ),
     ),
     rounded: false,
   );
+}
+
+const Color _sheetBg = Color(0xFFFBFAF7);
+const Color _danger = Color(0xFFC0392B);
+const Color _dangerSoft = Color(0xFFF9E4E1);
+
+/// بدنهٔ مشترک کادرهای پایین صفحه: گوشه‌های نرم، سایهٔ ملایم و زمینهٔ روشن.
+class _SheetSurface extends StatelessWidget {
+  const _SheetSurface({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      clipBehavior: Clip.antiAlias,
+      decoration: const BoxDecoration(
+        color: _sheetBg,
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+        boxShadow: [
+          BoxShadow(
+            color: Color(0x290E2418),
+            blurRadius: 32,
+            offset: Offset(0, -10),
+          ),
+        ],
+      ),
+      child: child,
+    );
+  }
+}
+
+/// دستگیرهٔ کوچک بالای کادر.
+class _SheetHandle extends StatelessWidget {
+  const _SheetHandle();
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Container(
+        width: 42,
+        height: 4.5,
+        margin: const EdgeInsets.only(top: 10, bottom: 6),
+        decoration: BoxDecoration(
+          color: const Color(0xFFD8D2C6),
+          borderRadius: BorderRadius.circular(3),
+        ),
+      ),
+    );
+  }
+}
+
+/// عنوان و زیرعنوان کادر.
+class _SheetHeader extends StatelessWidget {
+  const _SheetHeader({required this.title, this.subtitle});
+
+  final String title;
+  final String? subtitle;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 6, 24, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            title,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.titleMedium?.copyWith(
+              fontSize: 15.5,
+              height: 1.35,
+            ),
+          ),
+          if (subtitle != null && subtitle!.isNotEmpty) ...[
+            const SizedBox(height: 3),
+            Text(
+              subtitle!,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(height: 1.4),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// خط جداکنندهٔ نرم بین گروه گزینه‌ها و گزینهٔ حذف.
+class _SheetSectionDivider extends StatelessWidget {
+  const _SheetSectionDivider();
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 6),
+      child: Container(height: 1, color: const Color(0xFFEFE7D8)),
+    );
+  }
+}
+
+/// یک ردیف گزینه با آیکون در قاب رنگی، نوشته و زیرعنوان اختیاری.
+class _SheetOption extends StatelessWidget {
+  const _SheetOption({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.subtitle,
+    this.destructive = false,
+    this.iconColor,
+    this.iconBackground,
+    this.trailing,
+  });
+
+  final IconData icon;
+  final String label;
+  final String? subtitle;
+  final VoidCallback onTap;
+  final bool destructive;
+  final Color? iconColor;
+  final Color? iconBackground;
+  final Widget? trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final fg = destructive ? _danger : AppTheme.ink;
+    final accent = destructive ? _danger : AppTheme.primary;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 1.5),
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(16),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          splashColor: accent.withValues(alpha: 0.08),
+          highlightColor: accent.withValues(alpha: 0.04),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            child: Row(
+              children: [
+                Container(
+                  width: 42,
+                  height: 42,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: destructive
+                        ? _dangerSoft
+                        : (iconBackground ?? AppTheme.primarySoft),
+                    borderRadius: BorderRadius.circular(13),
+                  ),
+                  child: Icon(
+                    icon,
+                    size: 20,
+                    color: destructive ? _danger : (iconColor ?? accent),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        label,
+                        style: TextStyle(
+                          fontSize: 14.3,
+                          fontWeight: FontWeight.w600,
+                          color: fg,
+                          height: 1.35,
+                        ),
+                      ),
+                      if (subtitle != null && subtitle!.trim().isNotEmpty) ...[
+                        const SizedBox(height: 1),
+                        Text(
+                          subtitle!.trim(),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style:
+                              theme.textTheme.bodySmall?.copyWith(height: 1.4),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                if (trailing != null) ...[
+                  const SizedBox(width: 8),
+                  trailing!,
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 /// پنجرهٔ سادهٔ گرفتن یک نام. `null` یعنی کاربر انصراف داد.
@@ -151,8 +307,7 @@ Future<String?> showNameDialog(
           child: const Text('انصراف'),
         ),
         FilledButton(
-          onPressed: () =>
-              Navigator.pop(dialogContext, controller.text.trim()),
+          onPressed: () => Navigator.pop(dialogContext, controller.text.trim()),
           child: Text(confirmLabel),
         ),
       ],
@@ -200,85 +355,68 @@ Future<String?> pickProject(
   if (!context.mounted) return null;
   final flat = flattenProjects(all);
 
+  final noneSelected = currentId == null || currentId.isEmpty;
+  const check = Icon(
+    Icons.check_circle_rounded,
+    size: 20,
+    color: AppTheme.primary,
+  );
+
   return showSoftSheet<String>(
     context,
-    (sheetContext) => Container(
-      decoration: const BoxDecoration(
-        color: Color(0xFFFBFAF7),
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
+    (sheetContext) => _SheetSurface(
       child: SafeArea(
         top: false,
-        child: ListView(
-          shrinkWrap: true,
-          children: [
-            Container(
-              width: 44,
-              height: 4,
-              margin: const EdgeInsets.fromLTRB(0, 10, 0, 8),
-              alignment: Alignment.center,
-              child: Container(
-                width: 44,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: const Color(0xFFDCD8CE),
-                  borderRadius: BorderRadius.circular(2),
-                ),
-              ),
-            ),
-            if (title != null && title.trim().isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
-                child: Align(
-                  alignment: Alignment.centerRight,
-                  child: Text(
-                    title.trim(),
-                    style: Theme.of(sheetContext).textTheme.titleMedium,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(sheetContext).height * 0.78,
+          ),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const _SheetHandle(),
+                if (title != null && title.trim().isNotEmpty)
+                  _SheetHeader(title: title.trim()),
+                if (allowNone)
+                  _SheetOption(
+                    icon: Icons.folder_off_outlined,
+                    label: noneLabel,
+                    iconColor: AppTheme.subtle,
+                    iconBackground: const Color(0xFFF0EBE0),
+                    trailing: noneSelected ? check : null,
+                    onTap: () => Navigator.pop(sheetContext, ''),
                   ),
-                ),
-              ),
-            if (allowNone)
-              ListTile(
-                leading: const Icon(
-                  Icons.folder_off_outlined,
-                  size: 20,
-                  color: AppTheme.subtle,
-                ),
-                title: Text(noneLabel),
-                trailing: (currentId == null || currentId.isEmpty)
-                    ? const Icon(Icons.check, size: 18)
-                    : null,
-                onTap: () => Navigator.pop(sheetContext, ''),
-              ),
-            if (flat.isEmpty && !allowNone)
-              Padding(
-                padding: const EdgeInsets.all(20),
-                child: Text(
-                  'هنوز پروژه‌ای نساخته‌اید. از تب پروژه‌ها بسازید.',
-                  style: Theme.of(sheetContext).textTheme.bodySmall,
-                ),
-              ),
-            for (final entry in flat)
-              ListTile(
-                contentPadding: EdgeInsetsDirectional.only(
-                  start: 20 + entry.depth * 18.0,
-                  end: 20,
-                ),
-                leading: Icon(
-                  entry.depth == 0
-                      ? Icons.folder_rounded
-                      : Icons.subdirectory_arrow_left,
-                  size: 20,
-                  color: Color(entry.project.color),
-                ),
-                title: Text(entry.project.name),
-                trailing: currentId == entry.project.id
-                    ? const Icon(Icons.check, size: 18)
-                    : null,
-                onTap: () => Navigator.pop(sheetContext, entry.project.id),
-              ),
-            const SizedBox(height: 8),
-          ],
+                if (flat.isEmpty && !allowNone)
+                  Padding(
+                    padding: const EdgeInsets.all(20),
+                    child: Text(
+                      'هنوز پروژه‌ای نساخته‌اید. از تب پروژه‌ها بسازید.',
+                      style: Theme.of(sheetContext).textTheme.bodySmall,
+                    ),
+                  ),
+                for (final entry in flat)
+                  Padding(
+                    padding:
+                        EdgeInsetsDirectional.only(start: entry.depth * 16.0),
+                    child: _SheetOption(
+                      icon: entry.depth == 0
+                          ? Icons.folder_rounded
+                          : Icons.subdirectory_arrow_left,
+                      label: entry.project.name,
+                      iconColor: Color(entry.project.color),
+                      iconBackground:
+                          Color(entry.project.color).withValues(alpha: 0.16),
+                      trailing: currentId == entry.project.id ? check : null,
+                      onTap: () =>
+                          Navigator.pop(sheetContext, entry.project.id),
+                    ),
+                  ),
+              ],
+            ),
+          ),
         ),
       ),
     ),
