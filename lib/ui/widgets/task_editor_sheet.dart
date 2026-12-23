@@ -158,6 +158,74 @@ class _TaskEditorSheetState extends State<_TaskEditorSheet> {
     if (mounted) navigator.pop();
   }
 
+  /// ردیف گزینه‌ها در کارت سفید: آیکون گرد، عنوان و مقدار اختیاری.
+  Widget _optionRow({
+    required IconData icon,
+    required String label,
+    String? value,
+    required VoidCallback onTap,
+    VoidCallback? onClear,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+        child: Row(
+          children: [
+            Container(
+              width: 34,
+              height: 34,
+              alignment: Alignment.center,
+              decoration: const BoxDecoration(
+                color: AppTheme.primarySoft,
+                shape: BoxShape.circle,
+              ),
+              child: Icon(icon, size: 18, color: AppTheme.primary),
+            ),
+            const SizedBox(width: 11),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    label,
+                    style: const TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                      color: AppTheme.ink,
+                    ),
+                  ),
+                  if (value != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: Text(
+                        value,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: AppTheme.primary,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            if (onClear != null)
+              IconButton(
+                tooltip: 'برداشتن',
+                iconSize: 18,
+                visualDensity: VisualDensity.compact,
+                onPressed: onClear,
+                icon: const Icon(Icons.close, color: AppTheme.subtle),
+              )
+            else
+              const Icon(Icons.chevron_left, size: 20, color: AppTheme.subtle),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final bottomInset = MediaQuery.of(context).viewInsets.bottom;
@@ -182,87 +250,81 @@ class _TaskEditorSheetState extends State<_TaskEditorSheet> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Center(
-                  child: Container(
-                    width: 42,
-                    height: 4.5,
-                    margin: const EdgeInsets.only(bottom: 14),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFD8D2C6),
-                      borderRadius: BorderRadius.circular(3),
-                    ),
-                  ),
-                ),
+                const SheetGrabber(bottom: 12),
                 Text(
                   _isNew ? 'کار تازه' : 'ویرایش کار',
-                  style: Theme.of(context).textTheme.titleMedium,
+                  style: Theme.of(context)
+                      .textTheme
+                      .titleMedium
+                      ?.copyWith(fontSize: 18),
                 ),
-                const SizedBox(height: 12),
+                const SizedBox(height: 14),
                 TextField(
                   controller: _title,
                   autofocus: _isNew,
                   textInputAction: TextInputAction.done,
+                  style: const TextStyle(fontSize: 15, color: AppTheme.ink),
                   decoration: const InputDecoration(
-                    labelText: 'عنوان کار',
                     hintText: 'مثلاً خرید نان',
+                    fillColor: Colors.white,
+                    prefixIcon: Icon(
+                      Icons.edit_outlined,
+                      size: 19,
+                      color: AppTheme.subtle,
+                    ),
+                    contentPadding: EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 16,
+                    ),
                   ),
                   onChanged: (_) => _checkDuplicate(),
                   onSubmitted: (_) => _save(),
                 ),
                 if (_matches.isNotEmpty) ...[
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 10),
                   DuplicateTaskNotice(tasks: _matches),
                 ],
-                const SizedBox(height: 8),
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(
-                    Icons.event_outlined,
-                    size: 21,
-                    color: AppTheme.primary,
+                const SizedBox(height: 14),
+                Container(
+                  decoration: AppTheme.card(radius: 20),
+                  clipBehavior: Clip.antiAlias,
+                  child: Column(
+                    children: [
+                      _optionRow(
+                        icon: Icons.event_outlined,
+                        label: 'تاریخ و ساعت',
+                        value: _due == null ? null : _format(_due!),
+                        onTap: _pickDue,
+                        onClear: _due == null
+                            ? null
+                            : () => setState(() => _due = null),
+                      ),
+                      const Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 16),
+                        child: Divider(height: 1),
+                      ),
+                      _optionRow(
+                        icon: Icons.alarm_add_outlined,
+                        label: 'یادآور',
+                        value: _remind == null ? null : _format(_remind!),
+                        onTap: _pickRemind,
+                        onClear: _remind == null
+                            ? null
+                            : () => setState(() {
+                                  _remind = null;
+                                  _repeat = '';
+                                }),
+                      ),
+                    ],
                   ),
-                  title: Text(
-                    _due == null ? 'تاریخ و ساعت (اختیاری)' : _format(_due!),
-                  ),
-                  trailing: _due == null
-                      ? null
-                      : IconButton(
-                          tooltip: 'برداشتن تاریخ',
-                          iconSize: 18,
-                          onPressed: () => setState(() => _due = null),
-                          icon: const Icon(Icons.close),
-                        ),
-                  onTap: _pickDue,
                 ),
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(
-                    Icons.alarm_add_outlined,
-                    size: 21,
-                    color: AppTheme.primary,
+                const SizedBox(height: 18),
+                SizedBox(
+                  height: 52,
+                  child: FilledButton(
+                    onPressed: _saving ? null : _save,
+                    child: Text(_isNew ? 'افزودن کار' : 'ذخیره'),
                   ),
-                  title: Text(
-                    _remind == null
-                        ? 'یادآور (اختیاری)'
-                        : 'یادآور: ${_format(_remind!)}',
-                  ),
-                  trailing: _remind == null
-                      ? null
-                      : IconButton(
-                          tooltip: 'برداشتن یادآور',
-                          iconSize: 18,
-                          onPressed: () => setState(() {
-                            _remind = null;
-                            _repeat = '';
-                          }),
-                          icon: const Icon(Icons.close),
-                        ),
-                  onTap: _pickRemind,
-                ),
-                const SizedBox(height: 12),
-                FilledButton(
-                  onPressed: _saving ? null : _save,
-                  child: Text(_isNew ? 'افزودن کار' : 'ذخیره'),
                 ),
               ],
             ),

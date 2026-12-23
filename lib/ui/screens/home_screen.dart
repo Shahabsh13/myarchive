@@ -420,13 +420,36 @@ class _DoneSectionState extends State<_DoneSection> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             InkWell(
+              borderRadius: BorderRadius.circular(14),
               onTap: () => setState(() => _expanded = !_expanded),
-              child: SectionHeader(
-                title: 'انجام‌شده‌ها',
-                icon: Icons.done_all,
-                trailing: Row(
-                  mainAxisSize: MainAxisSize.min,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
+                child: Row(
                   children: [
+                    Container(
+                      width: 22,
+                      height: 22,
+                      alignment: Alignment.center,
+                      decoration: const BoxDecoration(
+                        color: AppTheme.primarySoft,
+                        shape: BoxShape.circle,
+                      ),
+                      child: const Icon(
+                        Icons.done_all,
+                        size: 13,
+                        color: AppTheme.primary,
+                      ),
+                    ),
+                    const SizedBox(width: 7),
+                    Text(
+                      'انجام‌شده‌ها',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        color: AppTheme.ink.withValues(alpha: 0.72),
+                      ),
+                    ),
+                    const Spacer(),
                     Text(
                       '${DualDate.persianDigits('${tasks.length}')} کار',
                       style: Theme.of(context).textTheme.bodySmall,
@@ -434,7 +457,7 @@ class _DoneSectionState extends State<_DoneSection> {
                     const SizedBox(width: 2),
                     Icon(
                       _expanded ? Icons.expand_less : Icons.expand_more,
-                      size: 20,
+                      size: 19,
                       color: AppTheme.subtle,
                     ),
                   ],

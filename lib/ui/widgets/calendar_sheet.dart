@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../core/dates.dart';
 import '../../core/occasions.dart';
 import '../../core/services.dart';
+import '../../core/theme.dart';
 import '../../data/models/task.dart';
 import '../screens/item_editor_screen.dart';
 import 'common.dart';
@@ -163,26 +164,9 @@ class _CalendarSheetState extends State<CalendarSheet> {
                       DualDate.gregorianShort(_selected),
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
-                    if (Occasions.nameOn(_selected) != null) ...[
+                    for (final occasion in Occasions.allOn(_selected)) ...[
                       const SizedBox(height: 6),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 4,
-                        ),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFFBEAE7),
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: Text(
-                          Occasions.nameOn(_selected)!,
-                          style: const TextStyle(
-                            fontSize: 12,
-                            color: Color(0xFFC0392B),
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
+                      _occasionChip(occasion),
                     ],
                   ],
                 ),
@@ -193,6 +177,43 @@ class _CalendarSheetState extends State<CalendarSheet> {
         );
       },
     );
+  }
+
+  /// برچسب کوچک مناسبت، با رنگ جدا برای شمسی، میلادی و قمری.
+  Widget _occasionChip(OccasionItem occasion) {
+    final (bg, fg) = switch (occasion.kind) {
+      OccasionKind.solar => (const Color(0xFFFBEAE7), const Color(0xFFC0392B)),
+      OccasionKind.gregorian => (const Color(0xFFEAF1F7), const Color(0xFF2F6C9E)),
+      OccasionKind.hijri => (const Color(0xFFE7F1EB), const Color(0xFF215B41)),
+    };
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Text(
+        occasion.name,
+        style: TextStyle(
+          fontSize: 12,
+          color: fg,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+  }
+
+  /// رنگ نقطهٔ زیر روز تقویم بر اساس نوع مناسبت آن روز.
+  Color? _dotColor(DateTime date) {
+    final all = Occasions.allOn(date);
+    if (all.isEmpty) return null;
+    if (all.any((o) => o.kind == OccasionKind.solar)) {
+      return const Color(0xFFC0392B);
+    }
+    if (all.any((o) => o.kind == OccasionKind.hijri)) {
+      return AppTheme.primary;
+    }
+    return const Color(0xFF2F6C9E);
   }
 
   Widget _buildGrid(int monthLength, int leading, DateTime today) {
@@ -221,7 +242,7 @@ class _CalendarSheetState extends State<CalendarSheet> {
                   : Colors.transparent,
               borderRadius: BorderRadius.circular(10),
             ),
-            height: 38,
+            height: 48,
             alignment: Alignment.center,
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
@@ -229,11 +250,19 @@ class _CalendarSheetState extends State<CalendarSheet> {
                 Text(
                   DualDate.persianDigits('$day'),
                   style: TextStyle(
-                    fontSize: 13,
+                    fontSize: 14,
                     height: 1.1,
                     color: holiday ? const Color(0xFFC0392B) : null,
                     fontWeight:
                         isSelected ? FontWeight.w700 : FontWeight.w400,
+                  ),
+                ),
+                Text(
+                  DualDate.persianDigits('${date.day}'),
+                  style: const TextStyle(
+                    fontSize: 9,
+                    height: 1.2,
+                    color: Color(0xFFA9A498),
                   ),
                 ),
                 const SizedBox(height: 2),
@@ -242,9 +271,7 @@ class _CalendarSheetState extends State<CalendarSheet> {
                   height: 4,
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
-                    color: Occasions.nameOn(date) != null
-                        ? const Color(0xFFC0392B)
-                        : Colors.transparent,
+                    color: _dotColor(date) ?? Colors.transparent,
                   ),
                 ),
               ],

@@ -279,7 +279,7 @@ class ItemRepository {
           break;
         case BlockKind.task:
           final done = doneByBlock[block.id] ?? (block.data['done'] == true);
-          piece = '${done ? '☑' : '☐'} ${block.text}';
+          piece = '${done ? '✓' : '◦'} ${block.text}';
           break;
         case BlockKind.file:
           final label = ((block.data['label'] as String?) ?? '').trim();

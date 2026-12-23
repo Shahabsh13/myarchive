@@ -18,9 +18,20 @@ void main() {
   });
 
   test('روز عادی مناسبت ندارد', () {
-    final day = DualDate.jalaliToDate(1405, 2, 5);
+    final day = DualDate.jalaliToDate(1405, 6, 10);
     expect(Occasions.nameOn(day), isNull);
-    expect(Occasions.inMonth(2), isEmpty);
+    expect(Occasions.inMonth(6), isEmpty);
+  });
+
+  test('مناسبت قمری و میلادی پیدا می‌شود', () {
+    final h = Occasions.toHijri(DateTime(2026, 3, 21));
+    expect(h.$1, 1447);
+    final eid = Occasions.hijri['10-1'];
+    expect(eid, isNotNull);
+    final greg = Occasions.allOn(DateTime(2026, 12, 25))
+        .where((o) => o.kind == OccasionKind.gregorian)
+        .map((o) => o.name);
+    expect(greg, contains('کریسمس'));
   });
 
   test('تاریخ میلادی کوتاه با رقم فارسی نوشته می‌شود', () {

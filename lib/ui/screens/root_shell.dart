@@ -102,14 +102,33 @@ class _RootShellState extends State<RootShell> {
               left: 14,
               right: 14,
               bottom: 10 + bottomInset,
-              child: _GlassBar(
-                child: Row(
+              child: SizedBox(
+                height: 86,
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  alignment: Alignment.bottomCenter,
                   children: [
-                    Expanded(child: _navItem(0)),
-                    Expanded(child: _navItem(1)),
-                    SizedBox(width: 68, child: Center(child: _addButton())),
-                    Expanded(child: _navItem(2)),
-                    Expanded(child: _navItem(3)),
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      bottom: 0,
+                      child: _GlassBar(
+                        child: Row(
+                          children: [
+                            Expanded(child: _navItem(0)),
+                            Expanded(child: _navItem(1)),
+                            const SizedBox(width: 68),
+                            Expanded(child: _navItem(2)),
+                            Expanded(child: _navItem(3)),
+                          ],
+                        ),
+                      ),
+                    ),
+                    Positioned(
+                      top: 0,
+                      bottom: 22,
+                      child: Center(child: _addButton()),
+                    ),
                   ],
                 ),
               ),
@@ -184,41 +203,38 @@ class _AddButtonState extends State<_AddButton> {
 
   @override
   Widget build(BuildContext context) {
-    return Transform.translate(
-      offset: const Offset(0, -10),
-      child: Listener(
-        onPointerDown: (_) => _setPressed(true),
-        onPointerUp: (_) => _setPressed(false),
-        onPointerCancel: (_) => _setPressed(false),
-        child: GestureDetector(
-          onTap: () {
-            HapticFeedback.selectionClick();
-            widget.onTap();
-          },
-          child: AnimatedScale(
-            scale: _pressed ? 0.92 : 1,
-            duration: const Duration(milliseconds: 110),
-            curve: Curves.easeOut,
-            child: Container(
-              width: 54,
-              height: 54,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                gradient: const LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: [Color(0xFF2A624D), AppTheme.primary],
-                ),
-                boxShadow: const [
-                  BoxShadow(
-                    color: Color(0x401F4D3B),
-                    blurRadius: 16,
-                    offset: Offset(0, 6),
-                  ),
-                ],
+    return Listener(
+      onPointerDown: (_) => _setPressed(true),
+      onPointerUp: (_) => _setPressed(false),
+      onPointerCancel: (_) => _setPressed(false),
+      child: GestureDetector(
+        onTap: () {
+          HapticFeedback.selectionClick();
+          widget.onTap();
+        },
+        child: AnimatedScale(
+          scale: _pressed ? 0.92 : 1,
+          duration: const Duration(milliseconds: 110),
+          curve: Curves.easeOut,
+          child: Container(
+            width: 54,
+            height: 54,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              gradient: const LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [Color(0xFF2A624D), AppTheme.primary],
               ),
-              child: const Icon(Icons.add, size: 28, color: Colors.white),
+              boxShadow: const [
+                BoxShadow(
+                  color: Color(0x401F4D3B),
+                  blurRadius: 16,
+                  offset: Offset(0, 6),
+                ),
+              ],
             ),
+            child: const Icon(Icons.add, size: 28, color: Colors.white),
           ),
         ),
       ),
