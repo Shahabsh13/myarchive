@@ -104,6 +104,19 @@ class DualDateHeader extends StatelessWidget {
                               ),
                             ),
                             const SizedBox(width: 2),
+                            if (Occasions.isHoliday(value))
+                              const Padding(
+                                padding: EdgeInsets.only(left: 4, top: 3),
+                                child: Text(
+                                  '(تعطیل)',
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: Color(0xFFC0392B),
+                                    height: 1.4,
+                                  ),
+                                ),
+                              ),
                             const Icon(
                               Icons.expand_more,
                               size: 18,

@@ -59,7 +59,8 @@ class AppTheme {
       useMaterial3: true,
       colorScheme: scheme,
       scaffoldBackgroundColor: cream,
-      fontFamilyFallback: const ['Vazirmatn', 'Tahoma'],
+      fontFamily: 'Vazirmatn',
+      fontFamilyFallback: const ['Tahoma'],
       // جابه‌جایی صفحه‌ها نرم و آرام: محو شدن همراه با کمی بالا آمدن.
       pageTransitionsTheme: PageTransitionsTheme(
         builders: {

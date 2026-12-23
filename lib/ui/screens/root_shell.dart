@@ -1,11 +1,18 @@
+import 'dart:io';
 import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../core/dates.dart';
 import '../../core/services.dart';
 import '../../core/theme.dart';
+import '../../data/models/file_record.dart';
+import '../../services/docx_reader.dart';
+import '../../services/xlsx_writer.dart';
 import '../widgets/assistant_sheet.dart';
+import '../widgets/create_sheet.dart';
+import 'file_preview_sheet.dart';
 import 'home_screen.dart';
 import 'item_editor_screen.dart';
 import 'library_screen.dart';
@@ -56,13 +63,59 @@ class _RootShellState extends State<RootShell> {
     final settings = await Services.db.settings();
     if (settings['start_screen'] != 'quick_note') return;
     if (!mounted) return;
-    await _capture();
+    await _createNote();
   }
 
+  /// دکمهٔ `+`: پنجرهٔ «فایل تازه» را باز می‌کند.
   Future<void> _capture() async {
+    final kind = await showCreateSheet(context);
+    if (kind == null || !mounted) return;
+    try {
+      if (kind == CreateKind.note) {
+        await _createNote();
+        return;
+      }
+      final record = await _createBlankOffice(word: kind == CreateKind.word);
+      if (!mounted) return;
+      await FilePreviewSheet.show(context, record, startEditing: true);
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('ساختن فایل ممکن نشد')));
+    }
+  }
+
+  Future<void> _createNote() async {
     final item = await Services.items.create();
     if (!mounted) return;
     await openItemEditor(context, item);
+  }
+
+  /// یک فایل خالی Word یا Excel می‌سازد و در کتابخانه ثبت می‌کند.
+  Future<FileRecord> _createBlankOffice({required bool word}) async {
+    final now = DateTime.now();
+    final bytes = word ? createBlankDocx(now) : createBlankXlsx(now);
+    final ext = word ? 'docx' : 'xlsx';
+    final name = word
+        ? 'سند Word ${DualDate.jalaliShort(now)}.docx'
+        : 'برگه ${DualDate.jalaliShort(now)}.xlsx';
+    final temp = File(
+      '${Directory.systemTemp.path}/myarchive_new_'
+      '${now.microsecondsSinceEpoch}.$ext',
+    );
+    await temp.writeAsBytes(bytes, flush: true);
+    try {
+      final added = await Services.files.addFile(
+        sourcePath: temp.path,
+        originalName: name,
+      );
+      return added.file;
+    } finally {
+      try {
+        await temp.delete();
+      } catch (_) {}
+    }
   }
 
   @override

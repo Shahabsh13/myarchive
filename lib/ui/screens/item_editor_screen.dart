@@ -2279,7 +2279,8 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
       fontSize: 15.5,
       height: 1.9,
       color: AppTheme.ink,
-      fontFamilyFallback: ['Vazirmatn', 'Tahoma'],
+      fontFamily: 'Vazirmatn',
+      fontFamilyFallback: ['Tahoma'],
     );
     const paragraph = DefaultTextBlockStyle(
       textStyle,

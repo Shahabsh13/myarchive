@@ -175,6 +175,15 @@ class _LibraryScreenState extends State<LibraryScreen> {
     _load(reset: true);
   }
 
+  /// جابه‌جایی فیلتر فرمت با کشیدن به چپ و راست.
+  void _swipeFilter(int delta) {
+    if (_selecting) return;
+    final keys = _filters.keys.toList();
+    final next = keys.indexOf(_filter) + delta;
+    if (next < 0 || next >= keys.length) return;
+    _selectFilter(keys[next]);
+  }
+
   // ---------------------------------------------------------------------------
   // انتخاب چندتایی
 
@@ -375,127 +384,140 @@ class _LibraryScreenState extends State<LibraryScreen> {
         if (!didPop && _selecting) _exitSelection();
       },
       child: SafeArea(
-        child: RefreshIndicator(
-          onRefresh: () => _load(reset: true),
-          child: CustomScrollView(
-            controller: _scroll,
-            slivers: [
-              SliverToBoxAdapter(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 18, 12, 8),
-                  child: Row(
-                    children: [
-                      Text(
-                        'کتابخانه',
-                        style: Theme.of(context).textTheme.headlineSmall,
-                      ),
-                      const Spacer(),
-                      _projectFilterButton(context),
-                      IconButton(
-                        tooltip: 'افزودن فایل',
-                        onPressed: _importFile,
-                        icon: const Icon(Icons.upload_file_outlined),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              if (_selecting)
-                SliverToBoxAdapter(child: _selectionBar(context))
-              else
+        child: GestureDetector(
+          behavior: HitTestBehavior.translucent,
+          onHorizontalDragEnd: (details) {
+            final velocity = details.primaryVelocity ?? 0;
+            // کشیدن به چپ: فیلتر بعدی؛ کشیدن به راست: فیلتر قبلی.
+            if (velocity < -120) {
+              _swipeFilter(1);
+            } else if (velocity > 120) {
+              _swipeFilter(-1);
+            }
+          },
+          child: RefreshIndicator(
+            onRefresh: () => _load(reset: true),
+            child: CustomScrollView(
+              controller: _scroll,
+              slivers: [
                 SliverToBoxAdapter(
-                  child: SizedBox(
-                    height: 46,
-                    child: ListView(
-                      scrollDirection: Axis.horizontal,
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 18, 12, 8),
+                    child: Row(
                       children: [
-                        for (final entry in _filters.entries)
-                          Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 3),
-                            child: ChoiceChip(
-                              label: Text(entry.key),
-                              selected: _filter == entry.key,
-                              onSelected: (_) => _selectFilter(entry.key),
-                            ),
-                          ),
+                        Text(
+                          'کتابخانه',
+                          style: Theme.of(context).textTheme.headlineSmall,
+                        ),
+                        const Spacer(),
+                        _projectFilterButton(context),
+                        IconButton(
+                          tooltip: 'افزودن فایل',
+                          onPressed: _importFile,
+                          icon: const Icon(Icons.upload_file_outlined),
+                        ),
                       ],
                     ),
                   ),
                 ),
-              if (_loading)
-                const SliverToBoxAdapter(
-                  child: Padding(
-                    padding: EdgeInsets.all(28),
-                    child: Center(child: CircularProgressIndicator()),
-                  ),
-                )
-              else if (_group == 'links' && _links.isEmpty)
-                const SliverToBoxAdapter(
-                  child: Padding(
-                    padding: EdgeInsets.only(top: 28),
-                    child: EmptyHint(
-                      icon: Icons.link_off,
-                      text:
-                          'لینکی در یادداشت‌ها نیست. با دکمهٔ «لینک» داخل هر سند، لینک اضافه کنید.',
-                    ),
-                  ),
-                )
-              else if (_group == 'links')
-                SliverList(
-                  delegate: SliverChildBuilderDelegate(
-                    (context, index) => _linkTile(context, _links[index]),
-                    childCount: _links.length,
-                  ),
-                )
-              else if (_files.isEmpty)
-                SliverToBoxAdapter(
-                  child: Padding(
-                    padding: const EdgeInsets.only(top: 28),
-                    child: EmptyHint(
-                      icon: Icons.folder_copy_outlined,
-                      text: _projectKey == null
-                          ? 'فایلی در این نوع نیست. با آیکن بالا فایل اضافه کنید یا از Share Sheet گوشی استفاده کنید.'
-                          : 'در دستهٔ «$_projectLabel» فایلی از این نوع نیست. با لمس طولانی روی فایل‌ها، آن‌ها را به این دسته منتقل کنید.',
-                    ),
-                  ),
-                )
-              else
-                SliverList(
-                  delegate: SliverChildBuilderDelegate(
-                    (context, index) => _fileTile(context, _files[index]),
-                    childCount: _files.length,
-                  ),
-                ),
-              if (_loadingMore)
-                const SliverToBoxAdapter(
-                  child: Padding(
-                    padding: EdgeInsets.all(16),
-                    child: Center(
-                      child: SizedBox(
-                        width: 20,
-                        height: 20,
-                        child: CircularProgressIndicator(strokeWidth: 2),
+                if (_selecting)
+                  SliverToBoxAdapter(child: _selectionBar(context))
+                else
+                  SliverToBoxAdapter(
+                    child: SizedBox(
+                      height: 46,
+                      child: ListView(
+                        scrollDirection: Axis.horizontal,
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        children: [
+                          for (final entry in _filters.entries)
+                            Padding(
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 3),
+                              child: ChoiceChip(
+                                label: Text(entry.key),
+                                selected: _filter == entry.key,
+                                onSelected: (_) => _selectFilter(entry.key),
+                              ),
+                            ),
+                        ],
                       ),
                     ),
                   ),
-                ),
-              if (!_loading &&
-                  !_hasMore &&
-                  (_group == 'links' ? _links.isNotEmpty : _files.isNotEmpty))
-                SliverToBoxAdapter(
-                  child: Padding(
-                    padding: const EdgeInsets.only(top: 12),
-                    child: Center(
-                      child: Text(
-                        'پایان فهرست',
-                        style: Theme.of(context).textTheme.bodySmall,
+                if (_loading)
+                  const SliverToBoxAdapter(
+                    child: Padding(
+                      padding: EdgeInsets.all(28),
+                      child: Center(child: CircularProgressIndicator()),
+                    ),
+                  )
+                else if (_group == 'links' && _links.isEmpty)
+                  const SliverToBoxAdapter(
+                    child: Padding(
+                      padding: EdgeInsets.only(top: 28),
+                      child: EmptyHint(
+                        icon: Icons.link_off,
+                        text:
+                            'لینکی در یادداشت‌ها نیست. با دکمهٔ «لینک» داخل هر سند، لینک اضافه کنید.',
+                      ),
+                    ),
+                  )
+                else if (_group == 'links')
+                  SliverList(
+                    delegate: SliverChildBuilderDelegate(
+                      (context, index) => _linkTile(context, _links[index]),
+                      childCount: _links.length,
+                    ),
+                  )
+                else if (_files.isEmpty)
+                  SliverToBoxAdapter(
+                    child: Padding(
+                      padding: const EdgeInsets.only(top: 28),
+                      child: EmptyHint(
+                        icon: Icons.folder_copy_outlined,
+                        text: _projectKey == null
+                            ? 'فایلی در این نوع نیست. با آیکن بالا فایل اضافه کنید یا از Share Sheet گوشی استفاده کنید.'
+                            : 'در دستهٔ «$_projectLabel» فایلی از این نوع نیست. با لمس طولانی روی فایل‌ها، آن‌ها را به این دسته منتقل کنید.',
+                      ),
+                    ),
+                  )
+                else
+                  SliverList(
+                    delegate: SliverChildBuilderDelegate(
+                      (context, index) => _fileTile(context, _files[index]),
+                      childCount: _files.length,
+                    ),
+                  ),
+                if (_loadingMore)
+                  const SliverToBoxAdapter(
+                    child: Padding(
+                      padding: EdgeInsets.all(16),
+                      child: Center(
+                        child: SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
                       ),
                     ),
                   ),
-                ),
-              const SliverToBoxAdapter(child: SizedBox(height: 100)),
-            ],
+                if (!_loading &&
+                    !_hasMore &&
+                    (_group == 'links' ? _links.isNotEmpty : _files.isNotEmpty))
+                  SliverToBoxAdapter(
+                    child: Padding(
+                      padding: const EdgeInsets.only(top: 12),
+                      child: Center(
+                        child: Text(
+                          'پایان فهرست',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ),
+                    ),
+                  ),
+                const SliverToBoxAdapter(child: SizedBox(height: 100)),
+              ],
+            ),
           ),
         ),
       ),

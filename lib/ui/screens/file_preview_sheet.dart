@@ -143,14 +143,23 @@ class FilePreviewSheet extends StatefulWidget {
     BuildContext context,
     FileRecord record, {
     String? highlight,
+    bool startEditing = false,
   }) {
-    // اکسل، Word و PDF تمام‌صفحه و فقط‌خواندنی باز می‌شوند.
+    // اکسل، Word و PDF تمام‌صفحه باز می‌شوند.
     final group = extGroupOf(record.ext);
     Widget? page;
     if (group == 'excel') {
-      page = XlsxPreviewPage(record: record, highlight: highlight);
+      page = XlsxPreviewPage(
+        record: record,
+        highlight: highlight,
+        startEditing: startEditing,
+      );
     } else if (group == 'word') {
-      page = WordPreviewPage(record: record, highlight: highlight);
+      page = WordPreviewPage(
+        record: record,
+        highlight: highlight,
+        startEditing: startEditing,
+      );
     } else if (group == 'pdf') {
       page = PdfPreviewPage(record: record, highlight: highlight);
     }

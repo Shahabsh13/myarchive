@@ -67,6 +67,7 @@ class Occasions {
     '9-1': 'آغاز ماه رمضان',
     '9-21': 'شهادت امام علی',
     '10-1': 'عید فطر',
+    '10-2': 'عید فطر',
     '12-10': 'عید قربان',
     '12-18': 'عید غدیر',
   };
@@ -110,14 +111,16 @@ class Occasions {
     final result = <OccasionItem>[];
     final j = DualDate.jalali(date);
     final solarName = solar['${j.month}-${j.day}'];
-    if (solarName != null) result.add(OccasionItem(solarName, OccasionKind.solar));
+    if (solarName != null)
+      result.add(OccasionItem(solarName, OccasionKind.solar));
     final gregName = gregorian['${date.month}-${date.day}'];
     if (gregName != null) {
       result.add(OccasionItem(gregName, OccasionKind.gregorian));
     }
     final h = toHijri(date);
     final hijriName = hijri['${h.$2}-${h.$3}'];
-    if (hijriName != null) result.add(OccasionItem(hijriName, OccasionKind.hijri));
+    if (hijriName != null)
+      result.add(OccasionItem(hijriName, OccasionKind.hijri));
     return result;
   }
 
@@ -130,8 +133,47 @@ class Occasions {
   /// جمعه در ایران تعطیل است.
   static bool isWeekend(DateTime date) => date.weekday == DateTime.friday;
 
-  static bool isHoliday(DateTime date) =>
-      isWeekend(date) || solar.containsKey(_solarKey(date));
+  /// روزهای تعطیل رسمی شمسی (غیر از جمعه‌ها).
+  static const Set<String> _solarHolidays = {
+    '1-1',
+    '1-2',
+    '1-3',
+    '1-4',
+    '1-12',
+    '1-13',
+    '3-14',
+    '3-15',
+    '11-22',
+    '12-29',
+  };
+
+  /// روزهای تعطیل رسمی قمری (غیر از جمعه‌ها).
+  static const Set<String> _hijriHolidays = {
+    '1-9',
+    '1-10',
+    '2-20',
+    '2-28',
+    '2-30',
+    '3-8',
+    '3-17',
+    '6-3',
+    '7-13',
+    '7-27',
+    '8-15',
+    '9-21',
+    '10-1',
+    '10-2',
+    '12-10',
+    '12-18',
+  };
+
+  /// تعطیل رسمی ایران: جمعه‌ها و تعطیل‌های شمسی و قمری.
+  static bool isHoliday(DateTime date) {
+    if (isWeekend(date)) return true;
+    if (_solarHolidays.contains(_solarKey(date))) return true;
+    final h = toHijri(date);
+    return _hijriHolidays.contains('${h.$2}-${h.$3}');
+  }
 
   static String _solarKey(DateTime date) {
     final j = DualDate.jalali(date);
