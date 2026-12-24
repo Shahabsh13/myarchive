@@ -170,6 +170,12 @@ class Occasions {
   /// تعطیل رسمی ایران: جمعه‌ها و تعطیل‌های شمسی و قمری.
   static bool isHoliday(DateTime date) {
     if (isWeekend(date)) return true;
+    return isOccasionHoliday(date);
+  }
+
+  /// تعطیل رسمی که به یک مناسبت (شمسی یا قمری) گره خورده است؛ جمعه‌ها را
+  /// شامل نمی‌شود. برای نوشتن «(تعطیل)» کنار مناسبت به کار می‌رود.
+  static bool isOccasionHoliday(DateTime date) {
     if (_solarHolidays.contains(_solarKey(date))) return true;
     final h = toHijri(date);
     return _hijriHolidays.contains('${h.$2}-${h.$3}');

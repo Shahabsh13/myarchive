@@ -171,18 +171,6 @@ class _CalendarSheetState extends State<CalendarSheet> {
                         'کارهای ${DualDate.jalaliShort(_selected)}',
                         style: Theme.of(context).textTheme.titleMedium,
                       ),
-                      if (Occasions.isHoliday(_selected))
-                        const Padding(
-                          padding: EdgeInsets.only(top: 2),
-                          child: Text(
-                            '(تعطیل)',
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w700,
-                              color: Color(0xFFC0392B),
-                            ),
-                          ),
-                        ),
                       const SizedBox(height: 2),
                       Text(
                         DualDate.gregorianShort(_selected),
@@ -190,7 +178,10 @@ class _CalendarSheetState extends State<CalendarSheet> {
                       ),
                       for (final occasion in Occasions.allOn(_selected)) ...[
                         const SizedBox(height: 6),
-                        _occasionChip(occasion),
+                        _occasionChip(
+                          occasion,
+                          holiday: Occasions.isOccasionHoliday(_selected),
+                        ),
                       ],
                     ],
                   ),
@@ -205,7 +196,7 @@ class _CalendarSheetState extends State<CalendarSheet> {
   }
 
   /// برچسب کوچک مناسبت، با رنگ جدا برای شمسی، میلادی و قمری.
-  Widget _occasionChip(OccasionItem occasion) {
+  Widget _occasionChip(OccasionItem occasion, {bool holiday = false}) {
     final (bg, fg) = switch (occasion.kind) {
       OccasionKind.solar => (const Color(0xFFFBEAE7), const Color(0xFFC0392B)),
       OccasionKind.gregorian => (
@@ -220,13 +211,27 @@ class _CalendarSheetState extends State<CalendarSheet> {
         color: bg,
         borderRadius: BorderRadius.circular(8),
       ),
-      child: Text(
-        occasion.name,
-        style: TextStyle(
-          fontSize: 12,
-          color: fg,
-          fontWeight: FontWeight.w600,
-        ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            occasion.name,
+            style: TextStyle(
+              fontSize: 12,
+              color: fg,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          if (holiday)
+            const Text(
+              ' (تعطیل)',
+              style: TextStyle(
+                fontSize: 11.5,
+                color: Color(0xFFC0392B),
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+        ],
       ),
     );
   }
@@ -293,25 +298,14 @@ class _CalendarSheetState extends State<CalendarSheet> {
                   ),
                 ),
                 const SizedBox(height: 2),
-                if (holiday)
-                  const Text(
-                    '(تعطیل)',
-                    style: TextStyle(
-                      fontSize: 7.5,
-                      height: 1.2,
-                      fontWeight: FontWeight.w700,
-                      color: Color(0xFFC0392B),
-                    ),
-                  )
-                else
-                  Container(
-                    width: 4,
-                    height: 4,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: _dotColor(date) ?? Colors.transparent,
-                    ),
+                Container(
+                  width: 4,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: _dotColor(date) ?? Colors.transparent,
                   ),
+                ),
               ],
             ),
           ),

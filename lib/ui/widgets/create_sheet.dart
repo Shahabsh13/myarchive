@@ -1,12 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import '../../core/theme.dart';
+import 'office_ribbon.dart';
 
 /// نوع چیزی که کاربر می‌خواهد بسازد.
 enum CreateKind { excel, word, note }
 
-/// پنجرهٔ «فایل تازه»: سه برگهٔ اکسل، ورد و سند.
+/// پنجرهٔ «فایل تازه» به سبک صفحهٔ New در Office: اکسل، ورد و یادداشت.
 ///
 /// با لمس هر برگ، همان نوع ساخته می‌شود (بدون دکمهٔ اضافه).
 Future<CreateKind?> showCreateSheet(BuildContext context) {
@@ -25,182 +25,191 @@ class _CreateSheet extends StatelessWidget {
   Widget build(BuildContext context) {
     final bottomInset = MediaQuery.paddingOf(context).bottom;
     return Container(
-      padding: EdgeInsets.fromLTRB(16, 10, 16, 16 + bottomInset),
+      padding: EdgeInsets.fromLTRB(14, 8, 14, 14 + bottomInset),
       decoration: const BoxDecoration(
-        color: Color(0xFFFDFDFB),
-        borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
+        color: Colors.white,
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
         boxShadow: [
           BoxShadow(
             color: Color(0x26000000),
-            blurRadius: 24,
-            offset: Offset(0, -6),
+            blurRadius: 20,
+            offset: Offset(0, -4),
           ),
         ],
       ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 44,
-            height: 5,
-            decoration: BoxDecoration(
-              color: const Color(0xFFE3E0D8),
-              borderRadius: BorderRadius.circular(3),
+      child: Directionality(
+        textDirection: TextDirection.ltr,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Center(
+              child: Container(
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: const Color(0xFFC8C6C4),
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
             ),
-          ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              const Expanded(
-                child: Text(
-                  'چه چیزی بسازیم؟',
-                  style: TextStyle(
-                    fontSize: 15.5,
-                    fontWeight: FontWeight.w800,
-                    color: AppTheme.ink,
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                const Expanded(
+                  child: Text(
+                    'New',
+                    style: TextStyle(
+                      fontSize: 20,
+                      fontWeight: FontWeight.w700,
+                      color: OfficeStyle.ink,
+                    ),
                   ),
                 ),
-              ),
-              GestureDetector(
-                onTap: () => Navigator.pop(context),
-                child: Container(
-                  width: 30,
-                  height: 30,
-                  decoration: const BoxDecoration(
-                    color: Color(0xFFF1F0EB),
-                    shape: BoxShape.circle,
-                  ),
-                  child: const Icon(
-                    Icons.close,
-                    size: 16,
-                    color: Color(0xFF6B776F),
+                InkWell(
+                  borderRadius: BorderRadius.circular(4),
+                  onTap: () => Navigator.pop(context),
+                  child: const Padding(
+                    padding: EdgeInsets.all(6),
+                    child: Icon(Icons.close, size: 20, color: OfficeStyle.ink),
                   ),
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          const Row(
-            children: [
-              Expanded(
-                child: _CreateTab(
-                  kind: CreateKind.excel,
-                  label: 'اکسل',
-                  hint: 'برگهٔ Excel',
-                  icon: Icons.table_chart_outlined,
-                  color: Color(0xFF217346),
-                  tint: Color(0xFFE6F2EC),
+              ],
+            ),
+            const SizedBox(height: 10),
+            const Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: _CreateTile(
+                    kind: CreateKind.excel,
+                    leading: Text(
+                      'X',
+                      style: TextStyle(
+                        fontSize: 26,
+                        fontWeight: FontWeight.w800,
+                        color: Colors.white,
+                        height: 1,
+                      ),
+                    ),
+                    color: OfficeStyle.excel,
+                    title: 'Excel Workbook',
+                    subtitle: 'Blank workbook',
+                  ),
                 ),
-              ),
-              SizedBox(width: 10),
-              Expanded(
-                child: _CreateTab(
-                  kind: CreateKind.word,
-                  label: 'ورد',
-                  hint: 'سند Word',
-                  icon: Icons.article_outlined,
-                  color: Color(0xFF2B579A),
-                  tint: Color(0xFFE8F0FB),
+                SizedBox(width: 10),
+                Expanded(
+                  child: _CreateTile(
+                    kind: CreateKind.word,
+                    leading: Text(
+                      'W',
+                      style: TextStyle(
+                        fontSize: 26,
+                        fontWeight: FontWeight.w800,
+                        color: Colors.white,
+                        height: 1,
+                      ),
+                    ),
+                    color: OfficeStyle.word,
+                    title: 'Word Document',
+                    subtitle: 'Blank document',
+                  ),
                 ),
-              ),
-              SizedBox(width: 10),
-              Expanded(
-                child: _CreateTab(
-                  kind: CreateKind.note,
-                  label: 'سند',
-                  hint: 'یادداشت متنی',
-                  icon: Icons.edit_note_rounded,
-                  color: Color(0xFFB8892B),
-                  tint: Color(0xFFFBF2DE),
+                SizedBox(width: 10),
+                Expanded(
+                  child: _CreateTile(
+                    kind: CreateKind.note,
+                    leading: Icon(
+                      Icons.edit_note_rounded,
+                      size: 28,
+                      color: Colors.white,
+                    ),
+                    color: Color(0xFFB8892B),
+                    title: 'یادداشت',
+                    subtitle: 'سند متنی',
+                  ),
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          const Text(
-            'روی هر برگ بزن؛ فایل همان‌جا ساخته و باز می‌شود.',
-            style: TextStyle(fontSize: 11, color: Color(0xFF8A938D)),
-          ),
-        ],
+              ],
+            ),
+            const SizedBox(height: 12),
+            const Text(
+              'روی هر برگ بزن؛ فایل همان‌جا ساخته و باز می‌شود.',
+              textDirection: TextDirection.rtl,
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 11, color: OfficeStyle.soft),
+            ),
+          ],
+        ),
       ),
     );
   }
 }
 
 /// یک برگ از پنجره؛ خودش دکمه است و با لمس ساخته می‌شود.
-class _CreateTab extends StatelessWidget {
-  const _CreateTab({
+class _CreateTile extends StatelessWidget {
+  const _CreateTile({
     required this.kind,
-    required this.label,
-    required this.hint,
-    required this.icon,
+    required this.leading,
     required this.color,
-    required this.tint,
+    required this.title,
+    required this.subtitle,
   });
 
   final CreateKind kind;
-  final String label;
-  final String hint;
-  final IconData icon;
+  final Widget leading;
   final Color color;
-  final Color tint;
+  final String title;
+  final String subtitle;
 
   @override
   Widget build(BuildContext context) {
     return Material(
-      color: Colors.transparent,
+      color: Colors.white,
+      borderRadius: BorderRadius.circular(8),
       child: InkWell(
-        borderRadius: BorderRadius.circular(20),
+        borderRadius: BorderRadius.circular(8),
         onTap: () {
           HapticFeedback.selectionClick();
           Navigator.pop(context, kind);
         },
-        child: Ink(
-          padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 6),
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 6),
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(20),
-            border: Border.all(color: color.withValues(alpha: 0.22)),
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [tint, Colors.white],
-            ),
-            boxShadow: const [
-              BoxShadow(
-                color: Color(0x12000000),
-                blurRadius: 10,
-                offset: Offset(0, 4),
-              ),
-            ],
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: OfficeStyle.line),
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               Container(
-                width: 42,
-                height: 42,
+                width: 48,
+                height: 48,
+                alignment: Alignment.center,
                 decoration: BoxDecoration(
-                  color: color.withValues(alpha: 0.13),
-                  shape: BoxShape.circle,
+                  color: color,
+                  borderRadius: BorderRadius.circular(6),
                 ),
-                child: Icon(icon, size: 22, color: color),
+                child: leading,
               ),
               const SizedBox(height: 8),
               Text(
-                label,
-                style: TextStyle(
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w800,
-                  color: color,
+                title,
+                textAlign: TextAlign.center,
+                maxLines: 2,
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: OfficeStyle.ink,
                 ),
               ),
               const SizedBox(height: 2),
               Text(
-                hint,
-                style: const TextStyle(
-                  fontSize: 10,
-                  color: Color(0xFF7B867F),
-                ),
+                subtitle,
+                textDirection: TextDirection.rtl,
+                textAlign: TextAlign.center,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 10, color: OfficeStyle.soft),
               ),
             ],
           ),

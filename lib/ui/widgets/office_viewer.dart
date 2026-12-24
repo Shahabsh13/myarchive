@@ -14,6 +14,7 @@ import '../../services/docx_reader.dart';
 import '../../services/xlsx_reader.dart';
 import '../../services/xlsx_writer.dart';
 import 'file_actions.dart';
+import 'office_ribbon.dart';
 
 const Color _excelGreen = Color(0xFF217346);
 const Color _gridLine = Color(0xFFD8DEE3);
@@ -1084,277 +1085,224 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     }
   }
 
-  Widget _xTool({
-    required IconData icon,
-    required String label,
-    required VoidCallback onPressed,
-    bool active = false,
-  }) {
-    return Padding(
-      padding: const EdgeInsetsDirectional.only(end: 6),
-      child: OutlinedButton.icon(
-        onPressed: _busy ? null : onPressed,
-        icon: Icon(icon, size: 15),
-        label: Text(label, style: const TextStyle(fontSize: 11.5)),
-        style: OutlinedButton.styleFrom(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-          minimumSize: const Size(0, 32),
-          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-          side: BorderSide(
-            color: active ? AppTheme.primary : const Color(0xFFDDE3DE),
-          ),
-          backgroundColor: active ? const Color(0xFFE6F2EC) : null,
-          foregroundColor: const Color(0xFF31453B),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(9),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _xIcon({
-    required IconData icon,
-    required String tooltip,
-    required VoidCallback? onPressed,
-  }) {
-    return Padding(
-      padding: const EdgeInsetsDirectional.only(end: 4),
-      child: Tooltip(
-        message: tooltip,
-        child: InkWell(
-          onTap: onPressed,
-          borderRadius: BorderRadius.circular(9),
-          child: Container(
-            width: 32,
-            height: 32,
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: const Color(0xFFF3F6F4),
-              borderRadius: BorderRadius.circular(9),
-            ),
-            child: Icon(icon, size: 17, color: const Color(0xFF44544B)),
-          ),
-        ),
-      ),
-    );
-  }
-
+  /// نوار ابزار به سبک Microsoft Excel با سربرگ‌های انگلیسی.
   Widget _buildRibbon() {
-    const tabs = [
-      'خانه',
-      'درج',
-      'چیدمان صفحه',
-      'فرمول‌ها',
-      'بازبینی',
-      'نمایش',
-    ];
-    return Container(
-      margin: const EdgeInsets.only(bottom: 6),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: const Color(0xFFE8E6DF)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-            child: Row(
-              children: [
-                for (var i = 0; i < tabs.length; i++)
-                  GestureDetector(
-                    onTap: () => setState(() => _tab = i),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 6,
-                      ),
-                      margin: const EdgeInsets.symmetric(horizontal: 2),
-                      decoration: BoxDecoration(
-                        color:
-                            _tab == i ? AppTheme.goldSoft : Colors.transparent,
-                        borderRadius: BorderRadius.circular(9),
-                      ),
-                      child: Text(
-                        tabs[i],
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                          color: _tab == i
-                              ? const Color(0xFF4A3714)
-                              : const Color(0xFF5D6B63),
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          Container(
-            color: const Color(0xFFF7F8F6),
-            alignment: AlignmentDirectional.centerStart,
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              child: Row(children: _ribbonTools()),
-            ),
-          ),
-        ],
-      ),
+    const tabs = ['HOME', 'INSERT', 'PAGE LAYOUT', 'FORMULAS', 'VIEW'];
+    return OfficeRibbon(
+      accent: OfficeStyle.excel,
+      tabs: tabs,
+      selected: _tab,
+      onSelect: (i) => setState(() => _tab = i),
+      groups: _ribbonTools(),
     );
   }
 
-  List<Widget> _ribbonTools() {
+  List<OfficeGroup> _ribbonTools() {
+    final off = _busy;
     switch (_tab) {
       case 0:
         return [
-          _xTool(
-            icon: Icons.palette_outlined,
-            label: 'قالب خانه',
-            onPressed: _openStyleDialog,
+          OfficeGroup(
+            caption: 'Styles',
+            children: [
+              OfficeBigButton(
+                icon: Icons.palette_outlined,
+                label: 'Cell Styles',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : _openStyleDialog,
+              ),
+            ],
           ),
-          _xTool(
-            icon: Icons.backspace_outlined,
-            label: 'پاک کردن خانه',
-            onPressed: _clearSelectedCell,
+          OfficeGroup(
+            caption: 'Alignment',
+            children: [
+              OfficeBigButton(
+                icon: Icons.merge_type,
+                label: 'Merge & Center',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : _openMergeDialog,
+              ),
+            ],
           ),
-          _xTool(
-            icon: Icons.add,
-            label: 'درج ردیف',
-            onPressed: () => _runSheetOp(
-              (args) => compute(insertXlsxRow, args),
-              {'row': _row},
-              'ردیف درج شد',
-            ),
+          OfficeGroup(
+            caption: 'Cells',
+            children: [
+              OfficeBigButton(
+                icon: Icons.add,
+                label: 'Insert Row',
+                accent: OfficeStyle.excel,
+                onPressed: off
+                    ? null
+                    : () => _runSheetOp(
+                        (args) => compute(insertXlsxRow, args),
+                        {'row': _row},
+                        'ردیف درج شد',
+                      ),
+              ),
+              OfficeBigButton(
+                icon: Icons.delete_outline,
+                label: 'Delete Row',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : _deleteSelectedRow,
+              ),
+              OfficeBigButton(
+                icon: Icons.add_box_outlined,
+                label: 'Insert Column',
+                accent: OfficeStyle.excel,
+                onPressed: off
+                    ? null
+                    : () => _runSheetOp(
+                        (args) => compute(insertXlsxColumn, args),
+                        {'column': _column},
+                        'ستون درج شد',
+                      ),
+              ),
+              OfficeBigButton(
+                icon: Icons.delete_sweep_outlined,
+                label: 'Delete Column',
+                accent: OfficeStyle.excel,
+                onPressed: off
+                    ? null
+                    : () => _runSheetOp(
+                        (args) => compute(deleteXlsxColumn, args),
+                        {'column': _column},
+                        'ستون حذف شد',
+                      ),
+              ),
+              OfficeBigButton(
+                icon: Icons.swap_horiz,
+                label: 'Column Width',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : _changeColumnWidth,
+              ),
+              OfficeBigButton(
+                icon: Icons.height,
+                label: 'Row Height',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : _changeRowHeight,
+              ),
+            ],
           ),
-          _xTool(
-            icon: Icons.delete_outline,
-            label: 'حذف ردیف',
-            onPressed: _deleteSelectedRow,
-          ),
-          _xTool(
-            icon: Icons.view_column_outlined,
-            label: 'درج ستون',
-            onPressed: () => _runSheetOp(
-              (args) => compute(insertXlsxColumn, args),
-              {'column': _column},
-              'ستون درج شد',
-            ),
-          ),
-          _xTool(
-            icon: Icons.delete_sweep_outlined,
-            label: 'حذف ستون',
-            onPressed: () => _runSheetOp(
-              (args) => compute(deleteXlsxColumn, args),
-              {'column': _column},
-              'ستون حذف شد',
-            ),
-          ),
-          _xTool(
-            icon: Icons.swap_horiz,
-            label: 'پهنای ستون',
-            onPressed: _changeColumnWidth,
-          ),
-          _xTool(
-            icon: Icons.height,
-            label: 'ارتفاع ردیف',
-            onPressed: _changeRowHeight,
+          OfficeGroup(
+            caption: 'Editing',
+            children: [
+              OfficeBigButton(
+                icon: Icons.backspace_outlined,
+                label: 'Clear',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : _clearSelectedCell,
+              ),
+              OfficeBigButton(
+                icon: Icons.find_replace,
+                label: 'Replace',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : _openReplaceDialog,
+              ),
+            ],
           ),
         ];
       case 1:
         return [
-          _xTool(
-            icon: Icons.add_box_outlined,
-            label: 'برگهٔ تازه',
-            onPressed: _openAddSheetDialog,
-          ),
-          _xTool(
-            icon: Icons.functions,
-            label: 'جمع خودکار',
-            onPressed: _openAutoSumDialog,
+          OfficeGroup(
+            caption: 'Sheets',
+            children: [
+              OfficeBigButton(
+                icon: Icons.add_box_outlined,
+                label: 'New Sheet',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : _openAddSheetDialog,
+              ),
+            ],
           ),
         ];
       case 2:
         return [
-          _xTool(
-            icon: Icons.merge_type,
-            label: 'ادغام خانه‌ها',
-            onPressed: _openMergeDialog,
-          ),
-          _xTool(
-            icon: Icons.push_pin_outlined,
-            label: 'ثابت کردن سرستون',
-            active: _frozen,
-            onPressed: () => _setSheetView(freezeTop: !_frozen),
-          ),
-          _xTool(
-            icon: Icons.format_textdirection_r_to_l,
-            label: 'راست‌چین برگه',
-            active: _rtl,
-            onPressed: () => _setSheetView(rtl: !_rtl),
+          OfficeGroup(
+            caption: 'Right-to-Left',
+            children: [
+              OfficeBigButton(
+                icon: Icons.format_textdirection_r_to_l,
+                label: 'Sheet Right-to-Left',
+                accent: OfficeStyle.excel,
+                active: _rtl,
+                onPressed: off ? null : () => _setSheetView(rtl: !_rtl),
+              ),
+            ],
           ),
         ];
       case 3:
         return [
-          _xTool(
-            icon: Icons.functions,
-            label: 'جمع خودکار (SUM)',
-            onPressed: _openAutoSumDialog,
-          ),
-          const Padding(
-            padding: EdgeInsets.symmetric(horizontal: 4),
-            child: Text(
-              'فرمول را می‌توانید در ویرایش خانه هم بنویسید، مثل =SUM(A1:A5)',
-              style: TextStyle(fontSize: 11, color: Color(0xFF5D6B63)),
-            ),
-          ),
-        ];
-      case 4:
-        return [
-          _xTool(
-            icon: Icons.find_replace,
-            label: 'جستجو و جایگزینی',
-            onPressed: _openReplaceDialog,
+          OfficeGroup(
+            caption: 'Function Library',
+            children: [
+              OfficeBigButton(
+                icon: Icons.functions,
+                label: 'AutoSum',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : _openAutoSumDialog,
+              ),
+            ],
           ),
         ];
       default:
         return [
-          _xIcon(
-            icon: Icons.zoom_out,
-            tooltip: 'کوچک‌تر',
-            onPressed: _zoom <= 0.7
-                ? null
-                : () => setState(() => _zoom =
-                    (_zoom - 0.1).clamp(0.7, 1.6).toDouble()),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 6),
-            child: Text(
-              '${(_zoom * 100).round()}٪',
-              style: const TextStyle(
-                fontSize: 11.5,
-                fontWeight: FontWeight.w700,
-                color: Color(0xFF44544B),
+          OfficeGroup(
+            caption: 'Window',
+            children: [
+              OfficeBigButton(
+                icon: Icons.push_pin_outlined,
+                label: 'Freeze Top Row',
+                accent: OfficeStyle.excel,
+                active: _frozen,
+                onPressed: off ? null : () => _setSheetView(freezeTop: !_frozen),
               ),
-            ),
+            ],
           ),
-          _xIcon(
-            icon: Icons.zoom_in,
-            tooltip: 'بزرگ‌تر',
-            onPressed: _zoom >= 1.6
-                ? null
-                : () => setState(() => _zoom =
-                    (_zoom + 0.1).clamp(0.7, 1.6).toDouble()),
+          OfficeGroup(
+            caption: 'Show',
+            children: [
+              OfficeBigButton(
+                icon: Icons.grid_on,
+                label: 'Gridlines',
+                accent: OfficeStyle.excel,
+                active: _showGrid,
+                onPressed: off ? null : () => setState(() => _showGrid = !_showGrid),
+              ),
+            ],
           ),
-          const SizedBox(width: 8),
-          _xTool(
-            icon: Icons.grid_on,
-            label: _showGrid ? 'خطوط شبکه: روشن' : 'خطوط شبکه: خاموش',
-            active: _showGrid,
-            onPressed: () => setState(() => _showGrid = !_showGrid),
+          OfficeGroup(
+            caption: 'Zoom',
+            children: [
+              OfficeBigButton(
+                icon: Icons.zoom_out,
+                label: 'Zoom Out',
+                accent: OfficeStyle.excel,
+                onPressed: _zoom <= 0.7
+                    ? null
+                    : () => setState(() => _zoom =
+                        (_zoom - 0.1).clamp(0.7, 1.6).toDouble()),
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 2),
+                child: Text(
+                  '${(_zoom * 100).round()}%',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: OfficeStyle.ink,
+                  ),
+                ),
+              ),
+              OfficeBigButton(
+                icon: Icons.zoom_in,
+                label: 'Zoom In',
+                accent: OfficeStyle.excel,
+                onPressed: _zoom >= 1.6
+                    ? null
+                    : () => setState(() => _zoom =
+                        (_zoom + 0.1).clamp(0.7, 1.6).toDouble()),
+              ),
+            ],
           ),
         ];
     }
@@ -1556,6 +1504,8 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
+        backgroundColor: _editing ? OfficeStyle.excel : null,
+        foregroundColor: _editing ? Colors.white : null,
         title: Text(
           _record.originalName,
           style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
@@ -1574,7 +1524,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
               icon: const Icon(
                 Icons.check_circle,
                 size: 20,
-                color: AppTheme.primary,
+                color: Colors.white,
               ),
             ),
           IconButton(
@@ -1644,35 +1594,6 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                 ),
               ),
             ),
-            if (_editing)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: OutlinedButton.icon(
-                        onPressed: _clearSelectedCell,
-                        icon: const Icon(Icons.backspace_outlined, size: 16),
-                        label: const Text(
-                          'پاک کردن خانه',
-                          style: TextStyle(fontSize: 12),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: OutlinedButton.icon(
-                        onPressed: _deleteSelectedRow,
-                        icon: const Icon(Icons.delete_outline, size: 16),
-                        label: const Text(
-                          'حذف ردیف',
-                          style: TextStyle(fontSize: 12),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
           ],
         ),
       ),
@@ -2077,6 +1998,8 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
     final blocks = _blocks;
     return Scaffold(
       appBar: AppBar(
+        backgroundColor: _editing ? OfficeStyle.word : null,
+        foregroundColor: _editing ? Colors.white : null,
         title: Text(
           _record.originalName,
           style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
@@ -2095,7 +2018,7 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
               icon: const Icon(
                 Icons.check_circle,
                 size: 20,
-                color: AppTheme.primary,
+                color: Colors.white,
               ),
             ),
             IconButton(
@@ -2218,67 +2141,19 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
     );
   }
 
-  /// نوار سربرگ‌ها مثل Word: خانه، درج، چیدمان، بازبینی، نمایش.
+  /// نوار ابزار به سبک Microsoft Word با سربرگ‌های انگلیسی.
   Widget _buildRibbon(List<Map<String, dynamic>> blocks) {
-    const tabs = ['خانه', 'درج', 'چیدمان', 'بازبینی', 'نمایش'];
-    return Container(
-      decoration: const BoxDecoration(
-        color: Colors.white,
-        border: Border(bottom: BorderSide(color: Color(0xFFE8E6DF))),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-            child: Row(
-              children: [
-                for (var i = 0; i < tabs.length; i++)
-                  GestureDetector(
-                    onTap: () => setState(() => _tab = i),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 7,
-                      ),
-                      margin: const EdgeInsets.symmetric(horizontal: 2),
-                      decoration: BoxDecoration(
-                        color: _tab == i
-                            ? AppTheme.goldSoft
-                            : Colors.transparent,
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      child: Text(
-                        tabs[i],
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w700,
-                          color: _tab == i
-                              ? const Color(0xFF4A3714)
-                              : const Color(0xFF5D6B63),
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          Container(
-            color: const Color(0xFFF7F8F6),
-            alignment: AlignmentDirectional.centerStart,
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              child: Row(children: _ribbonTools(blocks)),
-            ),
-          ),
-        ],
-      ),
+    const tabs = ['HOME', 'INSERT', 'LAYOUT', 'REVIEW', 'VIEW'];
+    return OfficeRibbon(
+      accent: OfficeStyle.word,
+      tabs: tabs,
+      selected: _tab,
+      onSelect: (i) => setState(() => _tab = i),
+      groups: _ribbonTools(blocks),
     );
   }
 
-  List<Widget> _ribbonTools(List<Map<String, dynamic>> blocks) {
+  List<OfficeGroup> _ribbonTools(List<Map<String, dynamic>> blocks) {
     final block = _activeParagraph(blocks);
     switch (_tab) {
       case 0:
@@ -2288,19 +2163,25 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
       case 2:
         return _layoutTools();
       case 3:
-        return _reviewTools(blocks);
+        return _reviewTools();
       default:
         return _viewTools();
     }
   }
 
-  List<Widget> _homeTools(Map<String, dynamic>? block) {
+  List<OfficeGroup> _homeTools(Map<String, dynamic>? block) {
     if (block == null) {
       return [
-        _textTool(
-          icon: Icons.add,
-          label: 'افزودن بند',
-          onPressed: () => _addNewParagraph(-1),
+        OfficeGroup(
+          caption: 'Paragraph',
+          children: [
+            OfficeBigButton(
+              icon: Icons.add,
+              label: 'New Paragraph',
+              accent: OfficeStyle.word,
+              onPressed: () => _addNewParagraph(-1),
+            ),
+          ],
         ),
       ];
     }
@@ -2322,284 +2203,361 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
     const sizes = <int>[10, 11, 12, 13, 14, 16, 18, 22, 26];
     final currentSize =
         style['size'] is num ? (style['size'] as num).round() : null;
+    final alignIcon = switch (align) {
+      'center' => Icons.format_align_center,
+      'left' => Icons.format_align_left,
+      'both' => Icons.format_align_justify,
+      _ => Icons.format_align_right,
+    };
     return [
-      _toolButton(
-        icon: Icons.format_bold,
-        tooltip: 'بولد',
-        active: style['bold'] == true,
-        onPressed: () =>
-            _updateStyle(index, block, bold: style['bold'] != true),
-      ),
-      _toolButton(
-        icon: Icons.format_italic,
-        tooltip: 'ایتالیک',
-        active: style['italic'] == true,
-        onPressed: () =>
-            _updateStyle(index, block, italic: style['italic'] != true),
-      ),
-      _toolButton(
-        icon: Icons.format_underlined,
-        tooltip: 'زیرخط',
-        active: style['underline'] == true,
-        onPressed: () =>
-            _updateStyle(index, block, underline: style['underline'] != true),
-      ),
-      PopupMenuButton<String>(
-        tooltip: 'رنگ متن',
-        onSelected: (value) {
-          if (value.isEmpty) {
-            _updateStyle(index, block, clearColor: true);
-          } else {
-            _updateStyle(index, block, color: value);
-          }
-        },
-        itemBuilder: (menuContext) => [
-          const PopupMenuItem<String>(value: '', child: Text('رنگ پیش‌فرض')),
-          for (final hex in colors)
-            PopupMenuItem<String>(
-              value: hex,
-              child: Row(
+      OfficeGroup(
+        caption: 'Font',
+        children: [
+          OfficeLetterButton(
+            letter: 'B',
+            tooltip: 'Bold',
+            accent: OfficeStyle.word,
+            active: style['bold'] == true,
+            onPressed: () =>
+                _updateStyle(index, block, bold: style['bold'] != true),
+          ),
+          OfficeLetterButton(
+            letter: 'I',
+            tooltip: 'Italic',
+            accent: OfficeStyle.word,
+            italic: true,
+            active: style['italic'] == true,
+            onPressed: () =>
+                _updateStyle(index, block, italic: style['italic'] != true),
+          ),
+          OfficeLetterButton(
+            letter: 'U',
+            tooltip: 'Underline',
+            accent: OfficeStyle.word,
+            underline: true,
+            active: style['underline'] == true,
+            onPressed: () =>
+                _updateStyle(index, block, underline: style['underline'] != true),
+          ),
+          OfficeMenuButton<String>(
+            tooltip: 'Text Color',
+            face: OfficeButtonFace(
+              label: 'Text Color',
+              hasMenu: true,
+              active: style['color'] != null,
+              accent: OfficeStyle.word,
+              leading: Column(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Container(
-                    width: 18,
-                    height: 18,
-                    decoration: BoxDecoration(
-                      color: _hexColor(hex),
-                      borderRadius: BorderRadius.circular(5),
+                  const Text(
+                    'A',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w800,
+                      height: 1,
+                      color: OfficeStyle.ink,
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  Text(_colorName(hex)),
+                  Container(
+                    width: 16,
+                    height: 3,
+                    color: _hexColor(style['color']) ?? OfficeStyle.ink,
+                  ),
                 ],
               ),
             ),
-        ],
-        child: Container(
-          width: 32,
-          height: 32,
-          margin: const EdgeInsetsDirectional.only(end: 4),
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: style['color'] != null
-                ? AppTheme.goldSoft
-                : const Color(0xFFF3F6F4),
-            borderRadius: BorderRadius.circular(9),
+            onSelected: (value) {
+              if (value.isEmpty) {
+                _updateStyle(index, block, clearColor: true);
+              } else {
+                _updateStyle(index, block, color: value);
+              }
+            },
+            itemBuilder: (menuContext) => [
+              const PopupMenuItem<String>(value: '', child: Text('Default')),
+              for (final hex in colors)
+                PopupMenuItem<String>(
+                  value: hex,
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 18,
+                        height: 18,
+                        decoration: BoxDecoration(
+                          color: _hexColor(hex),
+                          borderRadius: BorderRadius.circular(3),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(_colorName(hex)),
+                    ],
+                  ),
+                ),
+            ],
           ),
-          child: Icon(
-            Icons.border_color_outlined,
-            size: 17,
-            color: _hexColor(style['color']) ?? const Color(0xFF44544B),
-          ),
-        ),
-      ),
-      PopupMenuButton<int>(
-        tooltip: 'اندازهٔ فونت',
-        onSelected: (value) {
-          if (value == 0) {
-            _updateStyle(index, block, clearSize: true);
-          } else {
-            _updateStyle(index, block, size: value);
-          }
-        },
-        itemBuilder: (menuContext) => [
-          const PopupMenuItem<int>(value: 0, child: Text('اندازهٔ پیش‌فرض')),
-          for (final size in sizes) PopupMenuItem<int>(value: size, child: Text('$size')),
-        ],
-        child: Container(
-          constraints: const BoxConstraints(minWidth: 40),
-          height: 32,
-          margin: const EdgeInsetsDirectional.only(end: 4),
-          padding: const EdgeInsets.symmetric(horizontal: 8),
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: currentSize != null
-                ? AppTheme.goldSoft
-                : const Color(0xFFF3F6F4),
-            borderRadius: BorderRadius.circular(9),
-          ),
-          child: Text(
-            currentSize == null ? 'اندازه' : '$currentSize',
-            style: const TextStyle(
-              fontSize: 11.5,
-              fontWeight: FontWeight.w700,
-              color: Color(0xFF44544B),
+          OfficeMenuButton<int>(
+            tooltip: 'Font Size',
+            face: OfficeButtonFace(
+              label: 'Font Size',
+              hasMenu: true,
+              active: currentSize != null,
+              accent: OfficeStyle.word,
+              leading: Text(
+                currentSize == null ? '11' : '$currentSize',
+                style: const TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w700,
+                  height: 1,
+                  color: OfficeStyle.ink,
+                ),
+              ),
             ),
+            onSelected: (value) {
+              if (value == 0) {
+                _updateStyle(index, block, clearSize: true);
+              } else {
+                _updateStyle(index, block, size: value);
+              }
+            },
+            itemBuilder: (menuContext) => [
+              const PopupMenuItem<int>(value: 0, child: Text('Default')),
+              for (final size in sizes)
+                PopupMenuItem<int>(value: size, child: Text('$size')),
+            ],
           ),
-        ),
+        ],
       ),
-      const SizedBox(width: 6),
-      _styleChip('متن', level == 0, () => _updateStyle(index, block, level: 0)),
-      _styleChip(
-        'تیتر ۱',
-        level == 1,
-        () => _updateStyle(index, block, level: 1),
+      OfficeGroup(
+        caption: 'Styles',
+        children: [
+          for (final item in const [
+            (0, 'Normal'),
+            (1, 'Heading 1'),
+            (2, 'Heading 2'),
+            (3, 'Heading 3'),
+          ])
+            OfficeBigButton(
+              label: item.$2,
+              accent: OfficeStyle.word,
+              active: level == item.$1,
+              leading: Text(
+                'Aa',
+                style: TextStyle(
+                  fontSize: item.$1 == 0 ? 14 : 16,
+                  fontWeight: item.$1 == 0 ? FontWeight.w400 : FontWeight.w800,
+                  height: 1,
+                  color: level == item.$1 ? OfficeStyle.word : OfficeStyle.ink,
+                ),
+              ),
+              onPressed: () => _updateStyle(index, block, level: item.$1),
+            ),
+        ],
       ),
-      _styleChip(
-        'تیتر ۲',
-        level == 2,
-        () => _updateStyle(index, block, level: 2),
+      OfficeGroup(
+        caption: 'Paragraph',
+        children: [
+          OfficeBigButton(
+            icon: Icons.format_list_bulleted,
+            label: 'Bullets',
+            accent: OfficeStyle.word,
+            active: bullet,
+            onPressed: () => _updateStyle(index, block, bullet: !bullet),
+          ),
+          OfficeMenuButton<String>(
+            tooltip: 'Alignment',
+            face: OfficeButtonFace(
+              label: 'Alignment',
+              icon: alignIcon,
+              hasMenu: true,
+              active: align != 'start',
+              accent: OfficeStyle.word,
+            ),
+            onSelected: (value) => _updateStyle(index, block, align: value),
+            itemBuilder: (menuContext) => [
+              for (final item in const [
+                ('start', 'Default', Icons.format_align_right),
+                ('right', 'Align Right', Icons.format_align_right),
+                ('center', 'Center', Icons.format_align_center),
+                ('left', 'Align Left', Icons.format_align_left),
+                ('both', 'Justify', Icons.format_align_justify),
+              ])
+                PopupMenuItem<String>(
+                  value: item.$1,
+                  child: Row(
+                    children: [
+                      Icon(item.$3, size: 17),
+                      const SizedBox(width: 8),
+                      Text(item.$2),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+          OfficeBigButton(
+            icon: Icons.add,
+            label: 'New Paragraph',
+            accent: OfficeStyle.word,
+            onPressed: () => _addNewParagraph(index),
+          ),
+          OfficeBigButton(
+            icon: Icons.delete_outline,
+            label: 'Delete',
+            accent: OfficeStyle.word,
+            onPressed: () => setState(() => _deleted.add(index)),
+          ),
+        ],
       ),
-      _styleChip(
-        'تیتر ۳',
-        level == 3,
-        () => _updateStyle(index, block, level: 3),
-      ),
-      _toolButton(
-        icon: Icons.format_list_bulleted,
-        tooltip: bullet ? 'حذف گلوله' : 'گلوله',
-        active: bullet,
-        onPressed: () => _updateStyle(index, block, bullet: !bullet),
-      ),
-      _alignMenu(index, block, align),
-      _toolButton(
-        icon: Icons.add,
-        tooltip: 'افزودن بند زیرین',
-        onPressed: () => _addNewParagraph(index),
-      ),
-      _toolButton(
-        icon: Icons.delete_outline,
-        tooltip: 'حذف بند',
-        onPressed: () => setState(() => _deleted.add(index)),
+      OfficeGroup(
+        caption: 'Editing',
+        children: [
+          OfficeBigButton(
+            icon: Icons.find_replace,
+            label: 'Replace',
+            accent: OfficeStyle.word,
+            onPressed: _openReplaceDialog,
+          ),
+        ],
       ),
     ];
   }
 
-  List<Widget> _insertTools(Map<String, dynamic>? block) {
+  List<OfficeGroup> _insertTools(Map<String, dynamic>? block) {
     final after = block == null ? -1 : block['index'] as int;
     return [
-      _textTool(
-        icon: Icons.notes,
-        label: 'بند تازه در پایان',
-        onPressed: () => _addNewParagraph(_lastParagraphIndex(_blocks ?? const [])),
-      ),
-      _textTool(
-        icon: Icons.table_chart_outlined,
-        label: 'جدول تازه',
-        onPressed: () => _addTableDialog(after),
-      ),
-      _textTool(
-        icon: Icons.horizontal_rule,
-        label: 'شکست صفحه',
-        onPressed: () => setState(() {
-          _pendingInserts.add(
-            _PendingInsert(after: after, id: _nextNewId++, type: 'break'),
-          );
-        }),
-      ),
-    ];
-  }
-
-  List<Widget> _layoutTools() {
-    return [
-      const Padding(
-        padding: EdgeInsetsDirectional.only(end: 4),
-        child: Text(
-          'جهت صفحه:',
-          style: TextStyle(fontSize: 11, color: Color(0xFF5D6B63)),
-        ),
-      ),
-      _styleChip(
-        'عمودی',
-        _pageOrient == 'portrait',
-        () => setState(() {
-          _pageOrient = 'portrait';
-          _pageDirty = true;
-        }),
-      ),
-      _styleChip(
-        'افقی',
-        _pageOrient == 'landscape',
-        () => setState(() {
-          _pageOrient = 'landscape';
-          _pageDirty = true;
-        }),
-      ),
-      const SizedBox(width: 10),
-      const Padding(
-        padding: EdgeInsetsDirectional.only(end: 4),
-        child: Text(
-          'اندازهٔ کاغذ:',
-          style: TextStyle(fontSize: 11, color: Color(0xFF5D6B63)),
-        ),
-      ),
-      for (final size in const ['A4', 'A5', 'Letter'])
-        _styleChip(
-          size,
-          _pageSize == size,
-          () => setState(() {
-            _pageSize = size;
-            _pageDirty = true;
-          }),
-        ),
-    ];
-  }
-
-  List<Widget> _reviewTools(List<Map<String, dynamic>> blocks) {
-    return [
-      _textTool(
-        icon: Icons.find_replace,
-        label: 'جستجو و جایگزینی',
-        onPressed: _openReplaceDialog,
-      ),
-      _textTool(
-        icon: Icons.text_fields,
-        label: 'تعداد کلمات',
-        onPressed: _showWordCount,
-      ),
-    ];
-  }
-
-  List<Widget> _viewTools() {
-    return [
-      _toolButton(
-        icon: Icons.zoom_out,
-        tooltip: 'کوچک‌تر',
-        onPressed:
-            _zoom <= 0.7 ? null : () => setState(() => _zoom = (_zoom - 0.1).clamp(0.7, 1.6).toDouble()),
-      ),
-      Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 6),
-        child: Text(
-          '${(_zoom * 100).round()}٪',
-          style: const TextStyle(
-            fontSize: 11.5,
-            fontWeight: FontWeight.w700,
-            color: Color(0xFF44544B),
+      OfficeGroup(
+        caption: 'Table',
+        children: [
+          OfficeBigButton(
+            icon: Icons.table_chart_outlined,
+            label: 'Table',
+            accent: OfficeStyle.word,
+            onPressed: () => _addTableDialog(after),
           ),
-        ),
+        ],
       ),
-      _toolButton(
-        icon: Icons.zoom_in,
-        tooltip: 'بزرگ‌تر',
-        onPressed:
-            _zoom >= 1.6 ? null : () => setState(() => _zoom = (_zoom + 0.1).clamp(0.7, 1.6).toDouble()),
+      OfficeGroup(
+        caption: 'Pages',
+        children: [
+          OfficeBigButton(
+            icon: Icons.insert_page_break,
+            label: 'Page Break',
+            accent: OfficeStyle.word,
+            onPressed: () => setState(() {
+              _pendingInserts.add(
+                _PendingInsert(after: after, id: _nextNewId++, type: 'break'),
+              );
+            }),
+          ),
+        ],
       ),
     ];
   }
 
-  Widget _textTool({
-    required IconData icon,
-    required String label,
-    required VoidCallback onPressed,
-  }) {
-    return Padding(
-      padding: const EdgeInsetsDirectional.only(end: 6),
-      child: OutlinedButton.icon(
-        onPressed: onPressed,
-        icon: Icon(icon, size: 15),
-        label: Text(label, style: const TextStyle(fontSize: 11.5)),
-        style: OutlinedButton.styleFrom(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-          minimumSize: const Size(0, 32),
-          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-          side: const BorderSide(color: Color(0xFFDDE3DE)),
-          foregroundColor: const Color(0xFF31453B),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(9),
+  List<OfficeGroup> _layoutTools() {
+    return [
+      OfficeGroup(
+        caption: 'Page Setup',
+        children: [
+          OfficeMenuButton<String>(
+            tooltip: 'Orientation',
+            face: OfficeButtonFace(
+              label: 'Orientation',
+              icon: _pageOrient == 'portrait'
+                  ? Icons.stay_current_portrait
+                  : Icons.stay_current_landscape,
+              hasMenu: true,
+              accent: OfficeStyle.word,
+            ),
+            onSelected: (value) => setState(() {
+              _pageOrient = value;
+              _pageDirty = true;
+            }),
+            itemBuilder: (menuContext) => const [
+              PopupMenuItem<String>(value: 'portrait', child: Text('Portrait')),
+              PopupMenuItem<String>(
+                value: 'landscape',
+                child: Text('Landscape'),
+              ),
+            ],
           ),
-        ),
+          OfficeMenuButton<String>(
+            tooltip: 'Size',
+            face: const OfficeButtonFace(
+              label: 'Size',
+              icon: Icons.crop_portrait,
+              hasMenu: true,
+              accent: OfficeStyle.word,
+            ),
+            onSelected: (value) => setState(() {
+              _pageSize = value;
+              _pageDirty = true;
+            }),
+            itemBuilder: (menuContext) => const [
+              PopupMenuItem<String>(value: 'A4', child: Text('A4')),
+              PopupMenuItem<String>(value: 'A5', child: Text('A5')),
+              PopupMenuItem<String>(value: 'Letter', child: Text('Letter')),
+            ],
+          ),
+        ],
       ),
-    );
+    ];
+  }
+
+  List<OfficeGroup> _reviewTools() {
+    return [
+      OfficeGroup(
+        caption: 'Proofing',
+        children: [
+          OfficeBigButton(
+            icon: Icons.text_fields,
+            label: 'Word Count',
+            accent: OfficeStyle.word,
+            onPressed: _showWordCount,
+          ),
+        ],
+      ),
+    ];
+  }
+
+  List<OfficeGroup> _viewTools() {
+    return [
+      OfficeGroup(
+        caption: 'Zoom',
+        children: [
+          OfficeBigButton(
+            icon: Icons.zoom_out,
+            label: 'Zoom Out',
+            accent: OfficeStyle.word,
+            onPressed: _zoom <= 0.7
+                ? null
+                : () => setState(
+                    () => _zoom = (_zoom - 0.1).clamp(0.7, 1.6).toDouble(),
+                  ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 2),
+            child: Text(
+              '${(_zoom * 100).round()}%',
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                color: OfficeStyle.ink,
+              ),
+            ),
+          ),
+          OfficeBigButton(
+            icon: Icons.zoom_in,
+            label: 'Zoom In',
+            accent: OfficeStyle.word,
+            onPressed: _zoom >= 1.6
+                ? null
+                : () => setState(
+                    () => _zoom = (_zoom + 0.1).clamp(0.7, 1.6).toDouble(),
+                  ),
+          ),
+        ],
+      ),
+    ];
   }
 
   Widget _buildEditorList(List<Map<String, dynamic>> blocks) {
@@ -2942,30 +2900,6 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
     );
   }
 
-  Widget _styleChip(String label, bool active, VoidCallback onTap) {
-    return Padding(
-      padding: const EdgeInsetsDirectional.only(end: 4),
-      child: GestureDetector(
-        onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-          decoration: BoxDecoration(
-            color: active ? AppTheme.primary : const Color(0xFFF3F6F4),
-            borderRadius: BorderRadius.circular(9),
-          ),
-          child: Text(
-            label,
-            style: TextStyle(
-              fontSize: 11.5,
-              fontWeight: FontWeight.w700,
-              color: active ? Colors.white : const Color(0xFF44544B),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
   Widget _toolButton({
     required IconData icon,
     required String tooltip,
@@ -2993,51 +2927,6 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
               color: active ? AppTheme.gold : const Color(0xFF44544B),
             ),
           ),
-        ),
-      ),
-    );
-  }
-
-  Widget _alignMenu(int index, Map<String, dynamic> block, String align) {
-    final options = <String, ({String label, IconData icon})>{
-      'start': (label: 'پیش‌فرض', icon: Icons.format_align_right),
-      'right': (label: 'راست', icon: Icons.format_align_right),
-      'center': (label: 'وسط', icon: Icons.format_align_center),
-      'left': (label: 'چپ', icon: Icons.format_align_left),
-      'both': (label: 'دو طرفه', icon: Icons.format_align_justify),
-    };
-    final current = options[align] ?? options['start']!;
-    return PopupMenuButton<String>(
-      tooltip: 'تراز بند',
-      initialValue: align,
-      onSelected: (value) => _updateStyle(index, block, align: value),
-      itemBuilder: (menuContext) => [
-        for (final entry in options.entries)
-          PopupMenuItem<String>(
-            value: entry.key,
-            child: Row(
-              children: [
-                Icon(entry.value.icon, size: 17),
-                const SizedBox(width: 8),
-                Text(entry.value.label),
-              ],
-            ),
-          ),
-      ],
-      child: Container(
-        width: 32,
-        height: 32,
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: align == 'start'
-              ? const Color(0xFFF3F6F4)
-              : AppTheme.goldSoft,
-          borderRadius: BorderRadius.circular(9),
-        ),
-        child: Icon(
-          current.icon,
-          size: 17,
-          color: align == 'start' ? const Color(0xFF44544B) : AppTheme.gold,
         ),
       ),
     );

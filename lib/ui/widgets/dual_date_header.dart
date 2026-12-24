@@ -104,7 +104,7 @@ class DualDateHeader extends StatelessWidget {
                               ),
                             ),
                             const SizedBox(width: 2),
-                            if (Occasions.isHoliday(value))
+                            if (Occasions.isOccasionHoliday(value))
                               const Padding(
                                 padding: EdgeInsets.only(left: 4, top: 3),
                                 child: Text(
