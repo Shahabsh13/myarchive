@@ -24,21 +24,16 @@ abstract final class OfficeStyle {
   static const Color disabled = Color(0xFFA19F9D);
 }
 
-/// نوار ابزار Office: سربرگ‌های انگلیسی در بالا و گروه‌های فرمان در پایین.
+/// نوار ابزار موبایلی Office: یک ردیف افقی و اسکرولی از دکمه‌های کوچک
+/// (آیکن بالا، نوشتهٔ ریز پایین) مثل اپ OfficeSuite.
 class OfficeRibbon extends StatelessWidget {
   const OfficeRibbon({
     super.key,
     required this.accent,
-    required this.tabs,
-    required this.selected,
-    required this.onSelect,
     required this.groups,
   });
 
   final Color accent;
-  final List<String> tabs;
-  final int selected;
-  final ValueChanged<int> onSelect;
   final List<OfficeGroup> groups;
 
   @override
@@ -47,97 +42,103 @@ class OfficeRibbon extends StatelessWidget {
     return Directionality(
       textDirection: TextDirection.ltr,
       child: Container(
+        height: 62,
         decoration: const BoxDecoration(
           color: Colors.white,
           border: Border(bottom: BorderSide(color: OfficeStyle.line)),
         ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            SizedBox(
-              height: 38,
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsetsDirectional.only(start: 8),
-                child: Row(
-                  children: [
-                    for (var i = 0; i < tabs.length; i++)
-                      _OfficeTab(
-                        label: tabs[i],
-                        accent: accent,
-                        selected: selected == i,
-                        onTap: () => onSelect(i),
-                      ),
-                  ],
-                ),
-              ),
-            ),
-            Container(
-              height: 92,
-              color: OfficeStyle.paper,
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    const SizedBox(width: 4),
-                    for (var i = 0; i < groups.length; i++) ...[
-                      groups[i],
-                      if (i != groups.length - 1)
-                        Container(
-                          width: 1,
-                          margin: const EdgeInsets.symmetric(vertical: 8),
-                          color: const Color(0xFFD2D0CE),
-                        ),
-                    ],
-                    const SizedBox(width: 8),
-                  ],
-                ),
-              ),
-            ),
-          ],
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (var i = 0; i < groups.length; i++) ...[
+                groups[i],
+                if (i != groups.length - 1)
+                  Container(
+                    width: 1,
+                    margin: const EdgeInsets.symmetric(vertical: 12),
+                    color: const Color(0xFFE1DFDD),
+                  ),
+              ],
+            ],
+          ),
         ),
       ),
     );
   }
 }
 
-class _OfficeTab extends StatelessWidget {
-  const _OfficeTab({
-    required this.label,
+/// برچسب سفید «Home ▾» در نوار رنگی بالا؛ با لمس، لیست سربرگ‌ها باز می‌شود.
+class OfficeTabMenu extends StatelessWidget {
+  const OfficeTabMenu({
+    super.key,
     required this.accent,
+    required this.tabs,
     required this.selected,
-    required this.onTap,
+    required this.onSelect,
   });
 
-  final String label;
   final Color accent;
-  final bool selected;
-  final VoidCallback onTap;
+  final List<String> tabs;
+  final int selected;
+  final ValueChanged<int> onSelect;
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12),
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          border: Border(
-            bottom: BorderSide(
-              color: selected ? accent : Colors.transparent,
-              width: 2.5,
+    return Directionality(
+      textDirection: TextDirection.ltr,
+      child: PopupMenuButton<int>(
+        tooltip: 'Tabs',
+        padding: EdgeInsets.zero,
+        position: PopupMenuPosition.under,
+        onSelected: onSelect,
+        itemBuilder: (menuContext) => [
+          for (var i = 0; i < tabs.length; i++)
+            PopupMenuItem<int>(
+              value: i,
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 20,
+                    child: i == selected
+                        ? Icon(Icons.check, size: 16, color: accent)
+                        : null,
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    tabs[i],
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: i == selected ? FontWeight.w700 : FontWeight.w500,
+                      color: i == selected ? accent : OfficeStyle.ink,
+                    ),
+                  ),
+                ],
+              ),
             ),
+        ],
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(16),
           ),
-        ),
-        child: Text(
-          label,
-          style: TextStyle(
-            fontSize: 12,
-            letterSpacing: 0.3,
-            fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-            color: selected ? accent : OfficeStyle.ink,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                tabs[selected],
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w700,
+                  color: accent,
+                ),
+              ),
+              const SizedBox(width: 2),
+              Icon(Icons.keyboard_arrow_down, size: 18, color: accent),
+            ],
           ),
         ),
       ),
@@ -145,7 +146,7 @@ class _OfficeTab extends StatelessWidget {
   }
 }
 
-/// یک گروه از فرمان‌ها با عنوان کوچک در پایین (مثل Font یا Cells).
+/// یک گروه از فرمان‌ها؛ در نمای موبایل بدون عنوان و به‌صورت یک ردیف دیده می‌شود.
 class OfficeGroup extends StatelessWidget {
   const OfficeGroup({super.key, required this.caption, required this.children});
 
@@ -154,35 +155,15 @@ class OfficeGroup extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 6),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Expanded(
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: children,
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.only(bottom: 3),
-            child: Text(
-              caption,
-              style: const TextStyle(
-                fontSize: 10,
-                height: 1.1,
-                color: OfficeStyle.soft,
-              ),
-            ),
-          ),
-        ],
-      ),
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: children,
     );
   }
 }
 
-/// ظاهر یک دکمهٔ بزرگ Office: آیکن بالا، نوشتهٔ کوچک پایین.
+/// ظاهر یک دکمهٔ کوچک Office: آیکن بالا، نوشتهٔ ریز پایین.
 class OfficeButtonFace extends StatelessWidget {
   const OfficeButtonFace({
     super.key,
@@ -213,18 +194,18 @@ class OfficeButtonFace extends StatelessWidget {
             ? color
             : OfficeStyle.ink;
     return Container(
-      width: 62,
-      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 4),
+      width: 54,
+      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
       alignment: Alignment.center,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           SizedBox(
-            height: 26,
+            height: 22,
             child: Center(
               child: leading ??
-                  Icon(icon, size: 22, color: contentColor),
+                  Icon(icon, size: 20, color: contentColor),
             ),
           ),
           const SizedBox(height: 2),
@@ -239,8 +220,8 @@ class OfficeButtonFace extends StatelessWidget {
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: 10,
-                    height: 1.1,
+                    fontSize: 9.5,
+                    height: 1.05,
                     fontWeight: active ? FontWeight.w700 : FontWeight.w500,
                     color: contentColor,
                   ),
@@ -249,7 +230,7 @@ class OfficeButtonFace extends StatelessWidget {
               if (hasMenu)
                 const Icon(
                   Icons.arrow_drop_down,
-                  size: 13,
+                  size: 12,
                   color: OfficeStyle.soft,
                 ),
             ],
@@ -257,7 +238,7 @@ class OfficeButtonFace extends StatelessWidget {
           if (active)
             Container(
               margin: const EdgeInsets.only(top: 2),
-              width: 18,
+              width: 16,
               height: 2,
               color: tint,
             ),
@@ -267,7 +248,7 @@ class OfficeButtonFace extends StatelessWidget {
   }
 }
 
-/// دکمهٔ بزرگ Office که با لمس اجرا می‌شود.
+/// دکمهٔ کوچک Office که با لمس اجرا می‌شود.
 class OfficeBigButton extends StatelessWidget {
   const OfficeBigButton({
     super.key,
@@ -290,7 +271,7 @@ class OfficeBigButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final tint = accent ?? OfficeStyle.ink;
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 1, vertical: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 1, vertical: 5),
       child: Material(
         color: active ? tint.withValues(alpha: 0.12) : Colors.transparent,
         borderRadius: BorderRadius.circular(4),
@@ -311,7 +292,7 @@ class OfficeBigButton extends StatelessWidget {
   }
 }
 
-/// دکمهٔ Office با منوی بازشو (مثل Text Color یا Orientation).
+/// دکمهٔ Office با منوی بازشو (مثل Text Color یا Alignment).
 class OfficeMenuButton<T> extends StatelessWidget {
   const OfficeMenuButton({
     super.key,
@@ -328,6 +309,7 @@ class OfficeMenuButton<T> extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final tint = face.accent ?? OfficeStyle.ink;
     return PopupMenuButton<T>(
       tooltip: tooltip ?? '',
       padding: EdgeInsets.zero,
@@ -335,8 +317,12 @@ class OfficeMenuButton<T> extends StatelessWidget {
       onSelected: onSelected,
       itemBuilder: itemBuilder,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 1, vertical: 4),
-        child: face,
+        padding: const EdgeInsets.symmetric(horizontal: 1, vertical: 5),
+        child: Material(
+          color: face.active ? tint.withValues(alpha: 0.12) : Colors.transparent,
+          borderRadius: BorderRadius.circular(4),
+          child: face,
+        ),
       ),
     );
   }
@@ -376,7 +362,7 @@ class OfficeLetterButton extends StatelessWidget {
     return Tooltip(
       message: tooltip,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 1, vertical: 4),
+        padding: const EdgeInsets.symmetric(horizontal: 1, vertical: 5),
         child: Material(
           color: active ? tint.withValues(alpha: 0.12) : Colors.transparent,
           borderRadius: BorderRadius.circular(4),
@@ -384,13 +370,13 @@ class OfficeLetterButton extends StatelessWidget {
             borderRadius: BorderRadius.circular(4),
             onTap: onPressed,
             child: Container(
-              width: 34,
-              height: 64,
+              width: 30,
+              height: 46,
               alignment: Alignment.center,
               child: Text(
                 letter,
                 style: TextStyle(
-                  fontSize: 17,
+                  fontSize: 16,
                   fontWeight: bold ? FontWeight.w800 : FontWeight.w500,
                   fontStyle: italic ? FontStyle.italic : FontStyle.normal,
                   decoration:
