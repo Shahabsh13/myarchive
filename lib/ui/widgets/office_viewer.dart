@@ -195,69 +195,47 @@ class _XlsxViewerState extends State<XlsxViewer> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // نوار فرمول، مثل Excel: نام خانه، fx و مقدار خانه.
+        // نوار نام خانه.
         Container(
-          height: 36,
-          decoration: const BoxDecoration(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          decoration: BoxDecoration(
             color: Colors.white,
-            border: Border(
-              bottom: BorderSide(color: _gridLine),
-            ),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: const Color(0xFFE3E8E5)),
           ),
           child: Row(
             children: [
               Container(
-                width: 58,
-                height: double.infinity,
+                width: 48,
+                padding: const EdgeInsets.symmetric(vertical: 4),
                 alignment: Alignment.center,
-                decoration: const BoxDecoration(
-                  border: Border(
-                    right: BorderSide(color: _gridLine),
-                  ),
+                decoration: BoxDecoration(
+                  color: _excelGreen.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(8),
                 ),
                 child: Text(
                   cellRef,
                   style: const TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: OfficeStyle.ink,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                    color: _excelGreen,
                   ),
                 ),
               ),
-              Container(
-                width: 34,
-                height: double.infinity,
-                alignment: Alignment.center,
-                decoration: const BoxDecoration(
-                  border: Border(
-                    right: BorderSide(color: _gridLine),
-                  ),
-                ),
-                child: const Text(
-                  'fx',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontStyle: FontStyle.italic,
-                    fontWeight: FontWeight.w600,
-                    color: OfficeStyle.soft,
-                  ),
-                ),
-              ),
+              const SizedBox(width: 8),
               Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                  child: Text(
-                    cellValue.trim().isEmpty ? '—' : cellValue.trim(),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    textDirection: TextDirection.rtl,
-                    style: const TextStyle(fontSize: 12.5),
-                  ),
+                child: Text(
+                  cellValue.trim().isEmpty ? '—' : cellValue.trim(),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textDirection: TextDirection.rtl,
+                  style: const TextStyle(fontSize: 12.5),
                 ),
               ),
             ],
           ),
         ),
+        const SizedBox(height: 8),
         Expanded(
           child: Container(
             decoration: BoxDecoration(
@@ -598,19 +576,6 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
   bool _frozen = false;
   bool _rtl = false;
   bool _busy = false;
-  final List<List<int>> _undoStack = [];
-  final List<List<int>> _redoStack = [];
-  bool get _canUndo => _undoStack.isNotEmpty;
-  bool get _canRedo => _redoStack.isNotEmpty;
-
-  /// سربرگ‌های نوار ابزار، مثل OfficeSuite موبایل.
-  static const List<String> _xlsxTabs = [
-    'Home',
-    'Insert',
-    'Page Layout',
-    'Formulas',
-    'View',
-  ];
 
   bool get _canEdit => _record.ext == 'xlsx' || _record.ext == 'xlsm';
 
@@ -1120,10 +1085,14 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     }
   }
 
-  /// نوار ابزار موبایلی Excel: یک ردیف دکمهٔ کوچک و اسکرولی.
+  /// نوار ابزار به سبک Microsoft Excel با سربرگ‌های انگلیسی.
   Widget _buildRibbon() {
+    const tabs = ['HOME', 'INSERT', 'PAGE LAYOUT', 'FORMULAS', 'VIEW'];
     return OfficeRibbon(
       accent: OfficeStyle.excel,
+      tabs: tabs,
+      selected: _tab,
+      onSelect: (i) => setState(() => _tab = i),
       groups: _ribbonTools(),
     );
   }
@@ -1339,115 +1308,6 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     }
   }
 
-  /// یک قدم برگشت یا جلو در تغییرات اکسل.
-  Future<void> _stepHistory({required bool undo}) async {
-    if (_busy) return;
-    final source = undo ? _undoStack : _redoStack;
-    final target = undo ? _redoStack : _undoStack;
-    if (source.isEmpty) return;
-    setState(() => _busy = true);
-    try {
-      final bytes = source.removeLast();
-      final file = await Services.store.absolute(_record.storedPath);
-      target.add(await file.readAsBytes());
-      if (target.length > 20) target.removeAt(0);
-      final temp = File(
-        '${Directory.systemTemp.path}/myarchive_undo_'
-        '${DateTime.now().microsecondsSinceEpoch}.${_record.ext}',
-      );
-      await temp.writeAsBytes(bytes, flush: true);
-      final updated = await Services.files.replaceContent(
-        fileId: _record.id,
-        sourcePath: temp.path,
-        originalName: _record.originalName,
-      );
-      try {
-        await temp.delete();
-      } catch (_) {}
-      if (!mounted) return;
-      setState(() {
-        _record = updated;
-        _busy = false;
-      });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(undo ? 'به حالت قبل برگشت' : 'تغییر دوباره اعمال شد'),
-        ),
-      );
-    } catch (_) {
-      if (!mounted) return;
-      setState(() => _busy = false);
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('انجام نشد')));
-    }
-  }
-
-  void _confirmSaved() {
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text('تغییرات ذخیره شده است')));
-  }
-
-  /// منوی سه‌خط بالای صفحه: کارهای فایل.
-  Widget _moreMenu() {
-    return PopupMenuButton<String>(
-      tooltip: 'فایل',
-      icon: const Icon(Icons.menu, size: 22),
-      onSelected: (value) async {
-        if (value == 'project') {
-          await assignProjectToFile(context, _record);
-        } else if (value == 'replace') {
-          await _replaceVersion();
-        } else if (value == 'external') {
-          await _openExternal();
-        }
-      },
-      itemBuilder: (menuContext) => [
-        PopupMenuItem<String>(
-          enabled: false,
-          child: Text(
-            _record.originalName,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 12, color: OfficeStyle.soft),
-          ),
-        ),
-        const PopupMenuDivider(),
-        const PopupMenuItem<String>(
-          value: 'project',
-          child: Row(
-            children: [
-              Icon(Icons.drive_file_move_outline, size: 18),
-              SizedBox(width: 8),
-              Text('انتقال به پروژه…'),
-            ],
-          ),
-        ),
-        const PopupMenuItem<String>(
-          value: 'replace',
-          child: Row(
-            children: [
-              Icon(Icons.sync, size: 18),
-              SizedBox(width: 8),
-              Text('جایگزینی با نسخهٔ جدید'),
-            ],
-          ),
-        ),
-        const PopupMenuItem<String>(
-          value: 'external',
-          child: Row(
-            children: [
-              Icon(Icons.open_in_new, size: 18),
-              SizedBox(width: 8),
-              Text('باز کردن در برنامهٔ اصلی'),
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-
   Future<void> _openExternal() async {
     final file = await Services.store.absolute(_record.storedPath);
     if (await file.exists()) await OpenFilex.open(file.path);
@@ -1527,13 +1387,6 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
 
   /// بایت‌های تازه را در فایل موقت می‌نویسد و جای فایل اصلی می‌گذارد.
   Future<void> _applyPatched(List<int> patched, String message) async {
-    // پیش از هر تغییر، نسخهٔ فعلی نگه داشته می‌شود تا «برگشت» کار کند.
-    try {
-      final file = await Services.store.absolute(_record.storedPath);
-      _undoStack.add(await file.readAsBytes());
-      if (_undoStack.length > 20) _undoStack.removeAt(0);
-      _redoStack.clear();
-    } catch (_) {}
     final temp = File(
       '${Directory.systemTemp.path}/myarchive_edit_'
       '${DateTime.now().microsecondsSinceEpoch}.${_record.ext}',
@@ -1650,70 +1503,64 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: _editing
-          ? AppBar(
-              backgroundColor: OfficeStyle.excel,
-              foregroundColor: Colors.white,
-              automaticallyImplyLeading: false,
-              titleSpacing: 0,
-              leading: _moreMenu(),
-              title: OfficeTabMenu(
-                accent: OfficeStyle.excel,
-                tabs: _xlsxTabs,
-                selected: _tab,
-                onSelect: (i) => setState(() => _tab = i),
-              ),
-              actions: [
-                IconButton(
-                  tooltip: 'حالت نمایش',
-                  onPressed: _busy
-                      ? null
-                      : () => setState(() => _editing = false),
-                  icon: const Icon(Icons.visibility_outlined, size: 21),
-                ),
-                IconButton(
-                  tooltip: 'ذخیره',
-                  onPressed: _busy ? null : _confirmSaved,
-                  icon: const Icon(Icons.save_outlined, size: 21),
-                ),
-                IconButton(
-                  tooltip: 'برگشت',
-                  onPressed: _canUndo && !_busy
-                      ? () => _stepHistory(undo: true)
-                      : null,
-                  icon: const Icon(Icons.undo, size: 21),
-                ),
-                IconButton(
-                  tooltip: 'جلو',
-                  onPressed: _canRedo && !_busy
-                      ? () => _stepHistory(undo: false)
-                      : null,
-                  icon: const Icon(Icons.redo, size: 21),
-                ),
-                const SizedBox(width: 2),
-              ],
-            )
-          : AppBar(
-              backgroundColor: OfficeStyle.excel,
-              foregroundColor: Colors.white,
-              title: Text(
-                _record.originalName,
-                style: const TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              actions: [
-                if (_canEdit)
-                  IconButton(
-                    tooltip: 'حالت ویرایش',
-                    onPressed: () => setState(() => _editing = true),
-                    icon: const Icon(Icons.edit_outlined, size: 20),
-                  ),
-                _moreMenu(),
-                const SizedBox(width: 4),
-              ],
+      appBar: AppBar(
+        backgroundColor: _editing ? OfficeStyle.excel : null,
+        foregroundColor: _editing ? Colors.white : null,
+        title: Text(
+          _record.originalName,
+          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+        ),
+        actions: [
+          if (_canEdit && !_editing)
+            IconButton(
+              tooltip: 'حالت ویرایش',
+              onPressed: () => setState(() => _editing = true),
+              icon: const Icon(Icons.edit_outlined, size: 20),
             ),
+          if (_editing)
+            IconButton(
+              tooltip: 'پایان ویرایش',
+              onPressed: () => setState(() => _editing = false),
+              icon: const Icon(
+                Icons.check_circle,
+                size: 20,
+                color: Colors.white,
+              ),
+            ),
+          IconButton(
+            tooltip: 'جایگزینی با نسخهٔ جدید',
+            onPressed: _replaceVersion,
+            icon: const Icon(Icons.sync, size: 20),
+          ),
+          IconButton(
+            tooltip: 'باز کردن در برنامهٔ اصلی',
+            onPressed: _openExternal,
+            icon: const Icon(Icons.open_in_new, size: 20),
+          ),
+          PopupMenuButton<String>(
+            tooltip: 'گزینه‌های بیشتر',
+            icon: const Icon(Icons.more_vert, size: 20),
+            onSelected: (value) async {
+              if (value == 'project') {
+                await assignProjectToFile(context, _record);
+              }
+            },
+            itemBuilder: (menuContext) => const [
+              PopupMenuItem<String>(
+                value: 'project',
+                child: Row(
+                  children: [
+                    Icon(Icons.drive_file_move_outline, size: 18),
+                    SizedBox(width: 8),
+                    Text('انتقال به پروژه…'),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(width: 4),
+        ],
+      ),
       body: SafeArea(
         top: false,
         child: Column(
@@ -1789,23 +1636,10 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
   int _nextNewId = 0;
   int? _activeIndex;
   int _tab = 0;
-
-  /// سربرگ‌های نوار ابزار، مثل OfficeSuite موبایل.
-  static const List<String> _wordTabs = [
-    'Home',
-    'Insert',
-    'Layout',
-    'Review',
-    'View',
-  ];
   double _zoom = 1.0;
   String _pageOrient = 'portrait';
   String _pageSize = 'A4';
   bool _pageDirty = false;
-  final List<_WordSnapshot> _undoStack = [];
-  final List<_WordSnapshot> _redoStack = [];
-  bool get _canUndo => _undoStack.isNotEmpty;
-  bool get _canRedo => _redoStack.isNotEmpty;
 
   bool get _canEdit => _record.ext == 'docx';
 
@@ -1835,8 +1669,6 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
     _deleted.clear();
     _activeIndex = null;
     _pageDirty = false;
-    _undoStack.clear();
-    _redoStack.clear();
   }
 
   /// خواندن بندها و جدول‌های سند از خود فایل.
@@ -1878,156 +1710,6 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('نسخهٔ جدید جایگزین شد')),
-    );
-  }
-
-  _WordSnapshot _captureWordState() {
-    return _WordSnapshot(
-      texts: {for (final e in _edits.entries) e.key: e.value.text},
-      styles: {
-        for (final e in _styles.entries)
-          e.key: Map<String, dynamic>.from(e.value),
-      },
-      deleted: {..._deleted},
-      newParagraphs: [
-        for (final item in _newParagraphs)
-          (after: item.after, id: item.id, text: item.controller.text),
-      ],
-      inserts: [
-        for (final item in _pendingInserts)
-          (
-            after: item.after,
-            id: item.id,
-            type: item.type,
-            rows: item.rows,
-            columns: item.columns,
-          ),
-      ],
-      nextNewId: _nextNewId,
-      activeIndex: _activeIndex,
-      pageOrient: _pageOrient,
-      pageSize: _pageSize,
-    );
-  }
-
-  /// وضعیت فعلی پیش از تغییر ذخیره می‌شود تا «برگشت» کار کند.
-  void _pushUndo() {
-    _undoStack.add(_captureWordState());
-    if (_undoStack.length > 30) _undoStack.removeAt(0);
-    _redoStack.clear();
-  }
-
-  void _applyWordState(_WordSnapshot snapshot) {
-    for (final controller in _edits.values) {
-      controller.dispose();
-    }
-    _edits.clear();
-    for (final item in _newParagraphs) {
-      item.controller.dispose();
-    }
-    _newParagraphs.clear();
-    _pendingInserts.clear();
-    _styles.clear();
-    _deleted.clear();
-    for (final e in snapshot.texts.entries) {
-      _edits[e.key] = TextEditingController(text: e.value);
-    }
-    for (final e in snapshot.styles.entries) {
-      _styles[e.key] = Map<String, dynamic>.from(e.value);
-    }
-    _deleted.addAll(snapshot.deleted);
-    for (final item in snapshot.newParagraphs) {
-      final paragraph = _NewParagraph(after: item.after, id: item.id);
-      paragraph.controller.text = item.text;
-      _newParagraphs.add(paragraph);
-    }
-    for (final item in snapshot.inserts) {
-      _pendingInserts.add(
-        _PendingInsert(
-          after: item.after,
-          id: item.id,
-          type: item.type,
-          rows: item.rows,
-          columns: item.columns,
-        ),
-      );
-    }
-    _nextNewId = snapshot.nextNewId;
-    _activeIndex = snapshot.activeIndex;
-    _pageOrient = snapshot.pageOrient;
-    _pageSize = snapshot.pageSize;
-  }
-
-  void _undoWord() {
-    if (_undoStack.isEmpty) return;
-    final snapshot = _undoStack.removeLast();
-    _redoStack.add(_captureWordState());
-    setState(() => _applyWordState(snapshot));
-  }
-
-  void _redoWord() {
-    if (_redoStack.isEmpty) return;
-    final snapshot = _redoStack.removeLast();
-    _undoStack.add(_captureWordState());
-    setState(() => _applyWordState(snapshot));
-  }
-
-  /// منوی سه‌خط بالای صفحه: کارهای فایل.
-  Widget _moreMenu() {
-    return PopupMenuButton<String>(
-      tooltip: 'فایل',
-      icon: const Icon(Icons.menu, size: 22),
-      onSelected: (value) async {
-        if (value == 'project') {
-          await assignProjectToFile(context, _record);
-        } else if (value == 'replace') {
-          await _replaceVersion();
-        } else if (value == 'external') {
-          await _openExternal();
-        }
-      },
-      itemBuilder: (menuContext) => [
-        PopupMenuItem<String>(
-          enabled: false,
-          child: Text(
-            _record.originalName,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 12, color: OfficeStyle.soft),
-          ),
-        ),
-        const PopupMenuDivider(),
-        const PopupMenuItem<String>(
-          value: 'project',
-          child: Row(
-            children: [
-              Icon(Icons.drive_file_move_outline, size: 18),
-              SizedBox(width: 8),
-              Text('انتقال به پروژه…'),
-            ],
-          ),
-        ),
-        const PopupMenuItem<String>(
-          value: 'replace',
-          child: Row(
-            children: [
-              Icon(Icons.sync, size: 18),
-              SizedBox(width: 8),
-              Text('جایگزینی با نسخهٔ جدید'),
-            ],
-          ),
-        ),
-        const PopupMenuItem<String>(
-          value: 'external',
-          child: Row(
-            children: [
-              Icon(Icons.open_in_new, size: 18),
-              SizedBox(width: 8),
-              Text('باز کردن در برنامهٔ اصلی'),
-            ],
-          ),
-        ),
-      ],
     );
   }
 
@@ -2114,7 +1796,6 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
     num? size,
     bool clearSize = false,
   }) {
-    _pushUndo();
     final map = Map<String, dynamic>.from(_styles[index] ?? const {});
     if (level != null) map['level'] = level;
     if (bullet != null) map['bullet'] = bullet;
@@ -2153,19 +1834,12 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
   }
 
   void _addNewParagraph(int after) {
-    _pushUndo();
     setState(() {
       _newParagraphs.add(_NewParagraph(after: after, id: _nextNewId++));
     });
   }
 
-  void _deleteParagraph(int index) {
-    _pushUndo();
-    setState(() => _deleted.add(index));
-  }
-
   void _removeNewParagraph(_NewParagraph item) {
-    _pushUndo();
     item.controller.dispose();
     setState(() => _newParagraphs.remove(item));
   }
@@ -2323,74 +1997,81 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
   Widget build(BuildContext context) {
     final blocks = _blocks;
     return Scaffold(
-      appBar: _editing
-          ? AppBar(
-              backgroundColor: OfficeStyle.word,
-              foregroundColor: Colors.white,
-              automaticallyImplyLeading: false,
-              titleSpacing: 0,
-              leading: _moreMenu(),
-              title: OfficeTabMenu(
-                accent: OfficeStyle.word,
-                tabs: _wordTabs,
-                selected: _tab,
-                onSelect: (i) => setState(() => _tab = i),
-              ),
-              actions: [
-                IconButton(
-                  tooltip: 'حالت نمایش',
-                  onPressed: _saving ? null : _cancelEditing,
-                  icon: const Icon(Icons.visibility_outlined, size: 21),
-                ),
-                if (_saving)
-                  const Padding(
-                    padding: EdgeInsets.all(14),
-                    child: SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    ),
-                  )
-                else
-                  IconButton(
-                    tooltip: 'ذخیره',
-                    onPressed: _saveEdits,
-                    icon: const Icon(Icons.save_outlined, size: 21),
-                  ),
-                IconButton(
-                  tooltip: 'برگشت',
-                  onPressed: _canUndo && !_saving ? _undoWord : null,
-                  icon: const Icon(Icons.undo, size: 21),
-                ),
-                IconButton(
-                  tooltip: 'جلو',
-                  onPressed: _canRedo && !_saving ? _redoWord : null,
-                  icon: const Icon(Icons.redo, size: 21),
-                ),
-                const SizedBox(width: 2),
-              ],
-            )
-          : AppBar(
-              backgroundColor: OfficeStyle.word,
-              foregroundColor: Colors.white,
-              title: Text(
-                _record.originalName,
-                style: const TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              actions: [
-                if (_canEdit && !_saving)
-                  IconButton(
-                    tooltip: 'حالت ویرایش',
-                    onPressed: _startEditing,
-                    icon: const Icon(Icons.edit_outlined, size: 20),
-                  ),
-                _moreMenu(),
-                const SizedBox(width: 4),
-              ],
+      appBar: AppBar(
+        backgroundColor: _editing ? OfficeStyle.word : null,
+        foregroundColor: _editing ? Colors.white : null,
+        title: Text(
+          _record.originalName,
+          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+        ),
+        actions: [
+          if (_canEdit && !_editing && !_saving)
+            IconButton(
+              tooltip: 'حالت ویرایش',
+              onPressed: _startEditing,
+              icon: const Icon(Icons.edit_outlined, size: 20),
             ),
+          if (_editing && !_saving) ...[
+            IconButton(
+              tooltip: 'ذخیره',
+              onPressed: _saveEdits,
+              icon: const Icon(
+                Icons.check_circle,
+                size: 20,
+                color: Colors.white,
+              ),
+            ),
+            IconButton(
+              tooltip: 'انصراف',
+              onPressed: _cancelEditing,
+              icon: const Icon(Icons.close, size: 20),
+            ),
+          ],
+          if (_saving)
+            const Padding(
+              padding: EdgeInsets.all(14),
+              child: SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+            ),
+          if (!_editing) ...[
+            IconButton(
+              tooltip: 'جایگزینی با نسخهٔ جدید',
+              onPressed: _replaceVersion,
+              icon: const Icon(Icons.sync, size: 20),
+            ),
+            IconButton(
+              tooltip: 'باز کردن در برنامهٔ اصلی',
+              onPressed: _openExternal,
+              icon: const Icon(Icons.open_in_new, size: 20),
+            ),
+          ],
+          PopupMenuButton<String>(
+            tooltip: 'گزینه‌های بیشتر',
+            icon: const Icon(Icons.more_vert, size: 20),
+            onSelected: (value) async {
+              if (value == 'project') {
+                await assignProjectToFile(context, _record);
+              }
+            },
+            itemBuilder: (menuContext) => const [
+              PopupMenuItem<String>(
+                value: 'project',
+                child: Row(
+                  children: [
+                    Icon(Icons.drive_file_move_outline, size: 18),
+                    SizedBox(width: 8),
+                    Text('انتقال به پروژه…'),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(width: 4),
+        ],
+      ),
       body: SafeArea(
         top: false,
         child: MediaQuery(
@@ -2460,10 +2141,14 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
     );
   }
 
-  /// نوار ابزار موبایلی Word: یک ردیف دکمهٔ کوچک و اسکرولی.
+  /// نوار ابزار به سبک Microsoft Word با سربرگ‌های انگلیسی.
   Widget _buildRibbon(List<Map<String, dynamic>> blocks) {
+    const tabs = ['HOME', 'INSERT', 'LAYOUT', 'REVIEW', 'VIEW'];
     return OfficeRibbon(
       accent: OfficeStyle.word,
+      tabs: tabs,
+      selected: _tab,
+      onSelect: (i) => setState(() => _tab = i),
       groups: _ribbonTools(blocks),
     );
   }
@@ -2718,7 +2403,7 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
             icon: Icons.delete_outline,
             label: 'Delete',
             accent: OfficeStyle.word,
-            onPressed: () => _deleteParagraph(index),
+            onPressed: () => setState(() => _deleted.add(index)),
           ),
         ],
       ),
@@ -2757,14 +2442,11 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
             icon: Icons.insert_page_break,
             label: 'Page Break',
             accent: OfficeStyle.word,
-            onPressed: () {
-              _pushUndo();
-              setState(() {
-                _pendingInserts.add(
-                  _PendingInsert(after: after, id: _nextNewId++, type: 'break'),
-                );
-              });
-            },
+            onPressed: () => setState(() {
+              _pendingInserts.add(
+                _PendingInsert(after: after, id: _nextNewId++, type: 'break'),
+              );
+            }),
           ),
         ],
       ),
@@ -3021,7 +2703,6 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
       );
       return;
     }
-    _pushUndo();
     setState(() {
       _pendingInserts.add(
         _PendingInsert(
@@ -3073,7 +2754,6 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
     findController.dispose();
     replaceController.dispose();
     if (confirmed != true || find.isEmpty) return;
-    _pushUndo();
     var count = 0;
     for (final controller in _edits.values) {
       count += find.allMatches(controller.text).length;
@@ -3159,7 +2839,6 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
             textInputAction: TextInputAction.newline,
             textAlign: _textAlignOf(align),
             onTap: () {
-              _pushUndo();
               if (_activeIndex != index) setState(() => _activeIndex = index);
             },
             style: baseStyle.copyWith(
@@ -3212,7 +2891,7 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
               _toolButton(
                 icon: Icons.delete_outline,
                 tooltip: 'حذف بند',
-                onPressed: () => _deleteParagraph(index),
+                onPressed: () => setState(() => _deleted.add(index)),
               ),
             ],
           ),
@@ -3273,7 +2952,6 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
             child: TextField(
               controller: item.controller,
               autofocus: true,
-              onTap: _pushUndo,
               minLines: 1,
               maxLines: null,
               textInputAction: TextInputAction.newline,
@@ -3362,7 +3040,6 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
     );
     return TextField(
       controller: controller,
-      onTap: _pushUndo,
       minLines: 1,
       maxLines: null,
       textInputAction: TextInputAction.newline,
@@ -3605,31 +3282,6 @@ class WordTextView extends StatelessWidget {
       ),
     );
   }
-}
-
-/// وضعیت ویرایشگر Word برای برگشت و جلو.
-class _WordSnapshot {
-  _WordSnapshot({
-    required this.texts,
-    required this.styles,
-    required this.deleted,
-    required this.newParagraphs,
-    required this.inserts,
-    required this.nextNewId,
-    required this.activeIndex,
-    required this.pageOrient,
-    required this.pageSize,
-  });
-
-  final Map<int, String> texts;
-  final Map<int, Map<String, dynamic>> styles;
-  final Set<int> deleted;
-  final List<({int after, int id, String text})> newParagraphs;
-  final List<({int after, int id, String type, int rows, int columns})> inserts;
-  final int nextNewId;
-  final int? activeIndex;
-  final String pageOrient;
-  final String pageSize;
 }
 
 /// یک درج تازه (جدول یا شکست صفحه) در ویرایشگر Word.
