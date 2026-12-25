@@ -19,10 +19,14 @@ import 'office_ribbon.dart';
 const Color _excelGreen = Color(0xFF217346);
 const Color _gridLine = Color(0xFFD8DEE3);
 const Color _headerBg = Color(0xFFE6F2EC);
-const double _cellWidth = 118;
-const double _cellHeight = 34;
-const double _indexWidth = 40;
-const double _headerHeight = 30;
+const double _cellWidth = 104;
+const double _cellHeight = 32;
+const double _indexWidth = 36;
+const double _headerHeight = 28;
+
+/// کمترین تعداد ستون و ردیف جدول، تا جدول مثل اکسل تمام صفحه را پر کند.
+const int _minGridColumns = 12;
+const int _minGridRows = 60;
 
 /// نمایشگر سبک اکسل داخل برنامه، شبیه خود اکسل.
 ///
@@ -41,6 +45,8 @@ class XlsxViewer extends StatefulWidget {
     this.onEditCell,
     this.onSelect,
     this.showGrid = true,
+    this.initialSheet = 0,
+    this.onAddSheet,
   });
 
   final FileRecord record;
@@ -56,6 +62,12 @@ class XlsxViewer extends StatefulWidget {
 
   /// نمایش یا پنهان کردن خطوط شبکهٔ جدول.
   final bool showGrid;
+
+  /// برگه‌ای که اول باز می‌شود.
+  final int initialSheet;
+
+  /// با زدن «+» پایین جدول صدا زده می‌شود؛ اگر null باشد دکمهٔ + نیست.
+  final Future<void> Function()? onAddSheet;
 
   /// عبارتی که از جستجو آمده و باید در سلول‌ها هایلایت شود.
   final String? highlight;
@@ -82,6 +94,7 @@ class _XlsxViewerState extends State<XlsxViewer> {
   @override
   void initState() {
     super.initState();
+    _selectedSheet = widget.initialSheet;
     _bodyScroll.addListener(_syncFromBody);
     _headerScroll.addListener(_syncFromHeader);
     _load();
@@ -181,13 +194,12 @@ class _XlsxViewerState extends State<XlsxViewer> {
       0,
       (max, row) => row.length > max ? row.length : max,
     );
-    if (columns == 0) columns = 1;
+    if (columns < _minGridColumns) columns = _minGridColumns;
     var rowCount = rows.length;
-    if (rowCount == 0) rowCount = 1;
+    if (rowCount < _minGridRows) rowCount = _minGridRows;
     final selRow = _selectedRow.clamp(0, rowCount - 1);
     final selCol = _selectedColumn.clamp(0, columns - 1);
-    final cellRef =
-        '${_columnName(selCol)}${DualDate.persianDigits('${selRow + 1}')}';
+    final cellRef = '${_columnName(selCol)}${selRow + 1}';
     final cellValue = selRow < rows.length && selCol < rows[selRow].length
         ? rows[selRow][selCol]
         : '';
@@ -357,18 +369,36 @@ class _XlsxViewerState extends State<XlsxViewer> {
                           ),
                         ),
                       ),
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
-                        child: Text(
-                          total > rows.length
-                              ? 'نمایش ${DualDate.persianDigits('${rows.length}')} ردیف از ${DualDate.persianDigits('$total')}'
-                              : '${DualDate.persianDigits('${rows.length}')} ردیف',
-                          style: const TextStyle(
-                            fontSize: 10.5,
-                            color: Color(0xFF7B8A80),
+                      if (widget.onAddSheet != null)
+                        InkWell(
+                          onTap: () => widget.onAddSheet!.call(),
+                          child: Container(
+                            width: 44,
+                            alignment: Alignment.center,
+                            decoration: const BoxDecoration(
+                              color: Colors.white,
+                              border: Border(left: BorderSide(color: _gridLine)),
+                            ),
+                            child: const Icon(
+                              Icons.add,
+                              size: 20,
+                              color: _excelGreen,
+                            ),
+                          ),
+                        )
+                      else
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          child: Text(
+                            total > rows.length
+                                ? 'نمایش ${DualDate.persianDigits('${rows.length}')} ردیف از ${DualDate.persianDigits('$total')}'
+                                : '${DualDate.persianDigits('${rows.length}')} ردیف',
+                            style: const TextStyle(
+                              fontSize: 10.5,
+                              color: Color(0xFF7B8A80),
+                            ),
                           ),
                         ),
-                      ),
                     ],
                   ),
                 ),
@@ -439,7 +469,7 @@ class _XlsxViewerState extends State<XlsxViewer> {
           ),
         ),
         child: Text(
-          DualDate.persianDigits('${row + 1}'),
+          '${row + 1}',
           style: TextStyle(
             fontSize: 11.5,
             fontWeight: FontWeight.w600,
@@ -576,6 +606,45 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
   bool _frozen = false;
   bool _rtl = false;
   bool _busy = false;
+
+  /// ساختن برگهٔ تازه با دکمهٔ «+» پایین جدول؛ نام خودکار مثل Sheet1.
+  Future<void> _addSheet() async {
+    if (_busy || !_canEdit) return;
+    setState(() => _busy = true);
+    try {
+      final file = await Services.store.absolute(_record.storedPath);
+      final bytes = await file.readAsBytes();
+      final result = await compute(addXlsxSheet, <String, dynamic>{
+        'bytes': bytes.toList(),
+        'name': '',
+      });
+      if (!mounted) return;
+      if (result['ok'] != true) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(_failureText(result))));
+        return;
+      }
+      final index = (result['index'] as int?) ?? 0;
+      await _applyPatched(
+        (result['bytes'] as List).cast<int>(),
+        'برگه ساخته شد',
+      );
+      if (!mounted) return;
+      setState(() {
+        _sheet = index;
+        _row = 0;
+        _column = 0;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('انجام نشد')));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
 
   bool get _canEdit => _record.ext == 'xlsx' || _record.ext == 'xlsm';
 
@@ -1590,6 +1659,8 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                       _column = column;
                     },
                     showGrid: _showGrid,
+                    initialSheet: _sheet,
+                    onAddSheet: _canEdit ? _addSheet : null,
                   ),
                 ),
               ),

@@ -1086,10 +1086,11 @@ Map<String, dynamic> setXlsxRowHeight(Map<String, dynamic> args) {
 }
 
 /// افزودن یک برگهٔ خالی تازه به فایل.
+///
+/// اگر نام خالی باشد، نام بعدی مثل Sheet1 یا Sheet2 انتخاب می‌شود.
 Map<String, dynamic> addXlsxSheet(Map<String, dynamic> args) {
   final bytes = (args['bytes'] as List).cast<int>();
-  final name = ((args['name'] as String?) ?? '').trim();
-  if (name.isEmpty) return {'ok': false, 'reason': 'name', 'bytes': bytes};
+  var name = ((args['name'] as String?) ?? '').trim();
   final archive = ZipDecoder().decodeBytes(bytes);
   final workbook = archive.files
       .where((f) => f.isFile && f.name == 'xl/workbook.xml')
@@ -1110,6 +1111,17 @@ Map<String, dynamic> addXlsxSheet(Map<String, dynamic> args) {
       .allMatches(wb)
       .map((m) => m.group(1)!)
       .toList();
+  // نام خالی یعنی نام خودکار مثل Sheet1، Sheet2، ...
+  if (name.isEmpty) {
+    for (var n = 1; n < 10000; n++) {
+      final candidate = 'Sheet$n';
+      if (!existingNames.any((existing) => existing == candidate)) {
+        name = candidate;
+        break;
+      }
+    }
+  }
+  if (name.isEmpty) return {'ok': false, 'reason': 'name', 'bytes': bytes};
   if (existingNames.any((n) => n == name)) {
     return {'ok': false, 'reason': 'name', 'bytes': bytes};
   }
@@ -1168,7 +1180,11 @@ Map<String, dynamic> addXlsxSheet(Map<String, dynamic> args) {
       '<sheetData/></worksheet>';
   final data = utf8.encode(sheetXml);
   out.addFile(ArchiveFile(sheetPath, data.length, data));
-  return {'ok': true, 'bytes': ZipEncoder().encode(out)};
+  return {
+    'ok': true,
+    'bytes': ZipEncoder().encode(out),
+    'index': existingNames.length,
+  };
 }
 
 /// ثابت کردن سرستون (`freezeTop`) و راست‌چین کردن برگه (`rtl`).
