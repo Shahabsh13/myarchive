@@ -1,9 +1,11 @@
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:open_filex/open_filex.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/dates.dart';
 import '../../core/highlight.dart';
@@ -28,6 +30,10 @@ const double _headerHeight = 28;
 const int _minGridColumns = 12;
 const int _minGridRows = 60;
 
+/// کمینه و بیشینهٔ بزرگ‌نمایی جدول با دو انگشت یا دکمه‌های Zoom.
+const double _minGridZoom = 0.5;
+const double _maxGridZoom = 2.0;
+
 /// نمایشگر سبک اکسل داخل برنامه، شبیه خود اکسل.
 ///
 /// فقط‌خواندنی و بدون پکیج سنگین: همان خوانندهٔ XLSX که برای استخراج متن
@@ -37,16 +43,23 @@ class XlsxViewer extends StatefulWidget {
   const XlsxViewer({
     super.key,
     required this.record,
-    this.maxRows = 500,
-    this.maxColumns = 40,
+    this.maxRows = 5000,
+    this.maxColumns = 100,
     this.height = 300,
     this.highlight,
     this.editing = false,
     this.onEditCell,
     this.onSelect,
     this.showGrid = true,
+    this.showHeadings = true,
+    this.showFormulaBar = true,
     this.initialSheet = 0,
     this.onAddSheet,
+    this.zoomNotifier,
+    this.filterColumn,
+    this.filterText,
+    this.findNotifier,
+    this.showFormulas = false,
   });
 
   final FileRecord record;
@@ -63,14 +76,33 @@ class XlsxViewer extends StatefulWidget {
   /// نمایش یا پنهان کردن خطوط شبکهٔ جدول.
   final bool showGrid;
 
+  /// نمایش یا پنهان کردن حروف ستون‌ها و شمارهٔ ردیف‌ها.
+  final bool showHeadings;
+
+  /// نمایش یا پنهان کردن نوار نام خانه و فرمول بالای جدول.
+  final bool showFormulaBar;
+
   /// برگه‌ای که اول باز می‌شود.
   final int initialSheet;
 
   /// با زدن «+» پایین جدول صدا زده می‌شود؛ اگر null باشد دکمهٔ + نیست.
   final Future<void> Function()? onAddSheet;
 
+  /// بزرگ‌نمایی جدول؛ با دو انگشت هم عوض می‌شود و نوار ابزار هم آن را می‌بیند.
+  final ValueNotifier<double>? zoomNotifier;
+
+  /// فیلتر نمایشی: فقط سطرهایی که خانهٔ این ستون شامل این متن باشد دیده می‌شوند.
+  final int? filterColumn;
+  final String? filterText;
+
+  /// درخواست جستجو از نوار ابزار؛ متن را می‌گیرد و اولین خانهٔ منطبق را انتخاب می‌کند.
+  final ValueNotifier<String?>? findNotifier;
+
   /// عبارتی که از جستجو آمده و باید در سلول‌ها هایلایت شود.
   final String? highlight;
+
+  /// نمایش متن فرمول به‌جای نتیجهٔ خانه‌ها (مثل Show Formulas در اکسل).
+  final bool showFormulas;
 
   /// اگر null باشد، جدول بقیهٔ ارتفاع موجود را پر می‌کند (حالت تمام‌صفحه).
   final double? height;
@@ -89,23 +121,302 @@ class _XlsxViewerState extends State<XlsxViewer> {
   final ScrollController _headerScroll = ScrollController();
   final ScrollController _bodyScroll = ScrollController();
   final ScrollController _rowScroll = ScrollController();
+  final ScrollController _rowNumberScroll = ScrollController();
   bool _syncing = false;
+
+  /// بزرگ‌نمایی جدول؛ خانه‌ها و سرستون‌ها با هم بزرگ می‌شوند.
+  double _zoom = 1.0;
+  final Map<int, Offset> _pointers = <int, Offset>{};
+  double _pinchStartDistance = 0;
+  double _pinchStartZoom = 1.0;
+
+  /// خانه‌ای که مستقیم در حال تایپ در آن هستیم (ویرایش داخل خود خانه).
+  int? _editingRow;
+  int? _editingColumn;
+  TextEditingController? _cellController;
+  FocusNode? _cellFocus;
+  String _editingOriginal = '';
+
+  /// نوار فرمول: مقدار یا فرمول خانهٔ انتخاب‌شده را نشان می‌دهد و قابل ویرایش است.
+  final TextEditingController _formulaController = TextEditingController();
+  final FocusNode _formulaFocus = FocusNode();
+  String _formulaCellRef = '';
+  String _formulaSyncedValue = '';
+  String _formulaStartText = '';
+  int _formulaSheet = 0;
 
   @override
   void initState() {
     super.initState();
     _selectedSheet = widget.initialSheet;
+    _zoom = (widget.zoomNotifier?.value ?? 1.0)
+        .clamp(_minGridZoom, _maxGridZoom)
+        .toDouble();
+    widget.zoomNotifier?.addListener(_onExternalZoom);
+    widget.findNotifier?.addListener(_onFindRequest);
+    _formulaFocus.addListener(_onFormulaFocusChange);
     _bodyScroll.addListener(_syncFromBody);
     _headerScroll.addListener(_syncFromHeader);
+    _rowScroll.addListener(_syncNumbers);
     _load();
   }
 
   @override
   void dispose() {
+    widget.zoomNotifier?.removeListener(_onExternalZoom);
+    widget.findNotifier?.removeListener(_onFindRequest);
+    _formulaFocus.removeListener(_onFormulaFocusChange);
+    _formulaFocus.dispose();
+    _formulaController.dispose();
+    _cellFocus?.removeListener(_onCellFocusChange);
+    _cellFocus?.dispose();
+    _cellController?.dispose();
     _headerScroll.dispose();
     _bodyScroll.dispose();
     _rowScroll.dispose();
+    _rowNumberScroll.dispose();
     super.dispose();
+  }
+
+  /// شروع تایپ در خود خانه (به‌جای کادر وسط صفحه).
+  void _beginEdit(int row, int column, String value) {
+    if (!widget.editing) return;
+    if (_editingRow == row && _editingColumn == column) {
+      _cellFocus?.requestFocus();
+      return;
+    }
+    _commitEdit();
+    final controller = TextEditingController(text: value);
+    final focus = FocusNode();
+    focus.addListener(_onCellFocusChange);
+    setState(() {
+      _editingRow = row;
+      _editingColumn = column;
+      _editingOriginal = value;
+      _cellController = controller;
+      _cellFocus = focus;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (_cellFocus == focus) focus.requestFocus();
+    });
+  }
+
+  void _onCellFocusChange() {
+    final focus = _cellFocus;
+    if (focus != null && !focus.hasFocus) _commitEdit();
+  }
+
+  /// پایان تایپ: اگر مقدار عوض شده باشد، در فایل ذخیره می‌شود.
+  void _commitEdit() {
+    final controller = _cellController;
+    final row = _editingRow;
+    final column = _editingColumn;
+    final focus = _cellFocus;
+    if (controller == null || row == null || column == null) return;
+    final value = controller.text;
+    final original = _editingOriginal;
+    focus?.removeListener(_onCellFocusChange);
+    _cellFocus = null;
+    _cellController = null;
+    _editingRow = null;
+    _editingColumn = null;
+    focus?.unfocus();
+    if (mounted) setState(() {});
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      controller.dispose();
+      focus?.dispose();
+    });
+    if (value.trim() != original.trim()) {
+      widget.onEditCell?.call(_selectedSheet, row, column, value);
+    }
+  }
+
+  void _onExternalZoom() {
+    final value = widget.zoomNotifier?.value;
+    if (value != null) _applyZoom(value);
+  }
+
+  Future<void> _openCellLink(String? link) async {
+    if (link == null || link.isEmpty) return;
+    final uri = Uri.tryParse(link);
+    if (uri == null) return;
+    try {
+      final opened = await launchUrl(uri, mode: LaunchMode.externalApplication);
+      if (!opened && mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('پیوند باز نشد')));
+      }
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('پیوند باز نشد')));
+    }
+  }
+
+  void _syncFormulaBar(String ref, String value) {
+    if (_formulaFocus.hasFocus) return;
+    if (_formulaCellRef == ref && _formulaSyncedValue == value) return;
+    _formulaCellRef = ref;
+    _formulaSyncedValue = value;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _formulaFocus.hasFocus) return;
+      _formulaController.text = value;
+    });
+  }
+
+  void _onFormulaFocusChange() {
+    if (_formulaFocus.hasFocus) {
+      _formulaStartText = _formulaController.text;
+      _formulaSheet = _selectedSheet;
+    } else {
+      _commitFormulaBar();
+    }
+  }
+
+  /// ذخیرهٔ متن نوار فرمول در خانهٔ انتخاب‌شده (اگر عوض شده باشد).
+  void _commitFormulaBar() {
+    if (!widget.editing) return;
+    final text = _formulaController.text;
+    if (text.trim() == _formulaStartText.trim()) return;
+    _formulaStartText = text;
+    final match = RegExp(
+      r'^([A-Z]+)(\d+)$',
+    ).firstMatch(_formulaCellRef);
+    if (match == null) return;
+    var column = 0;
+    for (final code in match.group(1)!.codeUnits) {
+      column = column * 26 + (code - 64);
+    }
+    column -= 1;
+    final row = int.parse(match.group(2)!) - 1;
+    if (column < 0 || row < 0) return;
+    widget.onEditCell?.call(_formulaSheet, row, column, text);
+  }
+
+  void _onFindRequest() {
+    final query = widget.findNotifier?.value?.trim().toLowerCase() ?? '';
+    if (query.isEmpty) return;
+    final sheets = _sheets;
+    if (sheets == null || sheets.isEmpty) return;
+    final sheet = sheets[_selectedSheet.clamp(0, sheets.length - 1)];
+    final rows = (sheet['rows'] as List).cast<List<String>>();
+    var foundRow = -1;
+    var foundCol = -1;
+    if (rows.isNotEmpty) {
+      var maxCols = 1;
+      for (final row in rows) {
+        if (row.length > maxCols) maxCols = row.length;
+      }
+      final total = rows.length * maxCols;
+      final start = _selectedRow * maxCols + _selectedColumn + 1;
+      for (var step = 0; step < total; step++) {
+        final index = (start + step) % total;
+        final r = index ~/ maxCols;
+        final c = index % maxCols;
+        final cell = c < rows[r].length ? rows[r][c] : '';
+        if (cell.toLowerCase().contains(query)) {
+          foundRow = r;
+          foundCol = c;
+          break;
+        }
+      }
+    }
+    if (foundRow < 0 || foundCol < 0) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('متنی پیدا نشد')));
+      }
+      widget.findNotifier?.value = null;
+      return;
+    }
+    _commitEdit();
+    setState(() {
+      _selectedRow = foundRow;
+      _selectedColumn = foundCol;
+    });
+    widget.onSelect?.call(_selectedSheet, foundRow, foundCol);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (_rowScroll.hasClients) {
+        _rowScroll.jumpTo(
+          (foundRow * _cellHeight * _zoom)
+              .clamp(0.0, _rowScroll.position.maxScrollExtent),
+        );
+      }
+      if (_bodyScroll.hasClients) {
+        _bodyScroll.jumpTo(
+          (foundCol * _cellWidth * _zoom)
+              .clamp(0.0, _bodyScroll.position.maxScrollExtent),
+        );
+      }
+    });
+    widget.findNotifier?.value = null;
+  }
+
+  void _applyZoom(double value) {
+    final next = value.clamp(_minGridZoom, _maxGridZoom).toDouble();
+    if ((next - _zoom).abs() < 0.001) return;
+    final ratio = next / _zoom;
+    final h = _bodyScroll.hasClients ? _bodyScroll.offset : 0.0;
+    final v = _rowScroll.hasClients ? _rowScroll.offset : 0.0;
+    setState(() => _zoom = next);
+    final notifier = widget.zoomNotifier;
+    if (notifier != null && notifier.value != next) notifier.value = next;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (_bodyScroll.hasClients) {
+        _bodyScroll.jumpTo(
+          (h * ratio).clamp(0.0, _bodyScroll.position.maxScrollExtent),
+        );
+      }
+      if (_rowScroll.hasClients) {
+        _rowScroll.jumpTo(
+          (v * ratio).clamp(0.0, _rowScroll.position.maxScrollExtent),
+        );
+      }
+    });
+  }
+
+  void _onPointerDown(PointerDownEvent event) {
+    _pointers[event.pointer] = event.localPosition;
+    if (_pointers.length == 2) {
+      _pinchStartDistance = _pointerDistance();
+      _pinchStartZoom = _zoom;
+    }
+  }
+
+  void _onPointerMove(PointerMoveEvent event) {
+    if (!_pointers.containsKey(event.pointer)) return;
+    _pointers[event.pointer] = event.localPosition;
+    if (_pointers.length != 2 || _pinchStartDistance <= 0) return;
+    final distance = _pointerDistance();
+    if (distance <= 0) return;
+    _applyZoom(_pinchStartZoom * distance / _pinchStartDistance);
+  }
+
+  void _onPointerEnd(PointerEvent event) {
+    _pointers.remove(event.pointer);
+    if (_pointers.length < 2) _pinchStartDistance = 0;
+  }
+
+  double _pointerDistance() {
+    final points = _pointers.values.take(2).toList(growable: false);
+    if (points.length < 2) return 0;
+    return (points[0] - points[1]).distance;
+  }
+
+  void _syncNumbers() {
+    if (!_rowScroll.hasClients || !_rowNumberScroll.hasClients) return;
+    final position = _rowNumberScroll.position;
+    if (!position.hasContentDimensions) return;
+    final target =
+        _rowScroll.offset.clamp(0.0, position.maxScrollExtent).toDouble();
+    if ((_rowNumberScroll.offset - target).abs() < 0.5) return;
+    _rowNumberScroll.jumpTo(target);
   }
 
   void _syncFromBody() {
@@ -203,12 +514,32 @@ class _XlsxViewerState extends State<XlsxViewer> {
     final cellValue = selRow < rows.length && selCol < rows[selRow].length
         ? rows[selRow][selCol]
         : '';
+    final formulas =
+        ((sheet['formulas'] as Map?) ?? const {}).cast<String, String>();
+    final links =
+        ((sheet['links'] as Map?) ?? const {}).cast<String, String>();
+    _syncFormulaBar(cellRef, formulas[cellRef] ?? cellValue);
+    final cellStyles =
+        ((sheet['styles'] as Map?) ?? const {}).cast<String, Map<String, dynamic>>();
+    final filterColumn = widget.filterColumn;
+    final filterText = widget.filterText?.trim().toLowerCase() ?? '';
+    final filtering = filterColumn != null && filterText.isNotEmpty;
+    final displayRows = <int>[];
+    for (var r = 0; r < rowCount; r++) {
+      if (filtering) {
+        final row = r < rows.length ? rows[r] : const <String>[];
+        final cell = filterColumn < row.length ? row[filterColumn] : '';
+        if (!cell.toLowerCase().contains(filterText)) continue;
+      }
+      displayRows.add(r);
+    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         // نوار نام خانه.
-        Container(
+        if (widget.showFormulaBar)
+          Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
           decoration: BoxDecoration(
             color: Colors.white,
@@ -236,12 +567,55 @@ class _XlsxViewerState extends State<XlsxViewer> {
               ),
               const SizedBox(width: 8),
               Expanded(
-                child: Text(
-                  cellValue.trim().isEmpty ? '—' : cellValue.trim(),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  textDirection: TextDirection.rtl,
-                  style: const TextStyle(fontSize: 12.5),
+                child: Row(
+                  children: [
+                    Text(
+                      'fx',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontStyle: FontStyle.italic,
+                        fontWeight: FontWeight.w700,
+                        color: _excelGreen.withValues(alpha: 0.75),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: widget.editing
+                          ? TextField(
+                              controller: _formulaController,
+                              focusNode: _formulaFocus,
+                              textDirection: TextDirection.ltr,
+                              textInputAction: TextInputAction.done,
+                              onSubmitted: (_) {
+                                _commitFormulaBar();
+                                _formulaFocus.unfocus();
+                              },
+                              onTapOutside: (_) => _formulaFocus.unfocus(),
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                color: Color(0xFF1E2B24),
+                              ),
+                              decoration: const InputDecoration(
+                                isDense: true,
+                                filled: false,
+                                hintText: 'مقدار یا فرمول خانه',
+                                contentPadding: EdgeInsets.zero,
+                                border: InputBorder.none,
+                                enabledBorder: InputBorder.none,
+                                focusedBorder: InputBorder.none,
+                              ),
+                            )
+                          : Text(
+                              cellValue.trim().isEmpty
+                                  ? '—'
+                                  : cellValue.trim(),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              textDirection: TextDirection.rtl,
+                              style: const TextStyle(fontSize: 12.5),
+                            ),
+                    ),
+                  ],
                 ),
               ),
             ],
@@ -256,14 +630,21 @@ class _XlsxViewerState extends State<XlsxViewer> {
               border: Border.all(color: _gridLine),
             ),
             clipBehavior: Clip.antiAlias,
+            child: Listener(
+              behavior: HitTestBehavior.translucent,
+              onPointerDown: _onPointerDown,
+              onPointerMove: _onPointerMove,
+              onPointerUp: _onPointerEnd,
+              onPointerCancel: _onPointerEnd,
             child: Column(
               children: [
+                if (widget.showHeadings)
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Container(
-                      width: _indexWidth,
-                      height: _headerHeight,
+                        width: _indexWidth * _zoom,
+                        height: _headerHeight * _zoom,
                       decoration: const BoxDecoration(
                         color: _headerBg,
                         border: Border(
@@ -272,9 +653,9 @@ class _XlsxViewerState extends State<XlsxViewer> {
                         ),
                       ),
                       alignment: Alignment.center,
-                      child: const Icon(
+                        child: Icon(
                         Icons.table_chart_outlined,
-                        size: 14,
+                          size: 14 * _zoom,
                         color: _excelGreen,
                       ),
                     ),
@@ -293,25 +674,36 @@ class _XlsxViewerState extends State<XlsxViewer> {
                   ],
                 ),
                 Expanded(
-                  child: SingleChildScrollView(
-                    controller: _rowScroll,
                     child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            for (var r = 0; r < rowCount; r++)
-                              _rowNumber(r, r == selRow),
-                          ],
+                        if (widget.showHeadings)
+                        SizedBox(
+                          width: _indexWidth * _zoom,
+                          child: ListView.builder(
+                            controller: _rowNumberScroll,
+                            physics: const NeverScrollableScrollPhysics(),
+                            itemExtent: _cellHeight * _zoom,
+                            itemCount: displayRows.length,
+                            itemBuilder: (context, index) {
+                              final r = displayRows[index];
+                              return _rowNumber(r, r == selRow);
+                            },
+                          ),
                         ),
                         Expanded(
                           child: SingleChildScrollView(
                             scrollDirection: Axis.horizontal,
                             controller: _bodyScroll,
-                            child: Column(
-                              children: [
-                                for (var r = 0; r < rowCount; r++)
-                                  Row(
+                            child: SizedBox(
+                              width: columns * _cellWidth * _zoom,
+                              child: ListView.builder(
+                                controller: _rowScroll,
+                                itemExtent: _cellHeight * _zoom,
+                                itemCount: displayRows.length,
+                                itemBuilder: (context, index) {
+                                  final r = displayRows[index];
+                                  return Row(
                                     children: [
                                       for (var c = 0; c < columns; c++)
                                         _cell(
@@ -320,15 +712,23 @@ class _XlsxViewerState extends State<XlsxViewer> {
                                           c,
                                           sheet: safeSheet,
                                           selected: r == selRow && c == selCol,
+                                          style: cellStyles[
+                                              '${_columnName(c)}${r + 1}'],
+                                          link: links[
+                                              '${_columnName(c)}${r + 1}'],
+                                          formulaText: widget.showFormulas
+                                              ? formulas[
+                                                    '${_columnName(c)}${r + 1}']
+                                              : null,
                                         ),
                                     ],
-                                  ),
-                              ],
+                                  );
+                                },
                             ),
                           ),
                         ),
-                      ],
                     ),
+                      ],
                   ),
                 ),
                 // نوار برگه‌ها، پایین مثل اکسل.
@@ -351,6 +751,7 @@ class _XlsxViewerState extends State<XlsxViewer> {
                                       'شیت ${i + 1}',
                                   i == safeSheet,
                                   () {
+                                    _commitEdit();
                                     setState(() {
                                       _selectedSheet = i;
                                       _selectedRow = 0;
@@ -363,6 +764,12 @@ class _XlsxViewerState extends State<XlsxViewer> {
                                     if (_headerScroll.hasClients) {
                                       _headerScroll.jumpTo(0);
                                     }
+                                      if (_rowScroll.hasClients) {
+                                        _rowScroll.jumpTo(0);
+                                      }
+                                      if (_rowNumberScroll.hasClients) {
+                                        _rowNumberScroll.jumpTo(0);
+                                      }
                                   },
                                 ),
                             ],
@@ -377,7 +784,8 @@ class _XlsxViewerState extends State<XlsxViewer> {
                             alignment: Alignment.center,
                             decoration: const BoxDecoration(
                               color: Colors.white,
-                              border: Border(left: BorderSide(color: _gridLine)),
+                                border:
+                                    Border(left: BorderSide(color: _gridLine)),
                             ),
                             child: const Icon(
                               Icons.add,
@@ -406,6 +814,7 @@ class _XlsxViewerState extends State<XlsxViewer> {
             ),
           ),
         ),
+        ),
         const SizedBox(height: 4),
       ],
     );
@@ -421,8 +830,8 @@ class _XlsxViewerState extends State<XlsxViewer> {
         widget.onSelect?.call(_selectedSheet, _selectedRow, column);
       },
       child: Container(
-        width: _cellWidth,
-        height: _headerHeight,
+        width: _cellWidth * _zoom,
+        height: _headerHeight * _zoom,
         alignment: Alignment.center,
         decoration: BoxDecoration(
           color: selected ? _excelGreen : _headerBg,
@@ -434,7 +843,7 @@ class _XlsxViewerState extends State<XlsxViewer> {
         child: Text(
           _columnName(column),
           style: TextStyle(
-            fontSize: 12,
+            fontSize: 12 * _zoom,
             fontWeight: FontWeight.w700,
             color: selected ? Colors.white : _excelGreen,
           ),
@@ -458,8 +867,8 @@ class _XlsxViewerState extends State<XlsxViewer> {
         widget.onSelect?.call(_selectedSheet, row, _selectedColumn);
       },
       child: Container(
-        width: _indexWidth,
-        height: _cellHeight,
+        width: _indexWidth * _zoom,
+        height: _cellHeight * _zoom,
         alignment: Alignment.center,
         decoration: BoxDecoration(
           color: selected ? _excelGreen : _headerBg,
@@ -471,7 +880,7 @@ class _XlsxViewerState extends State<XlsxViewer> {
         child: Text(
           '${row + 1}',
           style: TextStyle(
-            fontSize: 11.5,
+            fontSize: 11.5 * _zoom,
             fontWeight: FontWeight.w600,
             color: selected ? Colors.white : _excelGreen,
           ),
@@ -480,68 +889,210 @@ class _XlsxViewerState extends State<XlsxViewer> {
     );
   }
 
+  String _formatCellValue(String value, Map<String, dynamic>? style) {
+    final format = style?['numberFormat'] as String?;
+    if (format == null || format == 'general' || value.trim().isEmpty) {
+      return value;
+    }
+    final number = double.tryParse(value.trim().replaceAll(',', ''));
+    if (number == null) return value;
+    switch (format) {
+      case 'percent':
+        return '${_trimNumber(number * 100)}%';
+      case 'thousands':
+        return _thousands(number);
+      case 'decimal':
+        return number.toStringAsFixed(2);
+      case 'currency':
+        return '\$${number.toStringAsFixed(2)}';
+      case 'date':
+        final date = DateTime.utc(
+          1899,
+          12,
+          30,
+        ).add(Duration(days: number.floor()));
+        String two(int value) => value.toString().padLeft(2, '0');
+        return '${date.year}/${two(date.month)}/${two(date.day)}';
+    }
+    return value;
+  }
+
+  String _trimNumber(double value) {
+    final text = value.toStringAsFixed(2);
+    if (text.contains('.')) {
+      return text
+          .replaceFirst(RegExp(r'0+$'), '')
+          .replaceFirst(RegExp(r'\.$'), '');
+    }
+    return text;
+  }
+
+  String _thousands(double value) {
+    final rounded = value.round();
+    final sign = rounded < 0 ? '-' : '';
+    final digits = rounded.abs().toString();
+    final buffer = StringBuffer();
+    for (var i = 0; i < digits.length; i++) {
+      if (i > 0 && (digits.length - i) % 3 == 0) buffer.write(',');
+      buffer.write(digits[i]);
+    }
+    return '$sign$buffer';
+  }
+
   Widget _cell(
     List<List<String>> rows,
     int row,
     int column, {
     required int sheet,
     required bool selected,
+    Map<String, dynamic>? style,
+    String? link,
+    String? formulaText,
   }) {
-    final value =
-        row < rows.length && column < rows[row].length ? rows[row][column] : '';
+    final value = formulaText ??
+        (row < rows.length && column < rows[row].length
+            ? rows[row][column]
+            : '');
     final trimmed = value.trim();
     final matched = textMatchesQuery(trimmed, widget.highlight);
     final isNumber = double.tryParse(
           DualDate.persianDigits(trimmed).replaceAll(',', ''),
         ) !=
         null;
+    final cellStyle = style ?? const <String, dynamic>{};
+    final fontColor = cellStyle['color'] as String?;
+    final fillColor = cellStyle['fill'] as String?;
+    final fontSize = (cellStyle['fontSize'] as num?)?.toDouble();
+    final align = cellStyle['align'] as String?;
+    final bold = cellStyle['bold'] == true;
+    final italic = cellStyle['italic'] == true;
+    final underline = cellStyle['underline'] == true;
+    final fontFamily = cellStyle['fontFamily'] as String?;
+    final wrap = cellStyle['wrap'] == true;
+    final border = cellStyle['border'] == true;
+    final hasLink = link != null && link.isNotEmpty;
+    final displayValue = hasLink && value.trim().isEmpty
+        ? link
+        : _formatCellValue(value, cellStyle);
+    final isEditing = widget.editing &&
+        _editingRow == row &&
+        _editingColumn == column &&
+        _cellController != null;
+    final AlignmentGeometry? alignment;
+    if (isEditing) {
+      alignment = null;
+    } else if (align == 'center') {
+      alignment = Alignment.center;
+    } else if (align == 'left') {
+      alignment = Alignment.centerLeft;
+    } else if (align == 'right') {
+      alignment = Alignment.centerRight;
+    } else {
+      alignment = isNumber
+          ? AlignmentDirectional.centerStart
+          : AlignmentDirectional.centerEnd;
+    }
     return GestureDetector(
       onTap: () {
+        final wasSelected =
+            _selectedRow == row && _selectedColumn == column;
         setState(() {
           _selectedRow = row;
           _selectedColumn = column;
         });
         widget.onSelect?.call(sheet, row, column);
-        if (widget.editing) {
-          widget.onEditCell?.call(sheet, row, column, value);
+        // لمس اول فقط انتخاب می‌کند؛ لمس دوم ویرایش یا باز کردن پیوند را باز می‌کند.
+        if (widget.editing && wasSelected) {
+          if (hasLink) {
+            _openCellLink(link);
+          } else {
+            _beginEdit(row, column, value);
+          }
         }
       },
       child: Container(
-        width: _cellWidth,
-        height: _cellHeight,
-        padding: const EdgeInsets.symmetric(horizontal: 8),
-        alignment: isNumber
-            ? AlignmentDirectional.centerStart
-            : AlignmentDirectional.centerEnd,
+        width: _cellWidth * _zoom,
+        height: _cellHeight * _zoom,
+        padding: EdgeInsets.symmetric(horizontal: 8 * _zoom),
+        alignment: alignment,
         decoration: BoxDecoration(
           color: matched
               ? const Color(0xFFFFE58A)
-              : (selected ? _excelGreen.withValues(alpha: 0.06) : Colors.white),
-          border: Border(
-            left: BorderSide(
-              color: widget.showGrid ? _gridLine : Colors.transparent,
-            ),
-            bottom: BorderSide(
-              color: widget.showGrid ? _gridLine : Colors.transparent,
-            ),
-            top: selected
-                ? const BorderSide(color: _excelGreen, width: 2)
-                : BorderSide.none,
-            right: selected
-                ? const BorderSide(color: _excelGreen, width: 2)
-                : BorderSide.none,
-          ),
+              : (fillColor != null
+                    ? (_hexColor(fillColor) ?? Colors.white)
+                    : (selected
+                          ? _excelGreen.withValues(alpha: 0.06)
+                          : Colors.white)),
+          border: border && !selected
+              ? Border.all(color: const Color(0xFF404040), width: 1)
+              : Border(
+                  left: BorderSide(
+                    color: widget.showGrid ? _gridLine : Colors.transparent,
+                  ),
+                  bottom: BorderSide(
+                    color: widget.showGrid ? _gridLine : Colors.transparent,
+                  ),
+                  top: selected
+                      ? const BorderSide(color: _excelGreen, width: 2)
+                      : BorderSide.none,
+                  right: selected
+                      ? const BorderSide(color: _excelGreen, width: 2)
+                      : BorderSide.none,
+                ),
         ),
-        child: Text(
-          value,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-            fontSize: 11.5,
-            color: selected ? _excelGreen : const Color(0xFF1E2B24),
-            fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-          ),
-        ),
+        child: isEditing
+            ? Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: SizedBox(
+                  width: double.infinity,
+                  child: TextField(
+                    controller: _cellController,
+                    focusNode: _cellFocus,
+                    textAlign: isNumber ? TextAlign.start : TextAlign.right,
+                    textInputAction: TextInputAction.done,
+                    onSubmitted: (_) => _commitEdit(),
+                    onTapOutside: (_) => _cellFocus?.unfocus(),
+                    style: TextStyle(
+                      fontSize: (fontSize ?? 11.5) * _zoom,
+                      fontFamily: fontFamily,
+                      color: _hexColor(fontColor) ?? _excelGreen,
+                      fontWeight: FontWeight.w600,
+                      fontStyle:
+                          italic ? FontStyle.italic : FontStyle.normal,
+                    ),
+                    decoration: const InputDecoration(
+                      isDense: true,
+                      filled: false,
+                      contentPadding: EdgeInsets.zero,
+                      border: InputBorder.none,
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: InputBorder.none,
+                    ),
+                  ),
+                ),
+              )
+            : Text(
+                displayValue,
+                maxLines: wrap ? 2 : 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: (fontSize ?? 11.5) * _zoom,
+                  fontFamily: fontFamily,
+                  color: hasLink
+                      ? const Color(0xFF2F6FCC)
+                      : (_hexColor(fontColor) ??
+                            (selected
+                                ? _excelGreen
+                                : const Color(0xFF1E2B24))),
+                  fontWeight: (bold || selected)
+                      ? FontWeight.w700
+                      : FontWeight.w400,
+                  fontStyle: italic ? FontStyle.italic : FontStyle.normal,
+                  decoration: (underline || hasLink)
+                      ? TextDecoration.underline
+                      : TextDecoration.none,
+                ),
+              ),
       ),
     );
   }
@@ -601,11 +1152,37 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
   int _row = 0;
   int _column = 0;
   int _tab = 0;
-  double _zoom = 1.0;
+  final ValueNotifier<double> _zoom = ValueNotifier<double>(1.0);
   bool _showGrid = true;
   bool _frozen = false;
   bool _rtl = false;
+  bool _sheetProtected = false;
+  bool _workbookProtected = false;
+  int? _protectionSheet;
+  bool _freezeColumn = false;
+  int? _viewSheet;
+  bool _showHeadings = true;
+  bool _showFormulaBar = true;
   bool _busy = false;
+  int? _filterColumn;
+  String _filterText = '';
+  final ValueNotifier<String?> _findRequest = ValueNotifier<String?>(null);
+  bool _showFormulas = false;
+  List<String> _watchRefs = [];
+  String? _clipValue;
+  Map<String, dynamic>? _clipStyle;
+  bool _clipCut = false;
+  bool _formatPainter = false;
+  int? _clipRow;
+  int? _clipColumn;
+  String? _textBox;
+
+  @override
+  void dispose() {
+    _zoom.dispose();
+    _findRequest.dispose();
+    super.dispose();
+  }
 
   /// ساختن برگهٔ تازه با دکمهٔ «+» پایین جدول؛ نام خودکار مثل Sheet1.
   Future<void> _addSheet() async {
@@ -718,10 +1295,16 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     Map<String, dynamic> current = const {
       'bold': false,
       'italic': false,
+      'underline': false,
       'color': null,
       'fill': null,
       'align': null,
       'percent': false,
+      'fontSize': null,
+      'fontFamily': null,
+      'wrap': false,
+      'border': false,
+      'numberFormat': 'general',
     };
     try {
       final file = await Services.store.absolute(_record.storedPath);
@@ -736,7 +1319,14 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     if (!mounted) return;
     var bold = current['bold'] == true;
     var italic = current['italic'] == true;
-    var percent = current['percent'] == true;
+    var underline = current['underline'] == true;
+    var fontSize = (current['fontSize'] as num?)?.toDouble();
+    var numberFormat = current['percent'] == true
+        ? 'percent'
+        : ((current['numberFormat'] as String?) ?? 'general');
+    var fontFamily = current['fontFamily'] as String?;
+    var wrap = current['wrap'] == true;
+    var border = current['border'] == true;
     var align = (current['align'] as String?) ?? '';
     var color = current['color'] as String?;
     var fill = current['fill'] as String?;
@@ -772,9 +1362,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                     vertical: 6,
                   ),
                   decoration: BoxDecoration(
-                    color: active
-                        ? AppTheme.primary
-                        : const Color(0xFFF3F6F4),
+                    color: active ? AppTheme.primary : const Color(0xFFF3F6F4),
                     borderRadius: BorderRadius.circular(9),
                   ),
                   child: Text(
@@ -782,9 +1370,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                     style: TextStyle(
                       fontSize: 11.5,
                       fontWeight: FontWeight.w700,
-                      color: active
-                          ? Colors.white
-                          : const Color(0xFF44544B),
+                      color: active ? Colors.white : const Color(0xFF44544B),
                     ),
                   ),
                 ),
@@ -804,7 +1390,8 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                     color: _hexColor(hex),
                     borderRadius: BorderRadius.circular(7),
                     border: Border.all(
-                      color: active ? AppTheme.primary : const Color(0xFFDDE3DE),
+                      color:
+                          active ? AppTheme.primary : const Color(0xFFDDE3DE),
                       width: active ? 2.5 : 1,
                     ),
                   ),
@@ -828,8 +1415,77 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                       chip('ایتالیک', italic, () {
                         setDialogState(() => italic = !italic);
                       }),
-                      chip('درصد', percent, () {
-                        setDialogState(() => percent = !percent);
+                      chip('زیرخط', underline, () {
+                        setDialogState(() => underline = !underline);
+                      }),
+                      chip('شکستن متن', wrap, () {
+                        setDialogState(() => wrap = !wrap);
+                      }),
+                      chip('خط دور', border, () {
+                        setDialogState(() => border = !border);
+                      }),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  const Text('اندازهٔ فونت',
+                      style: TextStyle(
+                          fontSize: 11.5, fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 4),
+                  Wrap(
+                    children: [
+                      for (final size in const [10, 11, 12, 14, 16, 18])
+                        chip('$size', fontSize == size, () {
+                          setDialogState(() {
+                            fontSize = fontSize == size ? null : size.toDouble();
+                          });
+                        }),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  const Text('نوع فونت',
+                      style: TextStyle(
+                          fontSize: 11.5, fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 4),
+                  Wrap(
+                    children: [
+                      chip('پیش‌فرض', fontFamily == null, () {
+                        setDialogState(() => fontFamily = null);
+                      }),
+                      for (final font in const [
+                        'Arial',
+                        'Calibri',
+                        'Tahoma',
+                        'Vazirmatn',
+                      ])
+                        chip(font, fontFamily == font, () {
+                          setDialogState(() => fontFamily = font);
+                        }),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  const Text('قالب عدد',
+                      style: TextStyle(
+                          fontSize: 11.5, fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 4),
+                  Wrap(
+                    children: [
+                      chip('معمولی', numberFormat == 'general', () {
+                        setDialogState(() => numberFormat = 'general');
+                      }),
+                      chip('درصد', numberFormat == 'percent', () {
+                        setDialogState(() => numberFormat = 'percent');
+                      }),
+                      chip('هزارگان', numberFormat == 'thousands', () {
+                        setDialogState(() => numberFormat = 'thousands');
+                      }),
+                      chip('دو رقم اعشار', numberFormat == 'decimal', () {
+                        setDialogState(() => numberFormat = 'decimal');
+                      }),
+                      chip('پول', numberFormat == 'currency', () {
+                        setDialogState(() => numberFormat = 'currency');
+                      }),
+                      chip('تاریخ', numberFormat == 'date', () {
+                        setDialogState(() => numberFormat = 'date');
                       }),
                     ],
                   ),
@@ -837,28 +1493,36 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                   Wrap(
                     children: [
                       chip('راست', align == 'right', () {
-                        setDialogState(() => align = align == 'right' ? '' : 'right');
+                        setDialogState(
+                            () => align = align == 'right' ? '' : 'right');
                       }),
                       chip('وسط', align == 'center', () {
-                        setDialogState(() => align = align == 'center' ? '' : 'center');
+                        setDialogState(
+                            () => align = align == 'center' ? '' : 'center');
                       }),
                       chip('چپ', align == 'left', () {
-                        setDialogState(() => align = align == 'left' ? '' : 'left');
+                        setDialogState(
+                            () => align = align == 'left' ? '' : 'left');
                       }),
                     ],
                   ),
                   const SizedBox(height: 10),
-                  const Text('رنگ متن', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
+                  const Text('رنگ متن',
+                      style: TextStyle(
+                          fontSize: 11.5, fontWeight: FontWeight.w700)),
                   const SizedBox(height: 4),
                   Wrap(
                     children: [
                       for (final hex in colors)
                         swatch(hex, color == hex, () {
-                          setDialogState(() => color = color == hex ? null : hex);
+                          setDialogState(
+                              () => color = color == hex ? null : hex);
                         }),
                     ],
                   ),
-                  const Text('رنگ زمینه', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
+                  const Text('رنگ زمینه',
+                      style: TextStyle(
+                          fontSize: 11.5, fontWeight: FontWeight.w700)),
                   const SizedBox(height: 4),
                   Wrap(
                     children: [
@@ -889,7 +1553,12 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     await _saveCellStyle({
       'bold': bold,
       'italic': italic,
-      'percent': percent,
+      'underline': underline,
+      'fontSize': fontSize,
+      'fontFamily': fontFamily,
+      'wrap': wrap,
+      'border': border,
+      'numberFormat': numberFormat,
       'align': align.isEmpty ? null : align,
       'color': color,
       'fill': fill,
@@ -1056,23 +1725,170 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     );
   }
 
-  Future<void> _openAutoSumDialog() async {
+  /// نام توابع پشتیبانی‌شده و توضیح کوتاه فارسی برای کادر Insert Function.
+  static const _formulaHelp = <(String, String)>[
+    ('SUM', 'جمع محدوده'),
+    ('AVERAGE', 'میانگین'),
+    ('COUNT', 'تعداد خانه‌های عددی'),
+    ('COUNTA', 'تعداد خانه‌های پر'),
+    ('MIN', 'کمترین مقدار'),
+    ('MAX', 'بیشترین مقدار'),
+    ('MEDIAN', 'مقدار میانی'),
+    ('PRODUCT', 'ضرب اعداد'),
+    ('COUNTIF', 'شمارش با شرط'),
+    ('SUMIF', 'جمع با شرط'),
+    ('IF', 'اگر شرط درست بود'),
+    ('IFERROR', 'جایگزین هنگام خطا'),
+    ('ROUND', 'گرد کردن'),
+    ('ABS', 'قدر مطلق'),
+    ('POWER', 'توان'),
+    ('SQRT', 'جذر'),
+    ('INT', 'جزء صحیح'),
+    ('MOD', 'باقیماندهٔ تقسیم'),
+    ('LEN', 'طول متن'),
+    ('UPPER', 'حروف بزرگ'),
+    ('LOWER', 'حروف کوچک'),
+    ('TRIM', 'حذف فاصله‌های اضافه'),
+    ('CONCAT', 'چسباندن متن‌ها'),
+  ];
+
+  /// کادر Insert Function مثل Excel: جست‌وجو بین توابع و باز کردن فرمول.
+  Future<void> _openInsertFunctionDialog() async {
+    var query = '';
+    final chosen = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) {
+          final q = query.trim().toUpperCase();
+          final items = _formulaHelp
+              .where((f) => q.isEmpty || f.$1.contains(q) || f.$2.contains(q))
+              .toList();
+          return AlertDialog(
+            title: const Text('Insert Function'),
+            content: SizedBox(
+              width: double.maxFinite,
+              height: 380,
+              child: Column(
+                children: [
+                  TextField(
+                    textDirection: TextDirection.ltr,
+                    decoration: const InputDecoration(
+                      prefixIcon: Icon(Icons.search),
+                      hintText: 'جست‌وجو (مثل SUM یا جمع)',
+                    ),
+                    onChanged: (v) => setDialogState(() => query = v),
+                  ),
+                  const SizedBox(height: 8),
+                  Expanded(
+                    child: items.isEmpty
+                        ? const Center(child: Text('تابعی پیدا نشد'))
+                        : ListView.builder(
+                            itemCount: items.length,
+                            itemBuilder: (context, i) {
+                              final fn = items[i];
+                              return ListTile(
+                                dense: true,
+                                leading: const Icon(Icons.functions, size: 20),
+                                title: Text(
+                                  fn.$1,
+                                  textDirection: TextDirection.ltr,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                subtitle: Text(fn.$2),
+                                onTap: () =>
+                                    Navigator.pop(dialogContext, fn.$1),
+                              );
+                            },
+                          ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('انصراف'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    if (chosen == null || !mounted) return;
+    await _openFormulaDialog(chosen);
+  }
+
+  /// کادر فرمول‌های آمادهٔ تب FORMULAS؛ نتیجه در خانهٔ انتخاب‌شده می‌نشیند.
+  Future<void> _openFormulaDialog(String fn) async {
     final columnName = _columnLabel(_column);
-    final defaultRange = _row > 0
-        ? '$columnName${DualDate.persianDigits('1')}:$columnName${DualDate.persianDigits('$_row')}'
-        : '$columnName${DualDate.persianDigits('1')}:$columnName${DualDate.persianDigits('5')}';
-    final controller = TextEditingController(text: defaultRange);
+    final range = _row > 0
+        ? '$columnName' '1:$columnName$_row'
+        : '$columnName' '1:${columnName}5';
+    final List<String> labels;
+    final List<String> defaults;
+    switch (fn) {
+      case 'IF':
+        labels = ['شرط (مثل A1>10)', 'اگر درست بود', 'اگر غلط بود'];
+        defaults = ['A1>0', 'بله', 'خیر'];
+      case 'ROUND':
+        labels = ['عدد یا خانه', 'تعداد رقم اعشار'];
+        defaults = ['A1', '0'];
+      case 'ABS':
+        labels = ['عدد یا خانه'];
+        defaults = ['A1'];
+      case 'COUNTIF' || 'SUMIF':
+        labels = ['محدوده', 'شرط (مثل >5)'];
+        defaults = [range, '>0'];
+      case 'POWER':
+        labels = ['پایه', 'توان'];
+        defaults = ['A1', '2'];
+      case 'MOD':
+        labels = ['عدد', 'مقسوم‌علیه'];
+        defaults = ['A1', '2'];
+      case 'LEN' || 'UPPER' || 'LOWER' || 'TRIM':
+        labels = ['متن یا خانه'];
+        defaults = ['A1'];
+      case 'SQRT' || 'INT':
+        labels = ['عدد یا خانه'];
+        defaults = ['A1'];
+      case 'CONCAT' || 'CONCATENATE':
+        labels = ['محدوده یا متن (مثل A1:A5)'];
+        defaults = [range];
+      case 'IFERROR':
+        labels = ['مقدار یا فرمول', 'اگر خطا بود'];
+        defaults = ['A1', '0'];
+      default:
+        labels = ['محدوده (مثل A1:A10)'];
+        defaults = [range];
+    }
+    final controllers = [
+      for (final text in defaults) TextEditingController(text: text),
+    ];
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('جمع خودکار'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          textDirection: TextDirection.ltr,
-          decoration: InputDecoration(
-            labelText: 'محدوده برای SUM',
-            helperText: 'مقدار در خانهٔ ${_cellName(_column, _row)} گذاشته می‌شود',
+        title: Text('فرمول $fn'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (var i = 0; i < controllers.length; i++)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: TextField(
+                    controller: controllers[i],
+                    textDirection: TextDirection.ltr,
+                    decoration: InputDecoration(
+                      labelText: labels[i],
+                      helperText: i == 0
+                          ? 'نتیجه در خانهٔ ${_cellName(_column, _row)} گذاشته می‌شود'
+                          : null,
+                    ),
+                  ),
+                ),
+            ],
           ),
         ),
         actions: [
@@ -1087,10 +1903,612 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
         ],
       ),
     );
-    final range = DualDate.persianDigits(controller.text.trim()).toUpperCase();
+    final values = [
+      for (final controller in controllers) _latinDigits(controller.text.trim()),
+    ];
+    for (final controller in controllers) {
+      controller.dispose();
+    }
+    if (confirmed != true) return;
+    final String formula;
+    switch (fn) {
+      case 'IF':
+        if (values[0].isEmpty) return;
+        formula = '=IF(${values[0]},'
+            '${_formulaOperand(values[1])},${_formulaOperand(values[2])})';
+      case 'ROUND':
+        if (values[0].isEmpty) return;
+        final digits = int.tryParse(values.length > 1 ? values[1] : '') ?? 0;
+        formula = '=ROUND(${values[0]},$digits)';
+      case 'ABS':
+        if (values[0].isEmpty) return;
+        formula = '=ABS(${values[0]})';
+      case 'COUNTIF' || 'SUMIF':
+        if (values[0].isEmpty || values.length < 2) return;
+        formula = '=$fn(${values[0]},${_formulaCriteria(values[1])})';
+      case 'POWER' || 'MOD':
+        if (values[0].isEmpty || values.length < 2 || values[1].isEmpty) {
+          return;
+        }
+        formula = '=$fn(${values[0]},${values[1]})';
+      case 'IFERROR':
+        if (values[0].isEmpty || values.length < 2) return;
+        formula = '=IFERROR(${values[0]},${_formulaOperand(values[1])})';
+      case 'SQRT' || 'INT':
+        if (values[0].isEmpty) return;
+        formula = '=$fn(${values[0]})';
+      case 'CONCAT' || 'CONCATENATE' || 'LEN' || 'UPPER' || 'LOWER' || 'TRIM':
+        if (values[0].isEmpty) return;
+        final raw = values[0];
+        final isRefLike =
+            RegExp(r'^[A-Za-z]+\d+(:[A-Za-z]+\d+)?$').hasMatch(raw) ||
+            (raw.startsWith('"') && raw.endsWith('"'));
+        formula = '=$fn(${isRefLike ? raw : '"${raw.replaceAll('"', '')}"'})';
+      default:
+        if (values[0].isEmpty) return;
+        formula = '=$fn(${values[0]})';
+    }
+    await _saveCell(_sheet, _row, _column, formula);
+  }
+
+  /// رقم فارسی/عربی را به رقم لاتین برمی‌گرداند تا فرمول در اکسل درست باشد.
+  String _latinDigits(String input) {
+    const persian = '۰۱۲۳۴۵۶۷۸۹';
+    const arabic = '٠١٢٣٤٥٦٧٨٩';
+    final buffer = StringBuffer();
+    for (final ch in input.split('')) {
+      final p = persian.indexOf(ch);
+      final a = arabic.indexOf(ch);
+      buffer.write(p >= 0 ? '$p' : (a >= 0 ? '$a' : ch));
+    }
+    return buffer.toString();
+  }
+
+  /// مقدار شاخه‌های IF: عدد یا ارجاع خانه را خام می‌گذارد، متن را در گیومه.
+  String _formulaOperand(String text) {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) return '""';
+    if (trimmed.startsWith('"') && trimmed.endsWith('"')) return trimmed;
+    if (RegExp(r'^-?\d+(\.\d+)?$').hasMatch(trimmed) ||
+        RegExp(r'^\$?[A-Za-z]+\$?\d+$').hasMatch(trimmed)) {
+      return trimmed;
+    }
+    return '"${trimmed.replaceAll('"', '')}"';
+  }
+
+  /// شرط COUNTIF/SUMIF را در گیومه می‌گذارد (مثل `">5"`).
+  String _formulaCriteria(String text) {
+    final trimmed = text.trim();
+    if (trimmed.length >= 2 &&
+        trimmed.startsWith('"') &&
+        trimmed.endsWith('"')) {
+      return trimmed;
+    }
+    return '"${trimmed.replaceAll('"', '')}"';
+  }
+
+  Future<void> _copySelected({bool cut = false}) async {
+    try {
+      final file = await Services.store.absolute(_record.storedPath);
+      final bytes = await file.readAsBytes();
+      final style = await compute(readXlsxCellStyle, <String, dynamic>{
+        'bytes': bytes.toList(),
+        'sheet': _sheet,
+        'row': _row,
+        'column': _column,
+      });
+      final tables = await compute(parseXlsxTables, <String, dynamic>{
+        'bytes': bytes.toList(),
+        'maxRows': _row + 1,
+        'maxColumns': _column + 1,
+      });
+      if (!mounted) return;
+      String value = '';
+      if (_sheet < tables.length) {
+        final rows = (tables[_sheet]['rows'] as List).cast<List<String>>();
+        if (_row < rows.length && _column < rows[_row].length) {
+          value = rows[_row][_column];
+        }
+      }
+      setState(() {
+        _clipValue = value;
+        _clipStyle = style;
+        _clipCut = cut;
+        _clipRow = _row;
+        _clipColumn = _column;
+        _formatPainter = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(cut ? 'بریده شد' : 'کپی شد')),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('کپی نشد')));
+    }
+  }
+
+  Future<void> _pasteClipboard() async {
+    if (_clipValue == null && _clipStyle == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('اول یک خانه را کپی کن')),
+      );
+      return;
+    }
+    final cut = _clipCut;
+    final sourceRow = _clipRow;
+    final sourceColumn = _clipColumn;
+    final value = _clipValue;
+    final style = _clipStyle;
+    if (cut &&
+        sourceRow != null &&
+        sourceColumn != null &&
+        (sourceRow != _row || sourceColumn != _column)) {
+      await _saveCell(_sheet, sourceRow, sourceColumn, '');
+    }
+    if (value != null) await _saveCell(_sheet, _row, _column, value);
+    if (style != null) await _saveCellStyle(Map<String, dynamic>.from(style));
+    if (!mounted) return;
+    setState(() {
+      if (cut) {
+        _clipValue = null;
+        _clipStyle = null;
+      }
+      _clipCut = false;
+    });
+  }
+
+  Future<void> _startFormatPainter() async {
+    try {
+      final file = await Services.store.absolute(_record.storedPath);
+      final bytes = await file.readAsBytes();
+      final style = await compute(readXlsxCellStyle, <String, dynamic>{
+        'bytes': bytes.toList(),
+        'sheet': _sheet,
+        'row': _row,
+        'column': _column,
+      });
+      if (!mounted) return;
+      setState(() {
+        _clipStyle = style;
+        _clipValue = null;
+        _clipCut = false;
+        _formatPainter = true;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('قالب کپی شد؛ حالا خانهٔ مقصد را لمس کن'),
+        ),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('کپی نشد')));
+    }
+  }
+
+  Future<void> _openFindDialog() async {
+    final controller = TextEditingController();
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('پیدا کردن'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          decoration: const InputDecoration(
+            labelText: 'متنی که می‌خواهی پیدا کنی',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('انصراف'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('پیدا کردن'),
+          ),
+        ],
+      ),
+    );
+    final text = controller.text.trim();
     controller.dispose();
-    if (confirmed != true || range.isEmpty) return;
-    await _saveCell(_sheet, _row, _column, '=SUM($range)');
+    if (confirmed != true || text.isEmpty) return;
+    _findRequest.value = text;
+  }
+
+  Future<void> _openSymbolDialog() async {
+    const symbols = <String>[
+      '\$', '€', '£', '¥', '©', '®', '™', '°', '±', '×', '÷', '•',
+      '→', '←', '√', '∞', 'ریال', 'تومان', '﷼', '٪', '#', '&', '@',
+    ];
+    final picked = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('درج نماد در خانهٔ ${_cellName(_column, _row)}'),
+        content: SingleChildScrollView(
+          child: Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final symbol in symbols)
+                InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () => Navigator.pop(dialogContext, symbol),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF3F6F4),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      symbol,
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('انصراف'),
+          ),
+        ],
+      ),
+    );
+    if (picked == null) return;
+    await _saveCell(_sheet, _row, _column, picked);
+  }
+
+  Future<void> _openLinkDialog() async {
+    final controller = TextEditingController();
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('پیوند در خانهٔ ${_cellName(_column, _row)}'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          textDirection: TextDirection.ltr,
+          decoration: const InputDecoration(
+            labelText: 'آدرس پیوند',
+            hintText: 'https://example.com',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('انصراف'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('ذخیره'),
+          ),
+        ],
+      ),
+    );
+    final url = _latinDigits(controller.text.trim());
+    controller.dispose();
+    if (confirmed != true || url.isEmpty) return;
+    if (!url.startsWith('http://') && !url.startsWith('https://')) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('آدرس باید با http یا https شروع شود')),
+      );
+      return;
+    }
+    try {
+      final file = await Services.store.absolute(_record.storedPath);
+      final bytes = await file.readAsBytes();
+      final result = await compute(setXlsxHyperlink, <String, dynamic>{
+        'bytes': bytes.toList(),
+        'sheet': _sheet,
+        'row': _row,
+        'column': _column,
+        'url': url,
+      });
+      if (!mounted) return;
+      if (result['ok'] != true) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('پیوند ذخیره نشد')));
+        return;
+      }
+      await _applyPatched(
+        (result['bytes'] as List).cast<int>(),
+        'پیوند ذخیره شد',
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('پیوند ذخیره نشد')));
+    }
+  }
+
+  Future<void> _openTextBoxDialog() async {
+    final controller = TextEditingController(text: _textBox ?? '');
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('کادر متن'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          minLines: 2,
+          maxLines: 4,
+          decoration: const InputDecoration(
+            labelText: 'متن کادر',
+            helperText: 'فقط در برنامه نشان داده می‌شود و در فایل ذخیره نمی‌شود',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('انصراف'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('نمایش'),
+          ),
+        ],
+      ),
+    );
+    final text = controller.text.trim();
+    controller.dispose();
+    if (confirmed != true) return;
+    setState(() => _textBox = text.isEmpty ? null : text);
+  }
+
+  Future<void> _openChartDialog({String initialKind = 'bar'}) async {
+    var kind = initialKind;
+    final controller = TextEditingController(text: 'A1:B5');
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: const Text('نمودار ساده'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 6,
+                  children: [
+                    for (final item in const [
+                      ('bar', 'ستونی'),
+                      ('line', 'خطی'),
+                      ('pie', 'دایره‌ای'),
+                    ])
+                      ChoiceChip(
+                        label: Text(item.$2),
+                        selected: kind == item.$1,
+                        onSelected: (_) =>
+                            setDialogState(() => kind = item.$1),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: controller,
+                  textDirection: TextDirection.ltr,
+                  decoration: const InputDecoration(
+                    labelText: 'محدودهٔ داده (مثل A1:B5)',
+                    helperText:
+                        'ستون اول نام و ستون دوم عدد؛ یک ستون هم می‌شود',
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('انصراف'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('نمایش نمودار'),
+            ),
+          ],
+        ),
+      ),
+    );
+    final rangeText = _latinDigits(controller.text.trim()).toUpperCase();
+    controller.dispose();
+    if (confirmed != true) return;
+    final match = RegExp(
+      r'^([A-Z]+)(\d+):([A-Z]+)(\d+)$',
+    ).firstMatch(rangeText);
+    if (match == null) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('محدوده را درست وارد کن (مثل A1:B5)')),
+      );
+      return;
+    }
+    int columnIndex(String letters) {
+      var index = 0;
+      for (final code in letters.codeUnits) {
+        index = index * 26 + (code - 64);
+      }
+      return index - 1;
+    }
+
+    final c1 = columnIndex(match.group(1)!);
+    final r1 = int.parse(match.group(2)!);
+    final c2 = columnIndex(match.group(3)!);
+    final r2 = int.parse(match.group(4)!);
+    final left = math.min(c1, c2);
+    final right = math.max(c1, c2);
+    final top = math.min(r1, r2);
+    final bottom = math.max(r1, r2);
+    final labels = <String>[];
+    final values = <double>[];
+    try {
+      final file = await Services.store.absolute(_record.storedPath);
+      final bytes = await file.readAsBytes();
+      final tables = await compute(parseXlsxTables, <String, dynamic>{
+        'bytes': bytes.toList(),
+        'maxRows': bottom,
+        'maxColumns': right + 1,
+      });
+      if (_sheet < tables.length) {
+        final rows = (tables[_sheet]['rows'] as List).cast<List<String>>();
+        for (var r = top - 1; r <= bottom - 1 && r < rows.length; r++) {
+          final row = rows[r];
+          final labelIndex = left;
+          final valueIndex = right > left ? right : left;
+          final label =
+              labelIndex < row.length && row[labelIndex].trim().isNotEmpty
+              ? row[labelIndex].trim()
+              : '${r + 1}';
+          final rawValue = valueIndex < row.length ? row[valueIndex] : '';
+          final value = double.tryParse(rawValue.trim().replaceAll(',', ''));
+          if (value == null) continue;
+          labels.add(label);
+          values.add(value);
+        }
+      }
+    } catch (_) {}
+    if (!mounted) return;
+    if (values.isEmpty) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('عدد پیدا نشد')));
+      return;
+    }
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(
+          kind == 'bar'
+              ? 'نمودار ستونی'
+              : (kind == 'line' ? 'نمودار خطی' : 'نمودار دایره‌ای'),
+        ),
+        content: SizedBox(
+          width: double.maxFinite,
+          height: 260,
+          child: Column(
+            children: [
+              Expanded(
+                child: CustomPaint(
+                  size: Size.infinite,
+                  painter: _ChartPainter(kind, values),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 10,
+                runSpacing: 4,
+                children: [
+                  for (var i = 0; i < labels.length; i++)
+                    Text(
+                      '${labels[i]}: ${_plainNumber(values[i])}',
+                      style: const TextStyle(fontSize: 11),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('بستن'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _openSortDialog({required bool ascending}) async {
+    var hasHeader = true;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: Text('مرتب‌سازی ستون ${_columnLabel(_column)}'),
+          content: CheckboxListTile(
+            contentPadding: EdgeInsets.zero,
+            value: hasHeader,
+            onChanged: (value) =>
+                setDialogState(() => hasHeader = value ?? true),
+            title: const Text('سطر اول عنوان است'),
+            subtitle: Text(
+              'این ستون ${ascending ? 'صعودی (A تا Z)' : 'نزولی (Z تا A)'} مرتب می‌شود',
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('انصراف'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('مرتب‌سازی'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (confirmed != true) return;
+    await _runSheetOp(
+      (args) => compute(sortXlsxRows, args),
+      {'column': _column, 'ascending': ascending, 'hasHeader': hasHeader},
+      'مرتب‌سازی شد',
+    );
+  }
+
+  /// فیلتر نمایشی روی ستون انتخاب‌شده؛ فقط در نمایش اثر دارد و فایل را عوض نمی‌کند.
+  Future<void> _openFilterDialog() async {
+    final column = _columnLabel(_column);
+    final controller = TextEditingController(
+      text: _filterColumn == _column ? _filterText : '',
+    );
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('فیلتر ستون $column'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          decoration: const InputDecoration(
+            labelText: 'نمایش سطرهایی که شامل این متن هستند',
+            helperText: 'خالی بگذار تا فیلتر برداشته شود',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('انصراف'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('اعمال'),
+          ),
+        ],
+      ),
+    );
+    final text = controller.text.trim();
+    controller.dispose();
+    if (confirmed != true) return;
+    setState(() {
+      _filterColumn = text.isEmpty ? null : _column;
+      _filterText = text;
+    });
   }
 
   Future<void> _openReplaceDialog() async {
@@ -1138,30 +2556,743 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     );
   }
 
-  Future<void> _setSheetView({bool? freezeTop, bool? rtl}) async {
+  Future<void> _openPageSetupDialog() async {
+    var orientation = 'portrait';
+    var paperSize = 9;
+    var margins = 'normal';
+    var printGridlines = false;
+    var printHeadings = false;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) {
+          Widget chip(String label, bool active, VoidCallback onTap) {
+            return Padding(
+              padding: const EdgeInsetsDirectional.only(end: 4, bottom: 4),
+              child: GestureDetector(
+                onTap: onTap,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    color: active ? AppTheme.primary : const Color(0xFFF3F6F4),
+                    borderRadius: BorderRadius.circular(9),
+                  ),
+                  child: Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: active
+                          ? Colors.white
+                          : const Color(0xFF44544B),
+                    ),
+                  ),
+                ),
+              ),
+            );
+          }
+
+          return AlertDialog(
+            title: const Text('تنظیم چاپ'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'جهت کاغذ',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Wrap(
+                    children: [
+                      chip(
+                        'عمودی',
+                        orientation == 'portrait',
+                        () => setDialogState(() => orientation = 'portrait'),
+                      ),
+                      chip(
+                        'افقی',
+                        orientation == 'landscape',
+                        () => setDialogState(
+                          () => orientation = 'landscape',
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'اندازهٔ کاغذ',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Wrap(
+                    children: [
+                      for (final item in const [
+                        (9, 'A4'),
+                        (1, 'Letter'),
+                        (8, 'A3'),
+                      ])
+                        chip(
+                          item.$2,
+                          paperSize == item.$1,
+                          () => setDialogState(() => paperSize = item.$1),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'حاشیه',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Wrap(
+                    children: [
+                      for (final item in const [
+                        ('normal', 'نرمال'),
+                        ('narrow', 'باریک'),
+                        ('wide', 'پهن'),
+                      ])
+                        chip(
+                          item.$2,
+                          margins == item.$1,
+                          () => setDialogState(() => margins = item.$1),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  CheckboxListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    value: printGridlines,
+                    onChanged: (value) => setDialogState(
+                      () => printGridlines = value == true,
+                    ),
+                    title: const Text(
+                      'چاپ خطوط جدول',
+                      style: TextStyle(fontSize: 12.5),
+                    ),
+                  ),
+                  CheckboxListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    value: printHeadings,
+                    onChanged: (value) => setDialogState(
+                      () => printHeadings = value == true,
+                    ),
+                    title: const Text(
+                      'چاپ سرستون‌ها و شماره‌ها',
+                      style: TextStyle(fontSize: 12.5),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext, false),
+                child: const Text('انصراف'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dialogContext, true),
+                child: const Text('ذخیره'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    if (confirmed != true) return;
+    await _runSheetOp(
+      (args) => compute(setXlsxPageSetup, args),
+      {
+        'orientation': orientation,
+        'paperSize': paperSize,
+        'margins': margins,
+        'printGridlines': printGridlines,
+        'printHeadings': printHeadings,
+      },
+      'تنظیم چاپ ذخیره شد',
+    );
+  }
+
+  Future<void> _openPrintAreaDialog() async {
+    final defaultRange =
+        'A1:${_columnLabel(_column)}${_row + 1}';
+    final controller = TextEditingController(text: defaultRange);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('محدودهٔ چاپ'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          textDirection: TextDirection.ltr,
+          decoration: const InputDecoration(
+            labelText: 'محدوده (مثل A1:D20)',
+            helperText: 'این محدوده در فایل ذخیره می‌شود',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('انصراف'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('ذخیره'),
+          ),
+        ],
+      ),
+    );
+    final range = _latinDigits(controller.text.trim()).toUpperCase();
+    controller.dispose();
+    if (confirmed != true) return;
+    if (!RegExp(
+      r'^[A-Z]+[0-9]+(:[A-Z]+[0-9]+)?$',
+    ).hasMatch(range)) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('محدوده را درست وارد کن (مثل A1:D20)')),
+      );
+      return;
+    }
+    try {
+      final file = await Services.store.absolute(_record.storedPath);
+      final bytes = await file.readAsBytes();
+      final result = await compute(setXlsxPrintArea, <String, dynamic>{
+        'bytes': bytes.toList(),
+        'sheet': _sheet,
+        'range': range,
+      });
+      if (!mounted) return;
+      if (result['ok'] != true) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('ذخیره نشد')));
+        return;
+      }
+      await _applyPatched(
+        (result['bytes'] as List).cast<int>(),
+        'محدودهٔ چاپ ذخیره شد',
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('ذخیره نشد')));
+    }
+  }
+
+  Future<void> _openWatchDialog() async {
+    final currentRef = '${_columnLabel(_column)}${_row + 1}';
+    var refs = [..._watchRefs];
+    var values = <String, String>{};
+    var formulas = <String, String>{};
+
+    Future<void> load() async {
+      var maxRow = _row + 1;
+      var maxCol = _column + 1;
+      for (final ref in refs) {
+        final m = RegExp(r'^([A-Z]+)(\d+)$').firstMatch(ref);
+        if (m == null) continue;
+        var col = 0;
+        for (final code in m.group(1)!.codeUnits) {
+          col = col * 26 + (code - 64);
+        }
+        maxCol = math.max(maxCol, col);
+        maxRow = math.max(maxRow, int.tryParse(m.group(2)!) ?? 1);
+      }
+      try {
+        final file = await Services.store.absolute(_record.storedPath);
+        final bytes = await file.readAsBytes();
+        final tables = await compute(parseXlsxTables, <String, dynamic>{
+          'bytes': bytes.toList(),
+          'maxRows': maxRow,
+          'maxColumns': maxCol,
+        });
+        if (_sheet >= tables.length) return;
+        final rows = (tables[_sheet]['rows'] as List).cast<List<String>>();
+        formulas =
+            ((tables[_sheet]['formulas'] as Map?) ?? const {})
+                .cast<String, String>();
+        final nextValues = <String, String>{};
+        for (final ref in refs) {
+          final m = RegExp(r'^([A-Z]+)(\d+)$').firstMatch(ref);
+          if (m == null) continue;
+          var col = 0;
+          for (final code in m.group(1)!.codeUnits) {
+            col = col * 26 + (code - 64);
+          }
+          final row = int.tryParse(m.group(2)!) ?? 1;
+          final r = row - 1;
+          final c = col - 1;
+          nextValues[ref] =
+              (r < rows.length && c < rows[r].length) ? rows[r][c] : '';
+        }
+        values = nextValues;
+      } catch (_) {}
+    }
+
+    await load();
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: const Text('Watch Window'),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (final ref in refs)
+                    ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(
+                        ref,
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      subtitle: Text(
+                        formulas[ref] == null
+                            ? 'مقدار: ${values[ref] ?? ''}'
+                            : '${formulas[ref]}\nمقدار: ${values[ref] ?? ''}',
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
+                      trailing: IconButton(
+                        icon: const Icon(Icons.close, size: 18),
+                        onPressed: () {
+                          setState(() => _watchRefs = [..._watchRefs]..remove(ref));
+                          setDialogState(() => refs = [...refs]..remove(ref));
+                        },
+                      ),
+                    ),
+                  if (refs.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 12),
+                      child: Text(
+                        'خانه‌ای در لیست نیست',
+                        style: TextStyle(fontSize: 12),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () async {
+                if (refs.contains(currentRef)) return;
+                setState(() => _watchRefs = [..._watchRefs, currentRef]);
+                setDialogState(() => refs = [...refs, currentRef]);
+                await load();
+                setDialogState(() {});
+              },
+              child: const Text('افزودن خانهٔ فعلی'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('بستن'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openDefineNameDialog() async {
+    final nameController = TextEditingController();
+    final rangeController = TextEditingController(
+      text: '${_columnLabel(_column)}${_row + 1}',
+    );
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('تعریف نام'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: nameController,
+              autofocus: true,
+              textDirection: TextDirection.ltr,
+              decoration: const InputDecoration(
+                labelText: 'نام (مثل Sales)',
+                helperText: 'حروف، عدد و زیرخط؛ نه شبیه A1',
+              ),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: rangeController,
+              textDirection: TextDirection.ltr,
+              decoration: const InputDecoration(
+                labelText: 'محدوده (مثل A1:B10)',
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('انصراف'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('ذخیره'),
+          ),
+        ],
+      ),
+    );
+    final name = nameController.text.trim();
+    final range =
+        _latinDigits(rangeController.text.trim()).toUpperCase();
+    nameController.dispose();
+    rangeController.dispose();
+    if (confirmed != true || name.isEmpty || range.isEmpty) return;
+    try {
+      final file = await Services.store.absolute(_record.storedPath);
+      final bytes = await file.readAsBytes();
+      final result = await compute(setXlsxDefinedName, <String, dynamic>{
+        'bytes': bytes.toList(),
+        'sheet': _sheet,
+        'name': name,
+        'range': range,
+      });
+      if (!mounted) return;
+      if (result['ok'] != true) {
+        final message = result['reason'] == 'range'
+            ? 'محدوده را درست وارد کن (مثل A1:B10)'
+            : 'نام درست نیست یا شبیه آدرس خانه است';
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(message)));
+        return;
+      }
+      await _applyPatched(
+        (result['bytes'] as List).cast<int>(),
+        'نام ذخیره شد',
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('ذخیره نشد')));
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> _readDefinedNames() async {
+    try {
+      final file = await Services.store.absolute(_record.storedPath);
+      final bytes = await file.readAsBytes();
+      final result = await compute(listXlsxDefinedNames, <String, dynamic>{
+        'bytes': bytes.toList(),
+      });
+      return ((result['names'] as List?) ?? const [])
+          .cast<Map<String, dynamic>>();
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<void> _openNameManagerDialog() async {
+    var names = await _readDefinedNames();
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) {
+          Future<void> removeName(Map<String, dynamic> item) async {
+            try {
+              final file = await Services.store.absolute(_record.storedPath);
+              final bytes = await file.readAsBytes();
+              final result = await compute(
+                deleteXlsxDefinedName,
+                <String, dynamic>{
+                  'bytes': bytes.toList(),
+                  'sheet': item['sheet'] ?? -1,
+                  'name': item['name'],
+                },
+              );
+              if (!mounted) return;
+              if (result['ok'] != true) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('حذف نشد')),
+                );
+                return;
+              }
+              await _applyPatched(
+                (result['bytes'] as List).cast<int>(),
+                'نام حذف شد',
+              );
+              names = await _readDefinedNames();
+              if (dialogContext.mounted) setDialogState(() {});
+            } catch (_) {
+              if (!mounted) return;
+              ScaffoldMessenger.of(
+                context,
+              ).showSnackBar(const SnackBar(content: Text('حذف نشد')));
+            }
+          }
+
+          return AlertDialog(
+            title: const Text('Name Manager'),
+            content: SizedBox(
+              width: double.maxFinite,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (final item in names)
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(
+                          '${item['name']}',
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        subtitle: Text(
+                          '${item['range']}',
+                          style: const TextStyle(fontSize: 11.5),
+                        ),
+                        trailing: IconButton(
+                          icon: const Icon(Icons.delete_outline, size: 18),
+                          onPressed: () => removeName(item),
+                        ),
+                      ),
+                    if (names.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 12),
+                        child: Text(
+                          'نامی تعریف نشده',
+                          style: TextStyle(fontSize: 12),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              FilledButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('بستن'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Future<void> _calculateSheet() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      final file = await Services.store.absolute(_record.storedPath);
+      final bytes = await file.readAsBytes();
+      final result = await compute(recalculateXlsxSheet, <String, dynamic>{
+        'bytes': bytes.toList(),
+        'sheet': _sheet,
+      });
+      if (!mounted) return;
+      if (result['ok'] != true) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('انجام نشد')));
+        return;
+      }
+      final count = (result['count'] as int?) ?? 0;
+      if (count == 0) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('فرمولی برای حساب کردن پیدا نشد')),
+        );
+        return;
+      }
+      await _applyPatched(
+        (result['bytes'] as List).cast<int>(),
+        '$count فرمول حساب شد',
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('انجام نشد')));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _setSheetView({
+    bool? freezeTop,
+    bool? rtl,
+    bool? freezeColumn,
+  }) async {
     final nextFreeze = freezeTop ?? _frozen;
     final nextRtl = rtl ?? _rtl;
+    final nextColumn = freezeColumn ?? _freezeColumn;
     final ok = await _runSheetOp(
       (args) => compute(setXlsxSheetView, args),
-      {'freezeTop': nextFreeze, 'rtl': nextRtl},
+      {
+        'freezeTop': nextFreeze,
+        'rtl': nextRtl,
+        'freezeColumn': nextColumn,
+      },
       'تنظیم نمایش ذخیره شد',
     );
     if (ok && mounted) {
       setState(() {
         _frozen = nextFreeze;
         _rtl = nextRtl;
+        _freezeColumn = nextColumn;
       });
     }
   }
 
+  /// حالت ثابت‌کردن ردیف/ستون و راست‌چین را در تب VIEW تازه می‌کند.
+  Future<void> _refreshViewState() async {
+    if (!_canEdit) return;
+    try {
+      final file = await Services.store.absolute(_record.storedPath);
+      final bytes = await file.readAsBytes();
+      final result = await compute(readXlsxSheetView, <String, dynamic>{
+        'bytes': bytes.toList(),
+        'sheet': _sheet,
+      });
+      if (!mounted) return;
+      setState(() {
+        _frozen = result['freezeTop'] == true;
+        _freezeColumn = result['freezeColumn'] == true;
+        _rtl = result['rtl'] == true;
+        _viewSheet = _sheet;
+      });
+    } catch (_) {}
+  }
+
+  /// قفل برگه یا فایل کاری را در تب REVIEW تازه می‌کند.
+  Future<void> _refreshProtection() async {
+    if (!_canEdit) return;
+    try {
+      final file = await Services.store.absolute(_record.storedPath);
+      final bytes = await file.readAsBytes();
+      final result = await compute(readXlsxProtection, <String, dynamic>{
+        'bytes': bytes.toList(),
+        'sheet': _sheet,
+      });
+      if (!mounted) return;
+      setState(() {
+        _sheetProtected = result['sheet'] == true;
+        _workbookProtected = result['workbook'] == true;
+        _protectionSheet = _sheet;
+      });
+    } catch (_) {}
+  }
+
+  /// قفل کردن برگهٔ جاری یا باز کردن قفل آن (برای Excel).
+  Future<void> _toggleSheetProtection() async {
+    final protect = !_sheetProtected;
+    final ok = await _runSheetOp(
+      (args) => compute(setXlsxSheetProtection, args),
+      {'protect': protect},
+      protect ? 'برگه قفل شد' : 'قفل برگه باز شد',
+    );
+    if (ok && mounted) setState(() => _sheetProtected = protect);
+  }
+
+  /// قفل کردن ساختار فایل کاری یا باز کردن قفل آن (برای Excel).
+  Future<void> _toggleWorkbookProtection() async {
+    final protect = !_workbookProtected;
+    final ok = await _runSheetOp(
+      (args) => compute(setXlsxWorkbookProtection, args),
+      {'protect': protect},
+      protect ? 'ساختار فایل قفل شد' : 'قفل ساختار فایل باز شد',
+    );
+    if (ok && mounted) setState(() => _workbookProtected = protect);
+  }
+
+  /// کادر آمار فایل مثل Workbook Statistics در Excel.
+  Future<void> _openWorkbookStatsDialog() async {
+    Map<String, dynamic> stats = const {};
+    try {
+      final file = await Services.store.absolute(_record.storedPath);
+      final bytes = await file.readAsBytes();
+      stats = await compute(xlsxWorkbookStats, <String, dynamic>{
+        'bytes': bytes.toList(),
+      });
+    } catch (_) {}
+    if (!mounted) return;
+    String num(String key) => DualDate.persianDigits('${(stats[key] as int?) ?? 0}');
+    Widget statRow(String label, String value) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(label, style: const TextStyle(fontSize: 13)),
+            Text(
+              value,
+              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+            ),
+          ],
+        ),
+      );
+    }
+
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Workbook Statistics'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            statRow('تعداد برگه‌ها', num('sheets')),
+            statRow('ردیف‌های دارای داده', num('rows')),
+            statRow('خانه‌های پر', num('cells')),
+            statRow('فرمول‌ها', num('formulas')),
+          ],
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('باشه'),
+          ),
+        ],
+      ),
+    );
+  }
+
   /// نوار ابزار به سبک Microsoft Excel با سربرگ‌های انگلیسی.
   Widget _buildRibbon() {
-    const tabs = ['HOME', 'INSERT', 'PAGE LAYOUT', 'FORMULAS', 'VIEW'];
+    const tabs = ['HOME', 'INSERT', 'PAGE LAYOUT', 'FORMULAS', 'REVIEW', 'VIEW'];
     return OfficeRibbon(
       accent: OfficeStyle.excel,
       tabs: tabs,
       selected: _tab,
-      onSelect: (i) => setState(() => _tab = i),
+      onSelect: (i) {
+        setState(() => _tab = i);
+        if (i == 4) _refreshProtection();
+        if (i == 5) _refreshViewState();
+      },
       groups: _ribbonTools(),
     );
   }
@@ -1171,6 +3302,36 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     switch (_tab) {
       case 0:
         return [
+          OfficeGroup(
+            caption: 'Clipboard',
+            children: [
+              OfficeBigButton(
+                icon: Icons.copy_outlined,
+                label: 'Copy',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : _copySelected,
+              ),
+              OfficeBigButton(
+                icon: Icons.cut_outlined,
+                label: 'Cut',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : () => _copySelected(cut: true),
+              ),
+              OfficeBigButton(
+                icon: Icons.paste_outlined,
+                label: 'Paste',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : _pasteClipboard,
+              ),
+              OfficeBigButton(
+                icon: Icons.format_paint_outlined,
+                label: 'Format Painter',
+                accent: OfficeStyle.excel,
+                active: _formatPainter,
+                onPressed: off ? null : _startFormatPainter,
+              ),
+            ],
+          ),
           OfficeGroup(
             caption: 'Styles',
             children: [
@@ -1253,8 +3414,60 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
             ],
           ),
           OfficeGroup(
+            caption: 'Sort & Filter',
+            children: [
+              OfficeBigButton(
+                icon: Icons.sort_by_alpha,
+                label: 'Sort A to Z',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : () => _openSortDialog(ascending: true),
+              ),
+              OfficeBigButton(
+                icon: Icons.sort,
+                label: 'Sort Z to A',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : () => _openSortDialog(ascending: false),
+              ),
+              OfficeBigButton(
+                icon: Icons.filter_alt_outlined,
+                label: 'Filter',
+                accent: OfficeStyle.excel,
+                active: _filterText.isNotEmpty,
+                onPressed: off ? null : _openFilterDialog,
+              ),
+            ],
+          ),
+          OfficeGroup(
             caption: 'Editing',
             children: [
+              OfficeMenuButton<String>(
+                tooltip: 'AutoSum',
+                enabled: !off,
+                face: OfficeButtonFace(
+                  label: 'AutoSum',
+                  icon: Icons.functions,
+                  hasMenu: true,
+                  accent: OfficeStyle.excel,
+                  enabled: !off,
+                ),
+                onSelected: (fn) {
+                  if (off) return;
+                  if (fn == 'MORE') {
+                    _openInsertFunctionDialog();
+                  } else {
+                    _openFormulaDialog(fn);
+                  }
+                },
+                itemBuilder: (context) => const [
+                  PopupMenuItem(value: 'SUM', child: Text('SUM (جمع)')),
+                  PopupMenuItem(value: 'AVERAGE', child: Text('AVERAGE (میانگین)')),
+                  PopupMenuItem(value: 'COUNT', child: Text('COUNT (تعداد عددها)')),
+                  PopupMenuItem(value: 'MAX', child: Text('MAX (بیشترین)')),
+                  PopupMenuItem(value: 'MIN', child: Text('MIN (کمترین)')),
+                  PopupMenuDivider(),
+                  PopupMenuItem(value: 'MORE', child: Text('More Functions…')),
+                ],
+              ),
               OfficeBigButton(
                 icon: Icons.backspace_outlined,
                 label: 'Clear',
@@ -1266,6 +3479,12 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                 label: 'Replace',
                 accent: OfficeStyle.excel,
                 onPressed: off ? null : _openReplaceDialog,
+              ),
+              OfficeBigButton(
+                icon: Icons.search,
+                label: 'Find',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : _openFindDialog,
               ),
             ],
           ),
@@ -1283,9 +3502,84 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
               ),
             ],
           ),
+          OfficeGroup(
+            caption: 'Charts',
+            children: [
+              OfficeMenuButton<String>(
+                tooltip: 'Chart',
+                enabled: !off,
+                face: OfficeButtonFace(
+                  label: 'Chart',
+                  icon: Icons.insert_chart_outlined,
+                  hasMenu: true,
+                  accent: OfficeStyle.excel,
+                  enabled: !off,
+                ),
+                onSelected: (kind) {
+                  if (off) return;
+                  _openChartDialog(initialKind: kind);
+                },
+                itemBuilder: (context) => const [
+                  PopupMenuItem(value: 'bar', child: Text('ستونی (Column)')),
+                  PopupMenuItem(value: 'line', child: Text('خطی (Line)')),
+                  PopupMenuItem(value: 'pie', child: Text('دایره‌ای (Pie)')),
+                ],
+              ),
+            ],
+          ),
+          OfficeGroup(
+            caption: 'Links',
+            children: [
+              OfficeBigButton(
+                icon: Icons.link,
+                label: 'Link',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : _openLinkDialog,
+              ),
+            ],
+          ),
+          OfficeGroup(
+            caption: 'Text',
+            children: [
+              OfficeBigButton(
+                icon: Icons.text_fields,
+                label: 'Text Box',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : _openTextBoxDialog,
+              ),
+            ],
+          ),
+          OfficeGroup(
+            caption: 'Symbols',
+            children: [
+              OfficeBigButton(
+                icon: Icons.emoji_symbols,
+                label: 'Symbol',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : _openSymbolDialog,
+              ),
+            ],
+          ),
         ];
       case 2:
         return [
+          OfficeGroup(
+            caption: 'Page Setup',
+            children: [
+              OfficeBigButton(
+                icon: Icons.print_outlined,
+                label: 'Page Setup',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : _openPageSetupDialog,
+              ),
+              OfficeBigButton(
+                icon: Icons.crop_free,
+                label: 'Print Area',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : _openPrintAreaDialog,
+              ),
+            ],
+          ),
           OfficeGroup(
             caption: 'Right-to-Left',
             children: [
@@ -1305,10 +3599,98 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
             caption: 'Function Library',
             children: [
               OfficeBigButton(
-                icon: Icons.functions,
-                label: 'AutoSum',
+                leading: const Text(
+                  'fx',
+                  style: TextStyle(
+                    fontSize: 19,
+                    fontWeight: FontWeight.w700,
+                    fontStyle: FontStyle.italic,
+                    color: OfficeStyle.ink,
+                  ),
+                ),
+                label: 'Insert Function',
                 accent: OfficeStyle.excel,
-                onPressed: off ? null : _openAutoSumDialog,
+                onPressed: off ? null : _openInsertFunctionDialog,
+              ),
+            ],
+          ),
+          OfficeGroup(
+            caption: 'Defined Names',
+            children: [
+              OfficeBigButton(
+                icon: Icons.bookmark_add_outlined,
+                label: 'Define Name',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : _openDefineNameDialog,
+              ),
+              OfficeBigButton(
+                icon: Icons.bookmarks_outlined,
+                label: 'Name Manager',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : _openNameManagerDialog,
+              ),
+            ],
+          ),
+          OfficeGroup(
+            caption: 'Formula Auditing',
+            children: [
+              OfficeBigButton(
+                icon: Icons.visibility_outlined,
+                label: 'Show Formulas',
+                accent: OfficeStyle.excel,
+                active: _showFormulas,
+                onPressed: off
+                    ? null
+                    : () => setState(() => _showFormulas = !_showFormulas),
+              ),
+              OfficeBigButton(
+                icon: Icons.remove_red_eye_outlined,
+                label: 'Watch Window',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : _openWatchDialog,
+              ),
+              OfficeBigButton(
+                icon: Icons.calculate_outlined,
+                label: 'Calculate Sheet',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : _calculateSheet,
+              ),
+            ],
+          ),
+        ];
+      case 4:
+        return [
+          OfficeGroup(
+            caption: 'Proofing',
+            children: [
+              OfficeBigButton(
+                icon: Icons.query_stats,
+                label: 'Workbook Statistics',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : _openWorkbookStatsDialog,
+              ),
+            ],
+          ),
+          OfficeGroup(
+            caption: 'Protect',
+            children: [
+              OfficeBigButton(
+                icon: _sheetProtected ? Icons.lock : Icons.lock_open,
+                label: _sheetProtected ? 'Unprotect Sheet' : 'Protect Sheet',
+                accent: OfficeStyle.excel,
+                active: _sheetProtected,
+                onPressed: off || !_canEdit ? null : _toggleSheetProtection,
+              ),
+              OfficeBigButton(
+                icon: _workbookProtected ? Icons.lock : Icons.lock_open,
+                label: _workbookProtected
+                    ? 'Unprotect Workbook'
+                    : 'Protect Workbook',
+                accent: OfficeStyle.excel,
+                active: _workbookProtected,
+                onPressed: off || !_canEdit
+                    ? null
+                    : _toggleWorkbookProtection,
               ),
             ],
           ),
@@ -1318,12 +3700,52 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
           OfficeGroup(
             caption: 'Window',
             children: [
-              OfficeBigButton(
-                icon: Icons.push_pin_outlined,
-                label: 'Freeze Top Row',
-                accent: OfficeStyle.excel,
-                active: _frozen,
-                onPressed: off ? null : () => _setSheetView(freezeTop: !_frozen),
+              OfficeMenuButton<String>(
+                tooltip: 'Freeze Panes',
+                enabled: !off,
+                face: OfficeButtonFace(
+                  label: 'Freeze Panes',
+                  icon: Icons.push_pin_outlined,
+                  hasMenu: true,
+                  accent: OfficeStyle.excel,
+                  enabled: !off,
+                  active: _frozen || _freezeColumn,
+                ),
+                onSelected: (value) {
+                  if (off) return;
+                  switch (value) {
+                    case 'row':
+                      _setSheetView(freezeTop: true);
+                    case 'column':
+                      _setSheetView(freezeColumn: true);
+                    case 'both':
+                      _setSheetView(freezeTop: true, freezeColumn: true);
+                    case 'none':
+                      _setSheetView(freezeTop: false, freezeColumn: false);
+                  }
+                },
+                itemBuilder: (context) => [
+                  CheckedPopupMenuItem(
+                    value: 'row',
+                    checked: _frozen,
+                    child: const Text('Freeze Top Row'),
+                  ),
+                  CheckedPopupMenuItem(
+                    value: 'column',
+                    checked: _freezeColumn,
+                    child: const Text('Freeze First Column'),
+                  ),
+                  const PopupMenuItem(
+                    value: 'both',
+                    child: Text('Freeze Top Row and First Column'),
+                  ),
+                  const PopupMenuDivider(),
+                  PopupMenuItem(
+                    value: 'none',
+                    enabled: _frozen || _freezeColumn,
+                    child: const Text('Unfreeze Panes'),
+                  ),
+                ],
               ),
             ],
           ),
@@ -1335,26 +3757,57 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                 label: 'Gridlines',
                 accent: OfficeStyle.excel,
                 active: _showGrid,
-                onPressed: off ? null : () => setState(() => _showGrid = !_showGrid),
+                onPressed:
+                    off ? null : () => setState(() => _showGrid = !_showGrid),
+              ),
+              OfficeBigButton(
+                icon: Icons.view_column_outlined,
+                label: 'Headings',
+                accent: OfficeStyle.excel,
+                active: _showHeadings,
+                onPressed: off
+                    ? null
+                    : () => setState(() => _showHeadings = !_showHeadings),
+              ),
+              OfficeBigButton(
+                icon: Icons.text_snippet_outlined,
+                label: 'Formula Bar',
+                accent: OfficeStyle.excel,
+                active: _showFormulaBar,
+                onPressed: off
+                    ? null
+                    : () => setState(() => _showFormulaBar = !_showFormulaBar),
               ),
             ],
           ),
           OfficeGroup(
             caption: 'Zoom',
             children: [
+              ValueListenableBuilder<double>(
+                valueListenable: _zoom,
+                builder: (context, zoom, _) => Row(
+                  mainAxisSize: MainAxisSize.min,
+            children: [
+              OfficeBigButton(
+                icon: Icons.fit_screen_outlined,
+                label: '100%',
+                accent: OfficeStyle.excel,
+                onPressed: zoom == 1.0 ? null : () => _zoom.value = 1.0,
+              ),
               OfficeBigButton(
                 icon: Icons.zoom_out,
                 label: 'Zoom Out',
                 accent: OfficeStyle.excel,
-                onPressed: _zoom <= 0.7
+                      onPressed: zoom <= _minGridZoom
                     ? null
-                    : () => setState(() => _zoom =
-                        (_zoom - 0.1).clamp(0.7, 1.6).toDouble()),
+                          : () => _zoom.value = (zoom - 0.1)
+                              .clamp(_minGridZoom, _maxGridZoom)
+                              .toDouble(),
               ),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 2),
                 child: Text(
-                  '${(_zoom * 100).round()}%',
+                        '${(zoom * 100).round()}%',
                   style: const TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w700,
@@ -1366,10 +3819,14 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                 icon: Icons.zoom_in,
                 label: 'Zoom In',
                 accent: OfficeStyle.excel,
-                onPressed: _zoom >= 1.6
+                      onPressed: zoom >= _maxGridZoom
                     ? null
-                    : () => setState(() => _zoom =
-                        (_zoom + 0.1).clamp(0.7, 1.6).toDouble()),
+                          : () => _zoom.value = (zoom + 0.1)
+                              .clamp(_minGridZoom, _maxGridZoom)
+                              .toDouble(),
+                    ),
+                  ],
+                ),
               ),
             ],
           ),
@@ -1382,41 +3839,14 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     if (await file.exists()) await OpenFilex.open(file.path);
   }
 
-  /// ویرایش یک خانه: مقدار تازه گرفته می‌شود و در همان فایل ذخیره می‌شود.
+  /// ذخیرهٔ مقدار تازهٔ خانه که از تایپ مستقیم داخل جدول آمده است.
   Future<void> _editCell(
     int sheet,
     int row,
     int column,
     String value,
   ) async {
-    final controller = TextEditingController(text: value);
-    final result = await showDialog<String>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text('ویرایش خانه ${_cellName(column, row)}'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          minLines: 1,
-          maxLines: 4,
-          decoration: const InputDecoration(hintText: 'مقدار خانه'),
-          onSubmitted: (text) => Navigator.pop(dialogContext, text),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('انصراف'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, controller.text),
-            child: const Text('ذخیره'),
-          ),
-        ],
-      ),
-    );
-    controller.dispose();
-    if (result == null || result.trim() == value.trim()) return;
-    await _saveCell(sheet, row, column, result);
+    await _saveCell(sheet, row, column, value);
   }
 
   String _cellName(int column, int row) {
@@ -1635,11 +4065,75 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
         child: Column(
           children: [
             if (_editing) _buildRibbon(),
-            Expanded(
-              child: MediaQuery(
-                data: MediaQuery.of(context).copyWith(
-                  textScaler: TextScaler.linear(_zoom),
+            if (_filterText.isNotEmpty)
+              Container(
+                margin: const EdgeInsets.fromLTRB(10, 0, 10, 6),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFE6F2EC),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: const Color(0xFFC7E0D2)),
                 ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.filter_alt, size: 16, color: _excelGreen),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        'فیلتر ستون ${_columnLabel(_filterColumn ?? _column)} شامل «$_filterText»',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: () => setState(() {
+                        _filterColumn = null;
+                        _filterText = '';
+                      }),
+                      child: const Text('پاک کردن'),
+                    ),
+                  ],
+                ),
+              ),
+            if (_textBox != null)
+              Container(
+                margin: const EdgeInsets.fromLTRB(10, 0, 10, 6),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFFF8E1),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: const Color(0xFFE8D9A8)),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Icon(
+                      Icons.text_fields,
+                      size: 16,
+                      color: Color(0xFF8A6D1F),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        _textBox!,
+                        style: const TextStyle(fontSize: 12.5),
+                      ),
+                    ),
+                    InkWell(
+                      onTap: () => setState(() => _textBox = null),
+                      child: const Padding(
+                        padding: EdgeInsets.all(2),
+                        child: Icon(Icons.close, size: 16),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            Expanded(
                 child: Padding(
                   padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
                   child: XlsxViewer(
@@ -1648,8 +4142,13 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                     ),
                     record: _record,
                     height: null,
-                    maxRows: 1000,
-                    maxColumns: 60,
+                  maxRows: 5000,
+                  maxColumns: 100,
+                  zoomNotifier: _zoom,
+                  filterColumn: _filterColumn,
+                  filterText: _filterText,
+                                      findNotifier: _findRequest,
+                    showFormulas: _showFormulas,
                     highlight: widget.highlight,
                     editing: _editing,
                     onEditCell: _editCell,
@@ -1657,14 +4156,26 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                       _sheet = sheet;
                       _row = row;
                       _column = column;
+                      if (_tab == 4 && sheet != _protectionSheet) {
+                        _refreshProtection();
+                      }
+                      if (_tab == 5 && sheet != _viewSheet) {
+                        _refreshViewState();
+                      }
+                      if (_formatPainter && _clipStyle != null) {
+                        final style = Map<String, dynamic>.from(_clipStyle!);
+                        _formatPainter = false;
+                        _saveCellStyle(style);
+                      }
                     },
                     showGrid: _showGrid,
+                    showHeadings: _showHeadings,
+                    showFormulaBar: _showFormulaBar,
                     initialSheet: _sheet,
                     onAddSheet: _canEdit ? _addSheet : null,
                   ),
                 ),
               ),
-            ),
           ],
         ),
       ),
@@ -1843,7 +4354,8 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
       'align': saved?['align'] ?? (block['align'] as String? ?? 'start'),
       'bold': saved?['bold'] ?? (block['bold'] as bool? ?? false),
       'italic': saved?['italic'] ?? (block['italic'] as bool? ?? false),
-      'underline': saved?['underline'] ?? (block['underline'] as bool? ?? false),
+      'underline':
+          saved?['underline'] ?? (block['underline'] as bool? ?? false),
       'color': saved != null && saved.containsKey('color')
           ? saved['color']
           : block['color'],
@@ -2307,8 +4819,8 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
             accent: OfficeStyle.word,
             underline: true,
             active: style['underline'] == true,
-            onPressed: () =>
-                _updateStyle(index, block, underline: style['underline'] != true),
+            onPressed: () => _updateStyle(index, block,
+                underline: style['underline'] != true),
           ),
           OfficeMenuButton<String>(
             tooltip: 'Text Color',
@@ -2645,8 +5157,7 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
       for (final item in _newParagraphs.where((item) => item.after == index)) {
         children.add(_newParagraphEditor(item));
       }
-      for (final item
-          in _pendingInserts.where((item) => item.after == index)) {
+      for (final item in _pendingInserts.where((item) => item.after == index)) {
         children.add(_pendingInsertCard(item));
       }
     }
@@ -2913,8 +5424,9 @@ class _WordPreviewPageState extends State<WordPreviewPage> {
               if (_activeIndex != index) setState(() => _activeIndex = index);
             },
             style: baseStyle.copyWith(
-              fontWeight:
-                  style['bold'] == true ? FontWeight.w800 : baseStyle.fontWeight,
+              fontWeight: style['bold'] == true
+                  ? FontWeight.w800
+                  : baseStyle.fontWeight,
               fontStyle:
                   style['italic'] == true ? FontStyle.italic : FontStyle.normal,
               decoration: style['underline'] == true
@@ -3370,6 +5882,101 @@ class _PendingInsert {
   final String type;
   final int rows;
   final int columns;
+}
+
+String _plainNumber(double value) {
+  return value
+      .toStringAsFixed(2)
+      .replaceFirst(RegExp(r'\.?0+$'), '');
+}
+
+/// نقاش نمودار ساده (ستونی، خطی یا دایره‌ای) برای تب INSERT.
+class _ChartPainter extends CustomPainter {
+  _ChartPainter(this.kind, this.values);
+
+  final String kind;
+  final List<double> values;
+  static const _colors = [
+    Color(0xFF217346),
+    Color(0xFFD4A017),
+    Color(0xFF2F6FCC),
+    Color(0xFFC0392B),
+    Color(0xFF7030A0),
+    Color(0xFF128C7E),
+  ];
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (values.isEmpty) return;
+    if (kind == 'pie') {
+      final total = values.fold<double>(0, (a, b) => a + b);
+      if (total <= 0) return;
+      final radius = math.min(size.width, size.height) / 2 - 8;
+      if (radius <= 0) return;
+      final rect = Rect.fromCircle(
+        center: Offset(size.width / 2, size.height / 2),
+        radius: radius,
+      );
+      var start = -math.pi / 2;
+      for (var i = 0; i < values.length; i++) {
+        final sweep = values[i] / total * 2 * math.pi;
+        canvas.drawArc(
+          rect,
+          start,
+          sweep,
+          true,
+          Paint()..color = _colors[i % _colors.length],
+        );
+        start += sweep;
+      }
+      return;
+    }
+    const padding = 14.0;
+    final maxValue = values.reduce(math.max);
+    final chartHeight = size.height - padding * 2;
+    final slot = (size.width - padding * 2) / values.length;
+    final points = <Offset>[];
+    for (var i = 0; i < values.length; i++) {
+      final ratio = maxValue == 0 ? 0.0 : values[i] / maxValue;
+      final x = padding + slot * (i + 0.5);
+      final y = padding + chartHeight * (1 - ratio);
+      points.add(Offset(x, y));
+      if (kind == 'line') continue;
+      final barWidth = slot * 0.55;
+      final rect = Rect.fromLTWH(
+        x - barWidth / 2,
+        y,
+        barWidth,
+        padding + chartHeight - y,
+      );
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(rect, const Radius.circular(3)),
+        Paint()..color = _colors[i % _colors.length],
+      );
+    }
+    if (kind == 'line') {
+      final path = Path()..moveTo(points.first.dx, points.first.dy);
+      for (final point in points.skip(1)) {
+        path.lineTo(point.dx, point.dy);
+      }
+      canvas.drawPath(
+        path,
+        Paint()
+          ..color = _excelGreen
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.5,
+      );
+      for (final point in points) {
+        canvas.drawCircle(point, 4, Paint()..color = _excelGreen);
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _ChartPainter oldDelegate) =>
+      oldDelegate.kind != kind ||
+      oldDelegate.values.length != values.length ||
+      oldDelegate.values != values;
 }
 
 Color? _hexColor(dynamic value) {

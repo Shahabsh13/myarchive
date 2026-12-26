@@ -25,7 +25,7 @@ abstract final class OfficeStyle {
 }
 
 /// نوار ابزار Office: سربرگ‌های انگلیسی در بالا و گروه‌های فرمان در پایین.
-class OfficeRibbon extends StatelessWidget {
+class OfficeRibbon extends StatefulWidget {
   const OfficeRibbon({
     super.key,
     required this.accent,
@@ -42,62 +42,108 @@ class OfficeRibbon extends StatelessWidget {
   final List<OfficeGroup> groups;
 
   @override
+  State<OfficeRibbon> createState() => _OfficeRibbonState();
+}
+
+class _OfficeRibbonState extends State<OfficeRibbon> {
+  /// با کشیدن به بالا نوار پنهان می‌شود و با کشیدن به پایین دوباره می‌آید.
+  bool _collapsed = false;
+
+  void _onDragEnd(DragEndDetails details) {
+    final speed = details.primaryVelocity ?? 0;
+    if (speed < -150 && !_collapsed) {
+      setState(() => _collapsed = true);
+    } else if (speed > 150 && _collapsed) {
+      setState(() => _collapsed = false);
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     // Office چپ‌به‌راست است، حتی وقتی زبان برنامه فارسی باشد.
     return Directionality(
       textDirection: TextDirection.ltr,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onVerticalDragEnd: _onDragEnd,
+        child: _collapsed ? _handleBar() : _fullRibbon(),
+      ),
+    );
+  }
+
+  /// نوار باریک وقتی نوار ابزار پنهان است؛ با لمس یا کشیدن به پایین باز می‌شود.
+  Widget _handleBar() {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => setState(() => _collapsed = false),
       child: Container(
+        height: 26,
         decoration: const BoxDecoration(
-          color: Colors.white,
+          color: OfficeStyle.paper,
           border: Border(bottom: BorderSide(color: OfficeStyle.line)),
         ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            SizedBox(
-              height: 38,
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsetsDirectional.only(start: 8),
-                child: Row(
-                  children: [
-                    for (var i = 0; i < tabs.length; i++)
-                      _OfficeTab(
-                        label: tabs[i],
-                        accent: accent,
-                        selected: selected == i,
-                        onTap: () => onSelect(i),
+        alignment: Alignment.center,
+        child: const Icon(
+          Icons.keyboard_arrow_down,
+          size: 20,
+          color: OfficeStyle.soft,
+        ),
+      ),
+    );
+  }
+
+  Widget _fullRibbon() {
+    return Container(
+      decoration: const BoxDecoration(
+        color: Colors.white,
+        border: Border(bottom: BorderSide(color: OfficeStyle.line)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            height: 38,
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsetsDirectional.only(start: 8),
+              child: Row(
+                children: [
+                  for (var i = 0; i < widget.tabs.length; i++)
+                    _OfficeTab(
+                      label: widget.tabs[i],
+                      accent: widget.accent,
+                      selected: widget.selected == i,
+                      onTap: () => widget.onSelect(i),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          Container(
+            height: 92,
+            color: OfficeStyle.paper,
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const SizedBox(width: 4),
+                  for (var i = 0; i < widget.groups.length; i++) ...[
+                    widget.groups[i],
+                    if (i != widget.groups.length - 1)
+                      Container(
+                        width: 1,
+                        margin: const EdgeInsets.symmetric(vertical: 8),
+                        color: const Color(0xFFD2D0CE),
                       ),
                   ],
-                ),
+                  const SizedBox(width: 8),
+                ],
               ),
             ),
-            Container(
-              height: 92,
-              color: OfficeStyle.paper,
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    const SizedBox(width: 4),
-                    for (var i = 0; i < groups.length; i++) ...[
-                      groups[i],
-                      if (i != groups.length - 1)
-                        Container(
-                          width: 1,
-                          margin: const EdgeInsets.symmetric(vertical: 8),
-                          color: const Color(0xFFD2D0CE),
-                        ),
-                    ],
-                    const SizedBox(width: 8),
-                  ],
-                ),
-              ),
-            ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
@@ -277,6 +323,8 @@ class OfficeBigButton extends StatelessWidget {
     required this.onPressed,
     this.active = false,
     this.accent,
+    this.hasMenu = false,
+    this.tooltip,
   });
 
   final String label;
@@ -285,25 +333,32 @@ class OfficeBigButton extends StatelessWidget {
   final VoidCallback? onPressed;
   final bool active;
   final Color? accent;
+  final bool hasMenu;
+  final String? tooltip;
 
   @override
   Widget build(BuildContext context) {
     final tint = accent ?? OfficeStyle.ink;
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 1, vertical: 4),
-      child: Material(
-        color: active ? tint.withValues(alpha: 0.12) : Colors.transparent,
-        borderRadius: BorderRadius.circular(4),
-        child: InkWell(
+    return Tooltip(
+      message: tooltip ?? label,
+      waitDuration: const Duration(milliseconds: 400),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 1, vertical: 4),
+        child: Material(
+          color: active ? tint.withValues(alpha: 0.12) : Colors.transparent,
           borderRadius: BorderRadius.circular(4),
-          onTap: onPressed,
-          child: OfficeButtonFace(
-            label: label,
-            icon: icon,
-            leading: leading,
-            active: active,
-            enabled: onPressed != null,
-            accent: accent,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(4),
+            onTap: onPressed,
+            child: OfficeButtonFace(
+              label: label,
+              icon: icon,
+              leading: leading,
+              active: active,
+              hasMenu: hasMenu,
+              enabled: onPressed != null,
+              accent: accent,
+            ),
           ),
         ),
       ),
@@ -319,17 +374,20 @@ class OfficeMenuButton<T> extends StatelessWidget {
     required this.onSelected,
     required this.itemBuilder,
     this.tooltip,
+    this.enabled = true,
   });
 
   final OfficeButtonFace face;
   final ValueChanged<T> onSelected;
   final PopupMenuItemBuilder<T> itemBuilder;
   final String? tooltip;
+  final bool enabled;
 
   @override
   Widget build(BuildContext context) {
     return PopupMenuButton<T>(
-      tooltip: tooltip ?? '',
+      tooltip: tooltip ?? face.label,
+      enabled: enabled,
       padding: EdgeInsets.zero,
       position: PopupMenuPosition.under,
       onSelected: onSelected,

@@ -432,4 +432,94 @@ void main() {
     });
     expect(after.length, 2);
   });
+
+  test('قفل برگه و فایل کاری نوشته و خوانده می‌شود', () {
+    final locked = setXlsxSheetProtection({
+      'bytes': _sampleXlsx(),
+      'sheet': 0,
+      'protect': true,
+    });
+    expect(locked['ok'], true);
+    var state = readXlsxProtection({'bytes': locked['bytes'], 'sheet': 0});
+    expect(state['sheet'], true);
+    expect(state['workbook'], false);
+
+    final wbLocked = setXlsxWorkbookProtection({
+      'bytes': locked['bytes'],
+      'protect': true,
+    });
+    expect(wbLocked['ok'], true);
+    final archive = ZipDecoder().decodeBytes(wbLocked['bytes'] as List<int>);
+    final wbXml = utf8.decode(
+      archive.files
+          .firstWhere((f) => f.name == 'xl/workbook.xml')
+          .content,
+    );
+    expect(wbXml.indexOf('<workbookProtection'), lessThan(wbXml.indexOf('<sheets>')));
+    state = readXlsxProtection({'bytes': wbLocked['bytes'], 'sheet': 0});
+    expect(state['sheet'], true);
+    expect(state['workbook'], true);
+
+    final sheetOpen = setXlsxSheetProtection({
+      'bytes': wbLocked['bytes'],
+      'sheet': 0,
+      'protect': false,
+    });
+    final wbOpen = setXlsxWorkbookProtection({
+      'bytes': sheetOpen['bytes'],
+      'protect': false,
+    });
+    state = readXlsxProtection({'bytes': wbOpen['bytes'], 'sheet': 0});
+    expect(state['sheet'], false);
+    expect(state['workbook'], false);
+  });
+
+  test('ثابت‌کردن ردیف و ستون در برگه ذخیره و خوانده می‌شود', () {
+    final colOnly = setXlsxSheetView({
+      'bytes': _sampleXlsx(),
+      'sheet': 0,
+      'freezeColumn': true,
+      'freezeTop': false,
+      'rtl': false,
+    });
+    var view = readXlsxSheetView({'bytes': colOnly['bytes'], 'sheet': 0});
+    expect(view['freezeColumn'], true);
+    expect(view['freezeTop'], false);
+
+    final both = setXlsxSheetView({
+      'bytes': colOnly['bytes'],
+      'sheet': 0,
+      'freezeColumn': true,
+      'freezeTop': true,
+    });
+    view = readXlsxSheetView({'bytes': both['bytes'], 'sheet': 0});
+    expect(view['freezeColumn'], true);
+    expect(view['freezeTop'], true);
+    final archive = ZipDecoder().decodeBytes(both['bytes'] as List<int>);
+    final xml = utf8.decode(
+      archive.files
+          .firstWhere((f) => f.name == 'xl/worksheets/sheet1.xml')
+          .content,
+    );
+    expect(xml, contains('topLeftCell="B2"'));
+
+    final none = setXlsxSheetView({
+      'bytes': both['bytes'],
+      'sheet': 0,
+      'freezeColumn': false,
+      'freezeTop': false,
+    });
+    view = readXlsxSheetView({'bytes': none['bytes'], 'sheet': 0});
+    expect(view['freezeColumn'], false);
+    expect(view['freezeTop'], false);
+  });
+
+  test('آمار فایل کاری شمارش می‌شود', () {
+    final stats = xlsxWorkbookStats({'bytes': _sampleXlsx()});
+    expect(stats['ok'], true);
+    expect(stats['sheets'], 1);
+    expect(stats['rows'], 2);
+    expect(stats['cells'], 4);
+    expect(stats['formulas'], 0);
+  });
 }

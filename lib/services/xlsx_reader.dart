@@ -31,44 +31,94 @@ List<Map<String, dynamic>> parseXlsxTables(Map<String, dynamic> args) {
       .where((name) => name.startsWith('xl/worksheets/sheet'))
       .toList()
     ..sort(_bySheetNumber);
+  final styleBytes = entries['xl/styles.xml'];
+  final styleList = styleBytes == null
+      ? null
+      : _parseCellStyles(utf8.decode(styleBytes, allowMalformed: true));
 
   final result = <Map<String, dynamic>>[];
   for (var i = 0; i < paths.length; i++) {
     final xml = utf8.decode(entries[paths[i]]!, allowMalformed: true);
-    final parsed = _sheetRows(xml, shared, maxRows, maxColumns);
+    final parsed = _sheetRows(xml, shared, styleList, maxRows, maxColumns);
+    final relsPath = 'xl/worksheets/_rels/${paths[i].split('/').last}.rels';
+    final relsBytes = entries[relsPath];
     result.add({
       'name': i < names.length ? names[i] : 'شیت ${i + 1}',
       'rows': parsed.rows,
       'total': parsed.total,
+      'styles': parsed.styles,
+      'formulas': parsed.formulas,
+      'links': _sheetLinks(
+        xml,
+        relsBytes == null
+            ? null
+            : utf8.decode(relsBytes, allowMalformed: true),
+      ),
     });
   }
   return result;
 }
 
+/// پیوندهای خانه‌های یک برگه: `A1` → آدرس اینترنتی.
+Map<String, String> _sheetLinks(String sheetXml, String? relsXml) {
+  if (relsXml == null) return const {};
+  final targets = <String, String>{};
+  for (final m in RegExp(r'<Relationship\b[^>]*>').allMatches(relsXml)) {
+    final tag = m.group(0)!;
+    final id = RegExp(r'\bId="([^"]*)"').firstMatch(tag)?.group(1);
+    final target = RegExp(r'\bTarget="([^"]*)"').firstMatch(tag)?.group(1);
+    if (id != null && target != null) targets[id] = _unescapeXml(target);
+  }
+  final links = <String, String>{};
+  for (final m in RegExp(r'<hyperlink\b[^>]*/>').allMatches(sheetXml)) {
+    final tag = m.group(0)!;
+    final ref = RegExp(r'\bref="([^"]*)"').firstMatch(tag)?.group(1);
+    final id = RegExp(r'\br:id="([^"]*)"').firstMatch(tag)?.group(1);
+    if (ref != null && id != null && targets[id] != null) {
+      links[ref] = targets[id]!;
+    }
+  }
+  return links;
+}
+
 class _ParsedSheet {
-  const _ParsedSheet(this.rows, this.total);
+  const _ParsedSheet(this.rows, this.total, this.styles, this.formulas);
 
   final List<List<String>> rows;
   final int total;
+
+  /// قالب خانه‌ها به‌صورت پراکنده: `A1` → `{bold: true, fill: ...}`.
+  final Map<String, Map<String, dynamic>> styles;
+
+  /// فرمول خانه‌ها به‌صورت پراکنده: `A1` → `=SUM(B1:B5)`.
+  final Map<String, String> formulas;
 }
 
 _ParsedSheet _sheetRows(
   String xml,
   List<String> shared,
+  List<Map<String, dynamic>>? styleList,
   int maxRows,
   int maxColumns,
 ) {
   final rows = <List<String>>[];
+  final styles = <String, Map<String, dynamic>>{};
+  final formulas = <String, String>{};
   var total = 0;
 
   for (final rowMatch
-      in RegExp(r'<row\b[^>]*>(.*?)</row>', dotAll: true).allMatches(xml)) {
+      in RegExp(r'<row\b([^>]*)>(.*?)</row>', dotAll: true).allMatches(xml)) {
     total++;
     if (rows.length >= maxRows) continue;
+    final rowAttrs = rowMatch.group(1) ?? '';
+    final rowNumber = int.tryParse(
+          RegExp(r'\br="(\d+)"').firstMatch(rowAttrs)?.group(1) ?? '',
+        ) ??
+        total;
 
     final cells = <String>[];
     for (final cell in RegExp(r'<c\b([^>]*?)(?:/>|>(.*?)</c>)', dotAll: true)
-        .allMatches(rowMatch.group(1) ?? '')) {
+        .allMatches(rowMatch.group(2) ?? '')) {
       final attrs = cell.group(1) ?? '';
       final inner = cell.group(2) ?? '';
 
@@ -80,6 +130,24 @@ _ParsedSheet _sheetRows(
         cells.add('');
       }
 
+      final sIndex = int.tryParse(
+        RegExp(r'\bs="(\d+)"').firstMatch(attrs)?.group(1) ?? '',
+      );
+      final key =
+          '${reference?.group(1) ?? _columnLetters(column)}$rowNumber';
+      if (sIndex != null &&
+          styleList != null &&
+          sIndex >= 0 &&
+          sIndex < styleList.length &&
+          styleList[sIndex].isNotEmpty) {
+        styles[key] = styleList[sIndex];
+      }
+      final formula = RegExp(
+        r'<f\b[^>]*>([\s\S]*?)</f>',
+      ).firstMatch(inner)?.group(1);
+      if (formula != null && formula.trim().isNotEmpty) {
+        formulas[key] = '=${_unescapeXml(formula.trim())}';
+      }
       cells.add(_cellText(attrs, inner, shared));
     }
 
@@ -89,7 +157,147 @@ _ParsedSheet _sheetRows(
     rows.add(cells);
   }
 
-  return _ParsedSheet(rows, total);
+  return _ParsedSheet(rows, total, styles, formulas);
+}
+
+String _columnLetters(int index) {
+  var name = '';
+  var value = index;
+  do {
+    name = String.fromCharCode(65 + (value % 26)) + name;
+    value = value ~/ 26 - 1;
+  } while (value >= 0);
+  return name;
+}
+
+/// خواندن `xl/styles.xml`: قالب هر خانه (فونت، رنگ، زمینه، تراز، قالب عدد).
+List<Map<String, dynamic>>? _parseCellStyles(String xml) {
+  final fontsInner = RegExp(
+    r'<fonts\b[^>]*>([\s\S]*?)</fonts>',
+  ).firstMatch(xml)?.group(1);
+  final fonts = <Map<String, dynamic>>[];
+  if (fontsInner != null) {
+    for (final font
+        in RegExp(r'<font\b[^>]*>[\s\S]*?</font>|<font\b[^>]*/>')
+            .allMatches(fontsInner)) {
+      final text = font.group(0)!;
+      bool flag(String tag) {
+        final match = RegExp('<$tag\\b([^>]*)/?>').firstMatch(text);
+        if (match == null) return false;
+        return !RegExp(r'val="(0|false|none)"').hasMatch(match.group(1) ?? '');
+      }
+
+      final map = <String, dynamic>{};
+      if (flag('b')) map['bold'] = true;
+      if (flag('i')) map['italic'] = true;
+      if (flag('u')) map['underline'] = true;
+      final color = RegExp(
+        r'<color\b[^>]*\brgb="([0-9A-Fa-f]{8})"',
+      ).firstMatch(text)?.group(1);
+      if (color != null) map['color'] = color.substring(2).toUpperCase();
+      final size = double.tryParse(
+        RegExp(r'<sz\b[^>]*\bval="([^"]*)"').firstMatch(text)?.group(1) ?? '',
+      );
+      if (size != null && size != 11) map['fontSize'] = size;
+      final name = RegExp(
+        r'<name\b[^>]*\bval="([^"]*)"',
+      ).firstMatch(text)?.group(1);
+      if (name != null && name.isNotEmpty && name != 'Calibri') {
+        map['fontFamily'] = name;
+      }
+      fonts.add(map);
+    }
+  }
+  final fillsInner = RegExp(
+    r'<fills\b[^>]*>([\s\S]*?)</fills>',
+  ).firstMatch(xml)?.group(1);
+  final fills = <String?>[];
+  if (fillsInner != null) {
+    for (final fill
+        in RegExp(r'<fill\b[^>]*>[\s\S]*?</fill>|<fill\b[^>]*/>')
+            .allMatches(fillsInner)) {
+      final text = fill.group(0)!;
+      if (!text.contains('patternType="solid"')) {
+        fills.add(null);
+        continue;
+      }
+      final color = RegExp(
+        r'<fgColor\b[^>]*\brgb="([0-9A-Fa-f]{8})"',
+      ).firstMatch(text)?.group(1);
+      fills.add(color == null ? null : color.substring(2).toUpperCase());
+    }
+  }
+  final bordersInner = RegExp(
+    r'<borders\b[^>]*>([\s\S]*?)</borders>',
+  ).firstMatch(xml)?.group(1);
+  final borders = <bool>[];
+  if (bordersInner != null) {
+    for (final border
+        in RegExp(r'<border\b[^>]*>[\s\S]*?</border>|<border\b[^>]*/>')
+            .allMatches(bordersInner)) {
+      borders.add(
+        RegExp(
+          r'<(left|right|top|bottom)\b[^>]*\bstyle="(?!none)',
+        ).hasMatch(border.group(0)!),
+      );
+    }
+  }
+  final xfsInner = RegExp(
+    r'<cellXfs\b[^>]*>([\s\S]*?)</cellXfs>',
+  ).firstMatch(xml)?.group(1);
+  if (xfsInner == null) return null;
+  final result = <Map<String, dynamic>>[];
+  for (final xf
+      in RegExp(r'<xf\b[^>]*?(?:/>|>[\s\S]*?</xf>)').allMatches(xfsInner)) {
+    final text = xf.group(0)!;
+    final attrs = RegExp(r'^<xf\b([^>]*?)/?>').firstMatch(text)?.group(1) ?? '';
+    String attr(String name) =>
+        RegExp('\\b$name="([^"]*)"').firstMatch(attrs)?.group(1) ?? '';
+    final map = <String, dynamic>{};
+    final fontId = int.tryParse(attr('fontId'));
+    if (fontId != null && fontId >= 0 && fontId < fonts.length) {
+      map.addAll(fonts[fontId]);
+    }
+    final fillId = int.tryParse(attr('fillId'));
+    if (fillId != null &&
+        fillId >= 0 &&
+        fillId < fills.length &&
+        fills[fillId] != null) {
+      map['fill'] = fills[fillId];
+    }
+    final borderId = int.tryParse(attr('borderId'));
+    if (borderId != null &&
+        borderId >= 0 &&
+        borderId < borders.length &&
+        borders[borderId]) {
+      map['border'] = true;
+    }
+    final numFmt = int.tryParse(attr('numFmtId')) ?? 0;
+    if (numFmt == 9 || numFmt == 10) {
+      map['numberFormat'] = 'percent';
+    } else if (numFmt == 3 || numFmt == 4) {
+      map['numberFormat'] = 'thousands';
+    } else if (numFmt == 2) {
+      map['numberFormat'] = 'decimal';
+    } else if (numFmt == 7) {
+      map['numberFormat'] = 'currency';
+    } else if (numFmt == 14) {
+      map['numberFormat'] = 'date';
+    }
+    final align = RegExp(
+      r'<alignment\b[^>]*\bhorizontal="([^"]*)"',
+    ).firstMatch(text)?.group(1);
+    if (align == 'center' || align == 'left' || align == 'right') {
+      map['align'] = align;
+    }
+    if (RegExp(
+      r'<alignment\b[^>]*\bwrapText="(1|true)"',
+    ).hasMatch(text)) {
+      map['wrap'] = true;
+    }
+    result.add(map);
+  }
+  return result;
 }
 
 String _cellText(String attrs, String inner, List<String> shared) {
@@ -183,6 +391,133 @@ String _unescapeXml(String input) {
       .replaceAll('&quot;', '"')
       .replaceAll('&apos;', "'")
       .replaceAll('&amp;', '&');
+}
+
+/// قفل‌بودن برگه و ساختار فایل کاری را از روی فایل می‌خواند.
+Map<String, dynamic> readXlsxProtection(Map<String, dynamic> args) {
+  final bytes = (args['bytes'] as List).cast<int>();
+  final sheetIndex = (args['sheet'] as int?) ?? 0;
+  final entries = <String, List<int>>{};
+  final archive = ZipDecoder().decodeBytes(bytes);
+  for (final file in archive.files) {
+    if (!file.isFile) continue;
+    entries[file.name] = file.content;
+  }
+  final paths = entries.keys
+      .where((name) => name.startsWith('xl/worksheets/sheet'))
+      .toList()
+    ..sort(_bySheetNumber);
+  var sheetProtected = false;
+  if (sheetIndex >= 0 && sheetIndex < paths.length) {
+    final xml = utf8.decode(entries[paths[sheetIndex]]!, allowMalformed: true);
+    final m = RegExp(r'<sheetProtection\b([^>]*)/?>').firstMatch(xml);
+    if (m != null) {
+      final attrs = m.group(1) ?? '';
+      sheetProtected = !RegExp(r'\bsheet="0"').hasMatch(attrs);
+    }
+  }
+  var workbookProtected = false;
+  final wb = entries['xl/workbook.xml'];
+  if (wb != null) {
+    final xml = utf8.decode(wb, allowMalformed: true);
+    final m = RegExp(r'<workbookProtection\b([^>]*)/?>').firstMatch(xml);
+    if (m != null) {
+      final attrs = m.group(1) ?? '';
+      workbookProtected = RegExp(
+        r'\blockStructure="(1|true)"',
+      ).hasMatch(attrs);
+    }
+  }
+  return {'sheet': sheetProtected, 'workbook': workbookProtected};
+}
+
+/// حالت نمایش برگه (ثابت‌کردن ردیف/ستون و راست‌چین) را از روی فایل می‌خواند.
+Map<String, dynamic> readXlsxSheetView(Map<String, dynamic> args) {
+  final bytes = (args['bytes'] as List).cast<int>();
+  final sheetIndex = (args['sheet'] as int?) ?? 0;
+  final entries = <String, List<int>>{};
+  final archive = ZipDecoder().decodeBytes(bytes);
+  for (final file in archive.files) {
+    if (!file.isFile) continue;
+    entries[file.name] = file.content;
+  }
+  final paths = entries.keys
+      .where((name) => name.startsWith('xl/worksheets/sheet'))
+      .toList()
+    ..sort(_bySheetNumber);
+  var freezeTop = false;
+  var freezeColumn = false;
+  var rtl = false;
+  if (sheetIndex >= 0 && sheetIndex < paths.length) {
+    final xml = utf8.decode(entries[paths[sheetIndex]]!, allowMalformed: true);
+    final views = RegExp(
+      r'<sheetViews\b[^>]*>([\s\S]*?)</sheetViews>',
+    ).firstMatch(xml);
+    final view = RegExp(
+      r'<sheetView\b([^>]*?)(?:/>|>([\s\S]*?)</sheetView>)',
+    ).firstMatch(views?.group(1) ?? '');
+    if (view != null) {
+      rtl = RegExp(
+        r'\brightToLeft="(1|true)"',
+      ).hasMatch(view.group(1) ?? '');
+      final pane =
+          RegExp(r'<pane\b[^>]*/>').firstMatch(view.group(2) ?? '')?.group(0) ??
+              '';
+      if (pane.contains('state="frozen"') ||
+          pane.contains('state="frozenSplit"')) {
+        freezeTop = RegExp(r'\bySplit="[1-9]').hasMatch(pane);
+        freezeColumn = RegExp(r'\bxSplit="[1-9]').hasMatch(pane);
+      }
+    }
+  }
+  return {'freezeTop': freezeTop, 'freezeColumn': freezeColumn, 'rtl': rtl};
+}
+
+/// آمار کوتاه فایل کاری: برگه‌ها، ردیف‌های دارای داده، خانه‌های پر و فرمول‌ها.
+Map<String, dynamic> xlsxWorkbookStats(Map<String, dynamic> args) {
+  final bytes = (args['bytes'] as List).cast<int>();
+  final entries = <String, List<int>>{};
+  final archive = ZipDecoder().decodeBytes(bytes);
+  for (final file in archive.files) {
+    if (!file.isFile) continue;
+    entries[file.name] = file.content;
+  }
+  final paths = entries.keys
+      .where((name) => name.startsWith('xl/worksheets/sheet'))
+      .toList()
+    ..sort(_bySheetNumber);
+  var rowsWithData = 0;
+  var filledCells = 0;
+  var formulas = 0;
+  for (final path in paths) {
+    final xml = utf8.decode(entries[path]!, allowMalformed: true);
+    formulas += RegExp(r'<f\b').allMatches(xml).length;
+    for (final row in RegExp(
+      r'<row\b[^>]*>([\s\S]*?)</row>',
+    ).allMatches(xml)) {
+      var rowHasData = false;
+      for (final cell in RegExp(
+        r'<c\b[^>]*?(?:/>|>([\s\S]*?)</c>)',
+      ).allMatches(row.group(1) ?? '')) {
+        final inner = cell.group(1) ?? '';
+        final value = RegExp(
+          r'<(?:v|t)\b[^>]*>([\s\S]*?)</(?:v|t)>',
+        ).firstMatch(inner)?.group(1) ?? '';
+        if (value.trim().isNotEmpty) {
+          filledCells++;
+          rowHasData = true;
+        }
+      }
+      if (rowHasData) rowsWithData++;
+    }
+  }
+  return {
+    'ok': true,
+    'sheets': paths.length,
+    'rows': rowsWithData,
+    'cells': filledCells,
+    'formulas': formulas,
+  };
 }
 
 String _charFromCode(String code, int radix) {

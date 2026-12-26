@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:archive/archive.dart';
 
@@ -53,9 +54,12 @@ List<int> patchXlsxCell(Map<String, dynamic> args) {
   }
 
   final forced = forcedStyle.isEmpty ? null : forcedStyle;
+  final names = styleOnly
+      ? const <String, String>{}
+      : _namesForSheet(archive, sheetIndex);
   final patchedXml = styleOnly
       ? _patchCellStyleOnly(xml, rowIndex + 1, columnIndex, forcedStyle)
-      : _patchSheetXml(xml, rowIndex + 1, columnIndex, value, forced);
+      : _patchSheetXml(xml, rowIndex + 1, columnIndex, value, forced, names);
 
   final replacements = <String, String>{target: patchedXml};
   if (patchedStyles != null) replacements['xl/styles.xml'] = patchedStyles;
@@ -68,6 +72,7 @@ String _patchSheetXml(
   int column,
   String value, [
   String? forcedStyle,
+  Map<String, String>? names,
 ]) {
   if (xml.contains('<sheetData/>')) {
     xml = xml.replaceFirst('<sheetData/>', '<sheetData></sheetData>');
@@ -89,6 +94,7 @@ String _patchSheetXml(
       value,
       forcedStyle,
       xml,
+      names,
     );
     final replacement = '<row$attrs>$nextInner</row>';
     return xml.replaceRange(row.start, row.end, replacement);
@@ -96,7 +102,7 @@ String _patchSheetXml(
 
   // ردیف وجود ندارد؛ یک ردیف تازه در جای درست (به ترتیب شماره) می‌سازیم.
   final newRow =
-      '<row r="$rowNumber">${_cellXml(ref, forcedStyle, value, xml)}</row>';
+      '<row r="$rowNumber">${_cellXml(ref, forcedStyle, value, xml, names)}</row>';
   final dataEnd = xml.lastIndexOf('</sheetData>');
   if (dataEnd == -1) return xml;
   var insertAt = dataEnd;
@@ -118,8 +124,9 @@ String _patchRowInner(
   int column,
   String value,
   String? forcedStyle,
-  String sheetXml,
-) {
+  String sheetXml, [
+  Map<String, String>? names,
+]) {
   final cellPattern = RegExp(r'<c\b([^>]*?)(?:/>|>([\s\S]*?)</c>)');
   for (final cell in cellPattern.allMatches(inner)) {
     final attrs = cell.group(1) ?? '';
@@ -129,7 +136,7 @@ String _patchRowInner(
     return inner.replaceRange(
       cell.start,
       cell.end,
-      _cellXml(ref, style, value, sheetXml),
+      _cellXml(ref, style, value, sheetXml, names),
     );
   }
 
@@ -147,7 +154,7 @@ String _patchRowInner(
   return inner.replaceRange(
     insertAt,
     insertAt,
-    _cellXml(ref, forcedStyle, value, sheetXml),
+    _cellXml(ref, forcedStyle, value, sheetXml, names),
   );
 }
 
@@ -161,6 +168,7 @@ String _cellXml(
   String? style,
   String value, [
   String? sheetXml,
+  Map<String, String>? names,
 ]) {
   final stylePart = style == null ? '' : ' $style';
   final trimmed = value.trim();
@@ -168,9 +176,15 @@ String _cellXml(
   if (trimmed.startsWith('=')) {
     final formula = trimmed.substring(1).trim();
     if (formula.isEmpty) return '<c r="$ref"$stylePart/>';
-    final cached = sheetXml == null ? null : _evaluateFormula(formula, sheetXml);
+    final cached = sheetXml == null
+        ? null
+        : _evaluateFormula(formula, sheetXml, names ?? const {});
     final f = '<f>${_escapeXml(formula)}</f>';
-    if (cached != null) return '<c r="$ref"$stylePart>$f<v>$cached</v></c>';
+    if (cached != null) {
+      final type = double.tryParse(cached) == null ? ' t="str"' : '';
+      return '<c r="$ref"$stylePart$type>$f'
+          '<v>${_escapeXml(cached)}</v></c>';
+    }
     return '<c r="$ref"$stylePart>$f</c>';
   }
   final number = _asNumber(trimmed);
@@ -183,42 +197,185 @@ String _cellXml(
 
 /// فرمول‌های سادهٔ اکسل را حساب می‌کند: `=SUM(A1:A5)` و مانند آن.
 ///
-/// اگر فرمول پشتیبانی نشود `null` برمی‌گردد تا فقط `<f>` نوشته شود.
-String? _evaluateFormula(String formula, String sheetXml) {
-  final match = RegExp(
-    r'^(SUM|AVERAGE|AVG|COUNT|MIN|MAX)\s*\(([^)]*)\)$',
-    caseSensitive: false,
-  ).firstMatch(formula.trim());
-  if (match == null) return null;
-  final fn = match.group(1)!.toUpperCase();
-  final numeric = _numericCells(sheetXml);
-  final values = <double>[];
-  for (final part in match.group(2)!.split(',')) {
-    final ref = part.trim().toUpperCase();
-    if (ref.isEmpty) continue;
-    final range = RegExp(r'^([A-Z]+)(\d+):([A-Z]+)(\d+)$').firstMatch(ref);
-    if (range != null) {
-      final c1 = _columnIndex(range.group(1)!);
-      final r1 = int.parse(range.group(2)!);
-      final c2 = _columnIndex(range.group(3)!);
-      final r2 = int.parse(range.group(4)!);
-      final left = c1 <= c2 ? c1 : c2;
-      final right = c1 <= c2 ? c2 : c1;
-      final top = r1 <= r2 ? r1 : r2;
-      final bottom = r1 <= r2 ? r2 : r1;
-      for (var r = top; r <= bottom; r++) {
-        for (var c = left; c <= right; c++) {
-          final raw = numeric['${_columnName(c)}$r'];
-          final n = raw == null ? null : double.tryParse(raw);
-          if (n != null) values.add(n);
+/// پشتیبانی: SUM، AVERAGE/AVG، COUNT، COUNTA، MIN، MAX، MEDIAN، PRODUCT،
+/// COUNTIF، SUMIF، IF، IFERROR، ROUND، ABS، POWER، SQRT، INT، MOD،
+/// LEN، UPPER، LOWER، TRIM، CONCAT/CONCATENATE. اگر فرمول پشتیبانی نشود
+/// `null` برمی‌گردد تا فقط `<f>` نوشته شود و خود اکسل بعداً حسابش کند.
+String? _evaluateFormula(
+  String formula,
+  String sheetXml, [
+  Map<String, String> names = const {},
+]) {
+  var expression = formula.trim();
+  if (names.isNotEmpty) {
+    for (final entry in names.entries) {
+      try {
+        expression = expression.replaceAll(
+          RegExp(
+            '(?<![A-Za-z0-9_])${RegExp.escape(entry.key)}(?![A-Za-z0-9_(])',
+            caseSensitive: false,
+          ),
+          entry.value,
+        );
+      } catch (_) {}
+    }
+  }
+  final call = RegExp(
+    r'^([A-Za-z]+)\s*\((.*)\)$',
+    dotAll: true,
+  ).firstMatch(expression);
+  if (call == null) return null;
+  final fn = call.group(1)!.toUpperCase();
+  final args = _splitFormulaArgs(call.group(2)!);
+  final cells = _cellTexts(sheetXml);
+
+  switch (fn) {
+    case 'IF':
+      if (args.length != 3) return null;
+      final condition = _evalCondition(args[0], cells);
+      if (condition == null) return null;
+      return _evalScalar(condition ? args[1] : args[2], cells);
+    case 'ROUND':
+      if (args.isEmpty || args.length > 2) return null;
+      final value = _evalNumber(args[0], cells);
+      if (value == null) return null;
+      final digits = args.length == 2
+          ? (_evalNumber(args[1], cells) ?? 0).round()
+          : 0;
+      var factor = 1.0;
+      for (var i = 0; i < digits.abs(); i++) {
+        factor *= 10;
+      }
+      final result = digits >= 0
+          ? (value * factor).round() / factor
+          : (value / factor).round() * factor;
+      return _formatNumber(result.toDouble());
+    case 'ABS':
+      if (args.length != 1) return null;
+      final value = _evalNumber(args[0], cells);
+      if (value == null) return null;
+      return _formatNumber(value.abs());
+    case 'SQRT':
+      if (args.length != 1) return null;
+      final value = _evalNumber(args[0], cells);
+      if (value == null || value < 0) return null;
+      return _formatNumber(math.sqrt(value));
+    case 'INT':
+      if (args.length != 1) return null;
+      final value = _evalNumber(args[0], cells);
+      if (value == null) return null;
+      return _formatNumber(value.floorToDouble());
+    case 'POWER':
+      if (args.length != 2) return null;
+      final base = _evalNumber(args[0], cells);
+      final exponent = _evalNumber(args[1], cells);
+      if (base == null || exponent == null) return null;
+      return _formatNumber(math.pow(base, exponent).toDouble());
+    case 'MOD':
+      if (args.length != 2) return null;
+      final number = _evalNumber(args[0], cells);
+      final divisor = _evalNumber(args[1], cells);
+      if (number == null || divisor == null || divisor == 0) return null;
+      return _formatNumber(number - divisor * (number / divisor).floor());
+    case 'LEN':
+      if (args.length != 1) return null;
+      return '${_evalScalar(args[0], cells).length}';
+    case 'UPPER':
+      if (args.length != 1) return null;
+      return _evalScalar(args[0], cells).toUpperCase();
+    case 'LOWER':
+      if (args.length != 1) return null;
+      return _evalScalar(args[0], cells).toLowerCase();
+    case 'TRIM':
+      if (args.length != 1) return null;
+      return _evalScalar(
+        args[0],
+        cells,
+      ).trim().replaceAll(RegExp(r'\s+'), ' ');
+    case 'CONCAT' || 'CONCATENATE':
+      if (args.isEmpty) return null;
+      final buffer = StringBuffer();
+      for (final arg in args) {
+        final refs = _rangeRefs(arg);
+        if (refs != null) {
+          for (final ref in refs) {
+            buffer.write(cells[ref] ?? '');
+          }
+        } else {
+          buffer.write(_evalScalar(arg, cells));
         }
+      }
+      return buffer.toString();
+    case 'IFERROR':
+      if (args.length != 2) return null;
+      final value = _evalScalar(args[0], cells);
+      if (value.startsWith('#')) return _evalScalar(args[1], cells);
+      return value;
+    case 'COUNTIF':
+      if (args.length != 2) return null;
+      final range = _rangeRefs(args[0]);
+      final test = _criteriaTest(args[1]);
+      if (range == null || test == null) return null;
+      var count = 0;
+      for (final ref in range) {
+        final raw = cells[ref] ?? '';
+        if (raw.trim().isEmpty) continue;
+        if (test(raw)) count++;
+      }
+      return '$count';
+    case 'SUMIF':
+      if (args.length < 2 || args.length > 3) return null;
+      final range = _rangeRefs(args[0]);
+      final test = _criteriaTest(args[1]);
+      final sumRange = args.length == 3 ? _rangeRefs(args[2]) : range;
+      if (range == null || test == null || sumRange == null) return null;
+      var total = 0.0;
+      for (var i = 0; i < range.length && i < sumRange.length; i++) {
+        final raw = cells[range[i]] ?? '';
+        if (raw.trim().isEmpty || !test(raw)) continue;
+        final n = double.tryParse((cells[sumRange[i]] ?? '').trim());
+        if (n != null) total += n;
+      }
+      return _formatNumber(total);
+  }
+
+  const aggregates = {
+    'SUM',
+    'AVERAGE',
+    'AVG',
+    'COUNT',
+    'MIN',
+    'MAX',
+    'MEDIAN',
+    'PRODUCT',
+    'COUNTA',
+  };
+  if (!aggregates.contains(fn)) return null;
+  final values = <double>[];
+  var nonEmpty = 0;
+  for (final arg in args) {
+    if (arg.trim().isEmpty) continue;
+    final refs = _rangeRefs(arg);
+    if (refs != null) {
+      for (final ref in refs) {
+        final raw = cells[ref];
+        if (raw == null || raw.trim().isEmpty) continue;
+        if (fn == 'COUNTA') {
+          nonEmpty++;
+          continue;
+        }
+        final n = double.tryParse(raw.trim());
+        if (n != null) values.add(n);
       }
       continue;
     }
-    final raw = numeric[ref];
-    final n = raw == null ? null : double.tryParse(raw);
-    if (n != null) values.add(n);
+    final n = double.tryParse(arg.trim());
+    if (n != null) {
+      nonEmpty++;
+      values.add(n);
+    }
   }
+  if (fn == 'COUNTA') return '$nonEmpty';
   if (fn == 'COUNT') return '${values.length}';
   if (values.isEmpty) return '0';
   final double result;
@@ -229,27 +386,213 @@ String? _evaluateFormula(String formula, String sheetXml) {
       result = values.fold<double>(0, (a, b) => a + b) / values.length;
     case 'MIN':
       result = values.reduce((a, b) => a < b ? a : b);
+    case 'MEDIAN':
+      final sorted = [...values]..sort();
+      final middle = sorted.length ~/ 2;
+      result = sorted.length.isOdd
+          ? sorted[middle]
+          : (sorted[middle - 1] + sorted[middle]) / 2;
+    case 'PRODUCT':
+      result = values.fold<double>(1, (a, b) => a * b);
     default:
       result = values.reduce((a, b) => a > b ? a : b);
   }
   return _formatNumber(result);
 }
 
-Map<String, String> _numericCells(String xml) {
+/// آرگومان‌های فرمول را از هم جدا می‌کند؛ ویرگول داخل گیومه یا پرانتز را نشکن.
+List<String> _splitFormulaArgs(String input) {
+  final args = <String>[];
+  final buffer = StringBuffer();
+  var depth = 0;
+  var quoted = false;
+  for (var i = 0; i < input.length; i++) {
+    final ch = input[i];
+    if (ch == '"') {
+      quoted = !quoted;
+      buffer.write(ch);
+      continue;
+    }
+    if (!quoted) {
+      if (ch == '(') depth++;
+      if (ch == ')') depth--;
+      if (ch == ',' && depth == 0) {
+        args.add(buffer.toString().trim());
+        buffer.clear();
+        continue;
+      }
+    }
+    buffer.write(ch);
+  }
+  final last = buffer.toString().trim();
+  if (last.isNotEmpty || args.isNotEmpty) args.add(last);
+  return args;
+}
+
+bool? _evalCondition(String expr, Map<String, String> cells) {
+  final match = RegExp(r'^(.*?)(>=|<=|<>|=|>|<)(.*)$').firstMatch(expr.trim());
+  if (match == null) return null;
+  final leftRaw = match.group(1)!.trim();
+  final op = match.group(2)!;
+  final rightRaw = match.group(3)!.trim();
+  final leftNumber = _evalNumber(leftRaw, cells);
+  final rightNumber = _evalNumber(rightRaw, cells);
+  if (leftNumber != null && rightNumber != null) {
+    switch (op) {
+      case '>':
+        return leftNumber > rightNumber;
+      case '>=':
+        return leftNumber >= rightNumber;
+      case '<':
+        return leftNumber < rightNumber;
+      case '<=':
+        return leftNumber <= rightNumber;
+      case '<>':
+        return leftNumber != rightNumber;
+      default:
+        return leftNumber == rightNumber;
+    }
+  }
+  final left = _evalScalar(leftRaw, cells);
+  final right = _evalScalar(rightRaw, cells);
+  final compare = left.compareTo(right);
+  switch (op) {
+    case '>':
+      return compare > 0;
+    case '>=':
+      return compare >= 0;
+    case '<':
+      return compare < 0;
+    case '<=':
+      return compare <= 0;
+    case '<>':
+      return compare != 0;
+    default:
+      return compare == 0;
+  }
+}
+
+String _evalScalar(String expr, Map<String, String> cells) {
+  final text = expr.trim();
+  if (text.length >= 2 && text.startsWith('"') && text.endsWith('"')) {
+    return text.substring(1, text.length - 1).replaceAll('""', '"');
+  }
+  final ref = _cellRef(text);
+  if (ref != null) {
+    final raw = cells[ref];
+    if (raw == null) return '';
+    final number = double.tryParse(raw.trim());
+    return number == null ? raw : _formatNumber(number);
+  }
+  final number = double.tryParse(text);
+  return number == null ? text : _formatNumber(number);
+}
+
+double? _evalNumber(String expr, Map<String, String> cells) {
+  final text = expr.trim();
+  final direct = double.tryParse(text);
+  if (direct != null) return direct;
+  final ref = _cellRef(text);
+  if (ref == null) return null;
+  final raw = cells[ref];
+  return raw == null ? null : double.tryParse(raw.trim());
+}
+
+String? _cellRef(String expr) {
+  final match = RegExp(r'^\$?([A-Za-z]+)\$?(\d+)$').firstMatch(expr.trim());
+  if (match == null) return null;
+  final column = _columnIndex(match.group(1)!.toUpperCase());
+  if (column < 0) return null;
+  return '${_columnName(column)}${int.parse(match.group(2)!)}';
+}
+
+List<String>? _rangeRefs(String expr) {
+  final text = expr.trim();
+  final single = _cellRef(text);
+  if (single != null) return [single];
+  final range = RegExp(
+    r'^\$?([A-Za-z]+)\$?(\d+):\$?([A-Za-z]+)\$?(\d+)$',
+  ).firstMatch(text);
+  if (range == null) return null;
+  final c1 = _columnIndex(range.group(1)!.toUpperCase());
+  final r1 = int.parse(range.group(2)!);
+  final c2 = _columnIndex(range.group(3)!.toUpperCase());
+  final r2 = int.parse(range.group(4)!);
+  if (c1 < 0 || c2 < 0) return null;
+  final left = c1 <= c2 ? c1 : c2;
+  final right = c1 <= c2 ? c2 : c1;
+  final top = r1 <= r2 ? r1 : r2;
+  final bottom = r1 <= r2 ? r2 : r1;
+  final refs = <String>[];
+  for (var r = top; r <= bottom && refs.length < 100000; r++) {
+    for (var c = left; c <= right; c++) {
+      refs.add('${_columnName(c)}$r');
+    }
+  }
+  return refs;
+}
+
+/// شرط COUNTIF/SUMIF را به یک تابع آزمون تبدیل می‌کند (مثل `>5` یا `تهران`).
+bool Function(String raw)? _criteriaTest(String criteria) {
+  var text = criteria.trim();
+  if (text.length >= 2 && text.startsWith('"') && text.endsWith('"')) {
+    text = text.substring(1, text.length - 1).replaceAll('""', '"');
+  }
+  var op = '=';
+  for (final candidate in ['>=', '<=', '<>', '>', '<', '=']) {
+    if (text.startsWith(candidate)) {
+      op = candidate;
+      text = text.substring(candidate.length).trim();
+      break;
+    }
+  }
+  final expected = double.tryParse(text);
+  if (expected == null) {
+    final right = text.toLowerCase();
+    return (raw) {
+      final left = raw.trim().toLowerCase();
+      return op == '<>' ? left != right : left == right;
+    };
+  }
+  return (raw) {
+    final value = double.tryParse(raw.trim());
+    if (value == null) return false;
+    switch (op) {
+      case '>':
+        return value > expected;
+      case '>=':
+        return value >= expected;
+      case '<':
+        return value < expected;
+      case '<=':
+        return value <= expected;
+      case '<>':
+        return value != expected;
+      default:
+        return value == expected;
+    }
+  };
+}
+
+/// متن همهٔ خانه‌های یک شیت را برمی‌گرداند (عدد، متن درون‌خطی و غیره).
+Map<String, String> _cellTexts(String xml) {
   final map = <String, String>{};
-  for (final cell
-      in RegExp(r'<c\b([^>]*?)(?:/>|>([\s\S]*?)</c>)').allMatches(xml)) {
+  for (final cell in RegExp(
+    r'<c\b([^>]*?)(?:/>|>([\s\S]*?)</c>)',
+  ).allMatches(xml)) {
     final attrs = cell.group(1) ?? '';
     final ref = RegExp(r'\br="([A-Z]+\d+)"').firstMatch(attrs)?.group(1);
     if (ref == null) continue;
+    final inner = cell.group(2) ?? '';
     final type = RegExp(r'\bt="([^"]*)"').firstMatch(attrs)?.group(1) ?? '';
-    if (type == 's' || type == 'inlineStr' || type == 'b' || type == 'e') {
-      continue;
+    String? text;
+    if (type == 'inlineStr') {
+      final match = RegExp(r'<t[^>]*>([\s\S]*?)</t>').firstMatch(inner);
+      text = match?.group(1) ?? '';
+    } else {
+      text = RegExp(r'<v>([^<]*)</v>').firstMatch(inner)?.group(1);
     }
-    final value = RegExp(
-      r'<v>([^<]*)</v>',
-    ).firstMatch(cell.group(2) ?? '')?.group(1);
-    if (value != null && double.tryParse(value) != null) map[ref] = value;
+    if (text != null) map[ref] = _unescapeXml(text);
   }
   return map;
 }
@@ -617,6 +960,9 @@ String _patchCellStyleOnly(
 
   if (style.containsKey('bold') ||
       style.containsKey('italic') ||
+      style.containsKey('underline') ||
+      style.containsKey('fontSize') ||
+      style.containsKey('fontName') ||
       style.containsKey('color')) {
     final fontsMatch = RegExp(
       r'<fonts\b([^>]*)>([\s\S]*?)</fonts>',
@@ -638,15 +984,28 @@ String _patchCellStyleOnly(
       ).firstMatch(baseFont)?.group(1) ??
           '';
       inner = inner.replaceAll(
-        RegExp(r'<b\b[^>]*/>|<i\b[^>]*/>|<color\b[^>]*/>'),
+        RegExp(
+          r'<b\b[^>]*/>|<i\b[^>]*/>|<u\b[^>]*/>|<sz\b[^>]*/>'
+          r'|<name\b[^>]*/>|<color\b[^>]*/>',
+        ),
         '',
       );
       final props = StringBuffer();
       if (style['bold'] == true) props.write('<b/>');
       if (style['italic'] == true) props.write('<i/>');
+      if (style['underline'] == true) props.write('<u/>');
+      final fontSize = style['fontSize'];
+      if (fontSize is num && fontSize >= 6 && fontSize <= 72) {
+        props.write('<sz val="${_formatNumber(fontSize.toDouble())}"/>');
+      }
       final color = style['color'];
       if (color is String && RegExp(r'^[0-9A-Fa-f]{6}$').hasMatch(color)) {
         props.write('<color rgb="FF${color.toUpperCase()}"/>');
+      }
+      final fontName = style['fontName'];
+      if (fontName is String && fontName.trim().isNotEmpty) {
+        final safeName = fontName.trim().replaceAll('"', '');
+        props.write('<name val="$safeName"/>');
       }
       fonts.add('<font>$props$inner</font>');
       final attrs = _setAttr(fontsMatch.group(1) ?? '', 'count', '${fonts.length}');
@@ -681,6 +1040,37 @@ String _patchCellStyleOnly(
     }
   }
 
+  if (style.containsKey('border')) {
+    final bordersMatch = RegExp(
+      r'<borders\b([^>]*)>([\s\S]*?)</borders>',
+    ).firstMatch(result);
+    if (bordersMatch != null) {
+      final borders = RegExp(r'<border\b[^>]*>[\s\S]*?</border>|<border\b[^>]*/>')
+          .allMatches(bordersMatch.group(2) ?? '')
+          .map((m) => m.group(0)!)
+          .toList();
+      final on = style['border'] == true;
+      final border = on
+          ? '<border><left style="thin"><color indexed="64"/></left>'
+                '<right style="thin"><color indexed="64"/></right>'
+                '<top style="thin"><color indexed="64"/></top>'
+                '<bottom style="thin"><color indexed="64"/></bottom>'
+                '<diagonal/></border>'
+          : '<border><left/><right/><top/><bottom/><diagonal/></border>';
+      borders.add(border);
+      final attrsB = _setAttr(
+        bordersMatch.group(1) ?? '',
+        'count',
+        '${borders.length}',
+      );
+      result = result.replaceRange(
+        bordersMatch.start,
+        bordersMatch.end,
+        '<borders$attrsB>${borders.join()}</borders>',
+      );
+    }
+  }
+
   final xfsMatch = RegExp(
     r'<cellXfs\b([^>]*)>([\s\S]*?)</cellXfs>',
   ).firstMatch(result);
@@ -705,8 +1095,14 @@ String _patchCellStyleOnly(
   final fillsAfter = RegExp(
     r'<fills\b[^>]*>([\s\S]*?)</fills>',
   ).allMatches(result).expand((m) => RegExp(r'<fill\b').allMatches(m.group(1) ?? '')).length;
+  final bordersAfter = RegExp(
+    r'<borders\b[^>]*>([\s\S]*?)</borders>',
+  ).allMatches(result).expand((m) => RegExp(r'<border\b').allMatches(m.group(1) ?? '')).length;
   if (style.containsKey('bold') ||
       style.containsKey('italic') ||
+      style.containsKey('underline') ||
+      style.containsKey('fontSize') ||
+      style.containsKey('fontName') ||
       style.containsKey('color')) {
     if (fontsAfter > 0) {
       attrs = _setAttr(attrs, 'fontId', '${fontsAfter - 1}');
@@ -717,15 +1113,35 @@ String _patchCellStyleOnly(
     attrs = _setAttr(attrs, 'fillId', '${fillsAfter - 1}');
     attrs = _setAttr(attrs, 'applyFill', '1');
   }
-  if (style.containsKey('percent')) {
+  if (style.containsKey('border') && bordersAfter > 0) {
+    attrs = _setAttr(attrs, 'borderId', '${bordersAfter - 1}');
+    attrs = _setAttr(attrs, 'applyBorder', '1');
+  }
+  if (style.containsKey('numberFormat')) {
+    final format = style['numberFormat'] as String? ?? 'general';
+    final id = const {
+          'percent': '10',
+          'thousands': '3',
+          'decimal': '2',
+          'currency': '7',
+          'date': '14',
+        }[format] ??
+        '0';
+    attrs = _setAttr(attrs, 'numFmtId', id);
+    attrs = _setAttr(attrs, 'applyNumberFormat', '1');
+  } else if (style.containsKey('percent')) {
     attrs = _setAttr(attrs, 'numFmtId', style['percent'] == true ? '10' : '0');
     attrs = _setAttr(attrs, 'applyNumberFormat', '1');
   }
-  if (style.containsKey('align')) {
+  if (style.containsKey('align') || style.containsKey('wrap')) {
     final align = style['align'] as String? ?? '';
+    final wrap = style['wrap'] == true;
     inner = inner.replaceAll(RegExp(r'<alignment\b[^>]*/>'), '');
-    if (align.isNotEmpty) {
-      inner = '<alignment horizontal="$align"/>$inner';
+    final parts = StringBuffer();
+    if (align.isNotEmpty) parts.write(' horizontal="$align"');
+    if (wrap) parts.write(' wrapText="1"');
+    if (parts.isNotEmpty) {
+      inner = '<alignment$parts/>$inner';
       attrs = _setAttr(attrs, 'applyAlignment', '1');
     } else {
       attrs = _setAttr(attrs, 'applyAlignment', '0');
@@ -760,16 +1176,250 @@ String? _xfByIndex(String stylesXml, int? index) {
   return index < xfs.length ? xfs[index] : null;
 }
 
+/// مرتب‌سازی سطرهای یک برگه بر اساس یک ستون (صعودی یا نزولی).
+///
+/// سطر اول در صورت `hasHeader` سر جایش می‌ماند. اگر برگه فرمول، ادغام،
+/// فیلتر یا جدول داشته باشد دست نمی‌خورد.
+Map<String, dynamic> sortXlsxRows(Map<String, dynamic> args) {
+  final bytes = (args['bytes'] as List).cast<int>();
+  final sheetIndex = (args['sheet'] as int?) ?? 0;
+  final column = (args['column'] as int?) ?? 0;
+  final ascending = args['ascending'] != false;
+  final hasHeader = args['hasHeader'] != false;
+  final sheet = _openSheetFile(bytes, sheetIndex);
+  if (sheet == null) return {'ok': false, 'reason': 'sheet', 'bytes': bytes};
+  if (_complexSheet(sheet.xml)) {
+    return {'ok': false, 'reason': 'complex', 'bytes': bytes};
+  }
+  final xml = sheet.xml;
+  final dataMatch = RegExp(
+    r'(<sheetData\b[^>]*>)([\s\S]*?)(</sheetData>)',
+  ).firstMatch(xml);
+  if (dataMatch == null) return {'ok': true, 'bytes': bytes};
+  final shared = _sharedStringsOf(sheet.archive);
+  final rowPattern = RegExp(r'<row\b([^>]*?)(?:/>|>([\s\S]*?)</row>)');
+  final rows = <({int number, String xml, List<String> cells})>[];
+  for (final row in rowPattern.allMatches(dataMatch.group(2)!)) {
+    final attrs = row.group(1) ?? '';
+    final number = int.tryParse(
+      RegExp(r'\br="(\d+)"').firstMatch(attrs)?.group(1) ?? '',
+    );
+    if (number == null) continue;
+    rows.add((
+      number: number,
+      xml: row.group(0)!,
+      cells: _rowCellValues(row.group(2) ?? '', shared),
+    ));
+  }
+  if (rows.length <= 1) return {'ok': true, 'bytes': bytes};
+  rows.sort((a, b) => a.number.compareTo(b.number));
+  final header = hasHeader ? rows.first : null;
+  final data = hasHeader ? rows.sublist(1) : rows.toList();
+  String sortText(List<String> cells) =>
+      column < cells.length ? cells[column].trim() : '';
+  data.sort((a, b) {
+    final av = sortText(a.cells);
+    final bv = sortText(b.cells);
+    if (av.isEmpty && bv.isEmpty) return a.number.compareTo(b.number);
+    if (av.isEmpty) return 1;
+    if (bv.isEmpty) return -1;
+    final an = double.tryParse(av);
+    final bn = double.tryParse(bv);
+    final cmp = an != null && bn != null
+        ? an.compareTo(bn)
+        : av.toLowerCase().compareTo(bv.toLowerCase());
+    return ascending ? cmp : -cmp;
+  });
+  final ordered = <({int number, String xml, List<String> cells})>[
+    if (header != null) header,
+    ...data,
+  ];
+  final buffer = StringBuffer();
+  for (var i = 0; i < ordered.length; i++) {
+    final targetNumber = i + 1;
+    final rowXml = ordered[i].xml;
+    final tag = RegExp(r'<row\b([^>]*?)(/?)>').firstMatch(rowXml);
+    if (tag == null) {
+      buffer.write(rowXml);
+      continue;
+    }
+    final attrs = _setAttr(tag.group(1) ?? '', 'r', '$targetNumber');
+    if (tag.group(2) == '/') {
+      buffer.write('<row$attrs/>');
+      continue;
+    }
+    final rest = rowXml.substring(tag.end).replaceAllMapped(
+      RegExp(r'(<c\b[^>]*?\br="[A-Z]+)(\d+)(")'),
+      (m) => '${m.group(1)}$targetNumber${m.group(3)}',
+    );
+    buffer.write('<row$attrs>$rest');
+  }
+  final patched = xml.replaceRange(
+    dataMatch.start,
+    dataMatch.end,
+    '${dataMatch.group(1)}${buffer.toString()}${dataMatch.group(3)}',
+  );
+  return {
+    'ok': true,
+    'bytes': _zipReplace(sheet.archive, {sheet.target: patched}),
+  };
+}
+
+List<String> _sharedStringsOf(Archive archive) {
+  final files = archive.files
+      .where((f) => f.isFile && f.name == 'xl/sharedStrings.xml')
+      .toList();
+  if (files.isEmpty) return const [];
+  final xml = utf8.decode(files.first.content, allowMalformed: true);
+  return RegExp(r'<si\b[^>]*>([\s\S]*?)</si>').allMatches(xml).map((m) {
+    final buffer = StringBuffer();
+    for (final t
+        in RegExp(r'<t\b[^>]*>([\s\S]*?)</t>').allMatches(m.group(1) ?? '')) {
+      buffer.write(_unescapeXml(t.group(1) ?? ''));
+    }
+    return buffer.toString();
+  }).toList();
+}
+
+List<String> _rowCellValues(String inner, List<String> shared) {
+  final values = <String>[];
+  for (final cell
+      in RegExp(r'<c\b([^>]*?)(?:/>|>([\s\S]*?)</c>)').allMatches(inner)) {
+    final attrs = cell.group(1) ?? '';
+    final body = cell.group(2) ?? '';
+    final ref = RegExp(r'\br="([A-Z]+)\d+"').firstMatch(attrs)?.group(1);
+    var col = ref == null ? values.length : _columnIndex(ref.toUpperCase());
+    if (col < 0) col = values.length;
+    while (values.length < col) {
+      values.add('');
+    }
+    final type = RegExp(r'\bt="([^"]*)"').firstMatch(attrs)?.group(1) ?? '';
+    String text;
+    if (type == 'inlineStr') {
+      final buffer = StringBuffer();
+      for (final t
+          in RegExp(r'<t\b[^>]*>([\s\S]*?)</t>').allMatches(body)) {
+        buffer.write(t.group(1) ?? '');
+      }
+      text = _unescapeXml(buffer.toString());
+    } else {
+      final raw = RegExp(r'<v>([^<]*)</v>').firstMatch(body)?.group(1) ?? '';
+      if (type == 's') {
+        final index = int.tryParse(raw);
+        text = index != null && index >= 0 && index < shared.length
+            ? shared[index]
+            : '';
+      } else {
+        text = _unescapeXml(raw);
+      }
+    }
+    values.add(text);
+  }
+  return values;
+}
+
+/// گذاشتن پیوند روی یک خانه (Hyperlink) با رابطهٔ خارجی در فایل.
+Map<String, dynamic> setXlsxHyperlink(Map<String, dynamic> args) {
+  final bytes = (args['bytes'] as List).cast<int>();
+  final sheetIndex = (args['sheet'] as int?) ?? 0;
+  final rowNumber = ((args['row'] as int?) ?? 0) + 1;
+  final columnIndex = (args['column'] as int?) ?? 0;
+  final url = ((args['url'] as String?) ?? '').trim();
+  if (url.isEmpty) return {'ok': false, 'reason': 'url', 'bytes': bytes};
+  final sheet = _openSheetFile(bytes, sheetIndex);
+  if (sheet == null) return {'ok': false, 'reason': 'sheet', 'bytes': bytes};
+  final ref = '${_columnName(columnIndex)}$rowNumber';
+  var xml = sheet.xml;
+  final baseName = sheet.target.split('/').last;
+  final relsTarget = 'xl/worksheets/_rels/$baseName.rels';
+  String relsXml;
+  final relsFile = sheet.archive.files
+      .where((f) => f.isFile && f.name == relsTarget)
+      .toList();
+  if (relsFile.isNotEmpty) {
+    relsXml = utf8.decode(relsFile.first.content, allowMalformed: true);
+  } else {
+    relsXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>';
+  }
+  var maxId = 0;
+  for (final m in RegExp(r'Id="rId(\d+)"').allMatches(relsXml)) {
+    final n = int.tryParse(m.group(1)!) ?? 0;
+    if (n > maxId) maxId = n;
+  }
+  final rId = 'rId${maxId + 1}';
+  final escapedUrl = _escapeXml(url).replaceAll('"', '&quot;');
+  final rel =
+      '<Relationship Id="$rId" '
+      'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" '
+      'Target="$escapedUrl" TargetMode="External"/>';
+  if (relsXml.contains('</Relationships>')) {
+    relsXml = relsXml.replaceFirst('</Relationships>', '$rel</Relationships>');
+  } else {
+    relsXml = relsXml.replaceFirstMapped(
+      RegExp(r'<Relationships\b([^>]*)/>'),
+      (m) => '<Relationships${m.group(1)}>$rel</Relationships>',
+    );
+  }
+  final link = '<hyperlink ref="$ref" r:id="$rId"/>';
+  xml = xml.replaceAll(
+    RegExp('<hyperlink\\b[^>]*\\bref="$ref"[^>]*/>'),
+    '',
+  );
+  final linksMatch = RegExp(
+    r'<hyperlinks\b[^>]*>([\s\S]*?)</hyperlinks>',
+  ).firstMatch(xml);
+  if (linksMatch != null) {
+    final inner = '${linksMatch.group(1) ?? ''}$link';
+    xml = xml.replaceRange(
+      linksMatch.start,
+      linksMatch.end,
+      '<hyperlinks>$inner</hyperlinks>',
+    );
+  } else {
+    const afterTags = [
+      'printOptions',
+      'pageMargins',
+      'pageSetup',
+      'headerFooter',
+      'drawing',
+      'legacyDrawing',
+      'tableParts',
+      'extLst',
+    ];
+    var insertAt = xml.lastIndexOf('</worksheet>');
+    for (final tag in afterTags) {
+      final idx = xml.indexOf('<$tag');
+      if (idx != -1 && (insertAt == -1 || idx < insertAt)) insertAt = idx;
+    }
+    if (insertAt == -1) return {'ok': false, 'reason': 'sheet', 'bytes': bytes};
+    xml = xml.replaceRange(insertAt, insertAt, '<hyperlinks>$link</hyperlinks>');
+  }
+  return {
+    'ok': true,
+    'bytes': _zipReplace(sheet.archive, {
+      sheet.target: xml,
+      relsTarget: relsXml,
+    }),
+  };
+}
+
 /// خواندن قالب فعلی یک خانه: بولد، ایتالیک، رنگ، زمینه، تراز و درصد.
 Map<String, dynamic> readXlsxCellStyle(Map<String, dynamic> args) {
   final bytes = (args['bytes'] as List).cast<int>();
   final result = <String, dynamic>{
     'bold': false,
     'italic': false,
+    'underline': false,
     'color': null,
     'fill': null,
     'align': null,
     'percent': false,
+    'fontSize': null,
+    'fontFamily': null,
+    'border': false,
+    'wrap': false,
+    'numberFormat': 'general',
   };
   final sheetIndex = (args['sheet'] as int?) ?? 0;
   final rowNumber = ((args['row'] as int?) ?? 0) + 1;
@@ -789,9 +1439,13 @@ Map<String, dynamic> readXlsxCellStyle(Map<String, dynamic> args) {
   final fontId = int.tryParse(_attr(attrs, 'fontId')) ?? 0;
   final fillId = int.tryParse(_attr(attrs, 'fillId')) ?? 0;
   final numFmt = int.tryParse(_attr(attrs, 'numFmtId')) ?? 0;
+  final borderId = int.tryParse(_attr(attrs, 'borderId')) ?? 0;
   final align = RegExp(
     r'<alignment\b[^>]*\bhorizontal="([^"]*)"',
   ).firstMatch(xf)?.group(1);
+  result['wrap'] = RegExp(
+    r'<alignment\b[^>]*\bwrapText="(1|true)"',
+  ).hasMatch(xf);
 
   final fonts = RegExp(r'<font\b[^>]*>[\s\S]*?</font>|<font\b[^>]*/>')
       .allMatches(
@@ -809,10 +1463,30 @@ Map<String, dynamic> readXlsxCellStyle(Map<String, dynamic> args) {
 
     result['bold'] = flag('b');
     result['italic'] = flag('i');
+    result['underline'] = flag('u');
     final color = RegExp(
       r'<color\b[^>]*\brgb="([0-9A-Fa-f]{8})"',
     ).firstMatch(font)?.group(1);
     if (color != null) result['color'] = color.substring(2).toUpperCase();
+    final size = double.tryParse(
+      RegExp(r'<sz\b[^>]*\bval="([^"]*)"').firstMatch(font)?.group(1) ?? '',
+    );
+    if (size != null) result['fontSize'] = size;
+    final name = RegExp(
+      r'<name\b[^>]*\bval="([^"]*)"',
+    ).firstMatch(font)?.group(1);
+    if (name != null && name.isNotEmpty) result['fontFamily'] = name;
+  }
+  final borders = RegExp(r'<border\b[^>]*>[\s\S]*?</border>|<border\b[^>]*/>')
+      .allMatches(
+        RegExp(r'<borders\b[^>]*>([\s\S]*?)</borders>').firstMatch(styles)?.group(1) ?? '',
+      )
+      .map((m) => m.group(0)!)
+      .toList();
+  if (borderId >= 0 &&
+      borderId < borders.length &&
+      RegExp(r'<(left|right|top|bottom)\b[^>]*\bstyle="(?!none)').hasMatch(borders[borderId])) {
+    result['border'] = true;
   }
   final fills = RegExp(r'<fill\b[^>]*>[\s\S]*?</fill>')
       .allMatches(
@@ -829,6 +1503,17 @@ Map<String, dynamic> readXlsxCellStyle(Map<String, dynamic> args) {
     if (color != null) result['fill'] = color.substring(2).toUpperCase();
   }
   result['percent'] = numFmt == 9 || numFmt == 10;
+  if (numFmt == 9 || numFmt == 10) {
+    result['numberFormat'] = 'percent';
+  } else if (numFmt == 3 || numFmt == 4) {
+    result['numberFormat'] = 'thousands';
+  } else if (numFmt == 2) {
+    result['numberFormat'] = 'decimal';
+  } else if (numFmt == 7) {
+    result['numberFormat'] = 'currency';
+  } else if (numFmt == 14) {
+    result['numberFormat'] = 'date';
+  }
   if (align == 'center' || align == 'left' || align == 'right') {
     result['align'] = align;
   }
@@ -1187,11 +1872,430 @@ Map<String, dynamic> addXlsxSheet(Map<String, dynamic> args) {
   };
 }
 
+/// تنظیم چاپ برگه: جهت، اندازهٔ کاغذ، حاشیه، چاپ خطوط جدول و سرستون‌ها.
+Map<String, dynamic> setXlsxPageSetup(Map<String, dynamic> args) {
+  final bytes = (args['bytes'] as List).cast<int>();
+  final sheetIndex = (args['sheet'] as int?) ?? 0;
+  final sheet = _openSheetFile(bytes, sheetIndex);
+  if (sheet == null) return {'ok': false, 'reason': 'sheet', 'bytes': bytes};
+  final orientation = (args['orientation'] as String?) ?? 'portrait';
+  final paperSize = (args['paperSize'] as int?) ?? 9;
+  final margins = (args['margins'] as String?) ?? 'normal';
+  final gridLines = args['printGridlines'] == true;
+  final headings = args['printHeadings'] == true;
+  const marginValues = {
+    'normal': ['0.7', '0.75', '0.3'],
+    'narrow': ['0.25', '0.75', '0.3'],
+    'wide': ['1', '1', '0.5'],
+  };
+  final m = marginValues[margins] ?? marginValues['normal']!;
+  var xml = sheet.xml;
+  xml = _upsertSheetTag(
+    xml,
+    'printOptions',
+    '<printOptions gridLines="${gridLines ? '1' : '0'}" '
+        'headings="${headings ? '1' : '0'}"/>',
+    const [
+      'pageMargins',
+      'pageSetup',
+      'headerFooter',
+      'rowBreaks',
+      'colBreaks',
+      'drawing',
+      'legacyDrawing',
+      'tableParts',
+      'extLst',
+    ],
+    mergeExisting: (attrs) {
+      var next = _setAttr(attrs, 'gridLines', gridLines ? '1' : '0');
+      next = _setAttr(next, 'headings', headings ? '1' : '0');
+      return next;
+    },
+  );
+  xml = _upsertSheetTag(
+    xml,
+    'pageMargins',
+    '<pageMargins left="${m[0]}" right="${m[0]}" top="${m[1]}" '
+        'bottom="${m[1]}" header="${m[2]}" footer="${m[2]}"/>',
+    const [
+      'pageSetup',
+      'headerFooter',
+      'rowBreaks',
+      'colBreaks',
+      'drawing',
+      'legacyDrawing',
+      'tableParts',
+      'extLst',
+    ],
+  );
+  xml = _upsertSheetTag(
+    xml,
+    'pageSetup',
+    '<pageSetup orientation="$orientation" paperSize="$paperSize"/>',
+    const [
+      'headerFooter',
+      'rowBreaks',
+      'colBreaks',
+      'drawing',
+      'legacyDrawing',
+      'tableParts',
+      'extLst',
+    ],
+    mergeExisting: (attrs) {
+      var next = _setAttr(attrs, 'orientation', orientation);
+      next = _setAttr(next, 'paperSize', '$paperSize');
+      return next;
+    },
+  );
+  return {
+    'ok': true,
+    'bytes': _zipReplace(sheet.archive, {sheet.target: xml}),
+  };
+}
+
+String _upsertSheetTag(
+  String xml,
+  String name,
+  String fresh,
+  List<String> beforeTags, {
+  String Function(String attrs)? mergeExisting,
+}) {
+  final existing = RegExp(
+    '<$name\\b([^>]*?)(?:/>|>[\\s\\S]*?</$name>)',
+  ).firstMatch(xml);
+  if (existing != null) {
+    final replacement = mergeExisting == null
+        ? fresh
+        : '<$name${mergeExisting(existing.group(1) ?? '')}/>';
+    return xml.replaceRange(existing.start, existing.end, replacement);
+  }
+  var insertAt = xml.lastIndexOf('</worksheet>');
+  for (final tag in beforeTags) {
+    final idx = xml.indexOf('<$tag');
+    if (idx != -1 && (insertAt == -1 || idx < insertAt)) insertAt = idx;
+  }
+  if (insertAt == -1) return xml;
+  return xml.replaceRange(insertAt, insertAt, fresh);
+}
+
+/// تعیین محدودهٔ چاپ برگه با Defined Name در فایل کاری.
+Map<String, dynamic> setXlsxPrintArea(Map<String, dynamic> args) {
+  final bytes = (args['bytes'] as List).cast<int>();
+  final sheetIndex = (args['sheet'] as int?) ?? 0;
+  const sheetName = '';
+  final range = ((args['range'] as String?) ?? '').trim().toUpperCase();
+  final match = RegExp(
+    r'^([A-Z]+[0-9]+)(?::([A-Z]+[0-9]+))?$',
+  ).firstMatch(range);
+  if (match == null) {
+    return {'ok': false, 'reason': 'range', 'bytes': bytes};
+  }
+  final archive = ZipDecoder().decodeBytes(bytes);
+  final wbFiles = archive.files
+      .where((f) => f.isFile && f.name == 'xl/workbook.xml')
+      .toList();
+  if (wbFiles.isEmpty) return {'ok': false, 'reason': 'format', 'bytes': bytes};
+  var xml = utf8.decode(wbFiles.first.content, allowMalformed: true);
+  var name = sheetName;
+  if (name.isEmpty) {
+    final sheetTags = RegExp(r'<sheet\b[^>]*>').allMatches(xml).toList();
+    if (sheetIndex >= 0 && sheetIndex < sheetTags.length) {
+      final tag = sheetTags[sheetIndex].group(0)!;
+      name = _unescapeXml(
+        RegExp(r'\bname="([^"]*)"').firstMatch(tag)?.group(1) ?? '',
+      );
+    }
+  }
+  if (name.isEmpty) return {'ok': false, 'reason': 'sheet', 'bytes': bytes};
+  String absolute(String ref) {
+    final m = RegExp(r'^([A-Z]+)([0-9]+)$').firstMatch(ref)!;
+    return '\$${m.group(1)}\$${m.group(2)}';
+  }
+
+  final end = match.group(2) ?? match.group(1)!;
+  final rawArea =
+      "'${name.replaceAll("'", "''")}'!${absolute(match.group(1)!)}:${absolute(end)}";
+  final definedName =
+      '<definedName name="_xlnm.Print_Area" localSheetId="$sheetIndex">'
+      '${_escapeXml(rawArea)}</definedName>';
+  final namesMatch = RegExp(
+    r'<definedNames>([\s\S]*?)</definedNames>',
+  ).firstMatch(xml);
+  if (namesMatch != null) {
+    final inner = namesMatch.group(1) ?? '';
+    String? newInner;
+    for (final m in RegExp(
+      r'<definedName\b[^>]*>[\s\S]*?</definedName>',
+    ).allMatches(inner)) {
+      final tag = m.group(0)!;
+      if (tag.contains('name="_xlnm.Print_Area"') &&
+          tag.contains('localSheetId="$sheetIndex"')) {
+        newInner = inner.replaceRange(m.start, m.end, definedName);
+        break;
+      }
+    }
+    newInner ??= '$inner$definedName';
+    xml = xml.replaceRange(
+      namesMatch.start,
+      namesMatch.end,
+      '<definedNames>$newInner</definedNames>',
+    );
+  } else {
+    final names = '<definedNames>$definedName</definedNames>';
+    final calc = xml.indexOf('<calcPr');
+    final at = calc != -1 ? calc : xml.lastIndexOf('</workbook>');
+    if (at == -1) return {'ok': false, 'reason': 'format', 'bytes': bytes};
+    xml = xml.replaceRange(at, at, names);
+  }
+  return {
+    'ok': true,
+    'bytes': _zipReplace(archive, {'xl/workbook.xml': xml}),
+  };
+}
+
+/// نام برگه را از فایل کاری می‌خواند (با ایندکس صفرپایه).
+String _workbookSheetName(String workbookXml, int sheetIndex) {
+  final sheetTags = RegExp(r'<sheet\b[^>]*>').allMatches(workbookXml).toList();
+  if (sheetIndex < 0 || sheetIndex >= sheetTags.length) return '';
+  final tag = sheetTags[sheetIndex].group(0)!;
+  return _unescapeXml(
+    RegExp(r'\bname="([^"]*)"').firstMatch(tag)?.group(1) ?? '',
+  );
+}
+
+/// نام‌های محدودهٔ همین برگه (نام‌های سراسری و محلی) از `xl/workbook.xml`.
+Map<String, String> _namesForSheet(Archive archive, int sheetIndex) {
+  final wbFiles = archive.files
+      .where((f) => f.isFile && f.name == 'xl/workbook.xml')
+      .toList();
+  if (wbFiles.isEmpty) return const {};
+  final xml = utf8.decode(wbFiles.first.content, allowMalformed: true);
+  final sheetName = _workbookSheetName(xml, sheetIndex);
+  final names = <String, String>{};
+  for (final m in RegExp(
+    r'<definedName\b([^>]*)>([\s\S]*?)</definedName>',
+  ).allMatches(xml)) {
+    final attrs = m.group(1) ?? '';
+    final name = _unescapeXml(_attr(attrs, 'name'));
+    if (name.isEmpty || name.toLowerCase().startsWith('_xlnm.')) continue;
+    final local = _attr(attrs, 'localSheetId');
+    if (local.isNotEmpty && local != '$sheetIndex') continue;
+    var ref = _unescapeXml(m.group(2) ?? '').trim();
+    final bang = ref.lastIndexOf('!');
+    if (bang != -1) {
+      var prefix = ref.substring(0, bang);
+      if (prefix.startsWith("'") &&
+          prefix.endsWith("'") &&
+          prefix.length >= 2) {
+        prefix = prefix
+            .substring(1, prefix.length - 1)
+            .replaceAll("''", "'");
+      }
+      if (prefix != sheetName) continue;
+      ref = ref.substring(bang + 1);
+    }
+    if (RegExp(r'^[$A-Za-z0-9:]+$').hasMatch(ref)) names[name] = ref;
+  }
+  return names;
+}
+
+bool _validDefinedName(String name) {
+  if (!RegExp(
+    r'^[A-Za-z_\u0600-\u06FF][A-Za-z0-9_.\u0600-\u06FF]*$',
+  ).hasMatch(name)) {
+    return false;
+  }
+  // شبیه ارجاع خانه نباشد (مثل A1 یا R1C1).
+  if (RegExp(r'^[A-Za-z]{1,3}[0-9]+$').hasMatch(name)) return false;
+  return true;
+}
+
+String? _absoluteRange(String range) {
+  final match = RegExp(
+    r'^([A-Z]+[0-9]+)(?::([A-Z]+[0-9]+))?$',
+  ).firstMatch(range.trim().toUpperCase());
+  if (match == null) return null;
+  String absolute(String ref) {
+    final m = RegExp(r'^([A-Z]+)([0-9]+)$').firstMatch(ref)!;
+    return '\$${m.group(1)}\$${m.group(2)}';
+  }
+
+  final end = match.group(2) ?? match.group(1)!;
+  return '${absolute(match.group(1)!)}:${absolute(end)}';
+}
+
+/// تعریف یک نام برای محدوده (مثل `Sales` برای `A1:B10`) در فایل.
+Map<String, dynamic> setXlsxDefinedName(Map<String, dynamic> args) {
+  final bytes = (args['bytes'] as List).cast<int>();
+  final sheetIndex = (args['sheet'] as int?) ?? 0;
+  final name = ((args['name'] as String?) ?? '').trim();
+  final range = ((args['range'] as String?) ?? '').trim().toUpperCase();
+  if (!_validDefinedName(name)) {
+    return {'ok': false, 'reason': 'name', 'bytes': bytes};
+  }
+  final absoluteRange = _absoluteRange(range);
+  if (absoluteRange == null) {
+    return {'ok': false, 'reason': 'range', 'bytes': bytes};
+  }
+  final archive = ZipDecoder().decodeBytes(bytes);
+  final wbFiles = archive.files
+      .where((f) => f.isFile && f.name == 'xl/workbook.xml')
+      .toList();
+  if (wbFiles.isEmpty) return {'ok': false, 'reason': 'format', 'bytes': bytes};
+  var xml = utf8.decode(wbFiles.first.content, allowMalformed: true);
+  final sheetName = _workbookSheetName(xml, sheetIndex);
+  if (sheetName.isEmpty) return {'ok': false, 'reason': 'sheet', 'bytes': bytes};
+  final rawArea =
+      "'${sheetName.replaceAll("'", "''")}'!$absoluteRange";
+  final defined =
+      '<definedName name="$name" localSheetId="$sheetIndex">'
+      '${_escapeXml(rawArea)}</definedName>';
+  final namesMatch = RegExp(
+    r'<definedNames>([\s\S]*?)</definedNames>',
+  ).firstMatch(xml);
+  if (namesMatch != null) {
+    final inner = namesMatch.group(1) ?? '';
+    String? newInner;
+    for (final m in RegExp(
+      r'<definedName\b[^>]*>[\s\S]*?</definedName>',
+    ).allMatches(inner)) {
+      final tag = m.group(0)!;
+      if (tag.contains('name="$name"') &&
+          tag.contains('localSheetId="$sheetIndex"')) {
+        newInner = inner.replaceRange(m.start, m.end, defined);
+        break;
+      }
+    }
+    newInner ??= '$inner$defined';
+    xml = xml.replaceRange(
+      namesMatch.start,
+      namesMatch.end,
+      '<definedNames>$newInner</definedNames>',
+    );
+  } else {
+    final names = '<definedNames>$defined</definedNames>';
+    final calc = xml.indexOf('<calcPr');
+    final at = calc != -1 ? calc : xml.lastIndexOf('</workbook>');
+    if (at == -1) return {'ok': false, 'reason': 'format', 'bytes': bytes};
+    xml = xml.replaceRange(at, at, names);
+  }
+  return {
+    'ok': true,
+    'bytes': _zipReplace(archive, {'xl/workbook.xml': xml}),
+  };
+}
+
+/// حذف یک نام تعریف‌شده از فایل.
+Map<String, dynamic> deleteXlsxDefinedName(Map<String, dynamic> args) {
+  final bytes = (args['bytes'] as List).cast<int>();
+  final sheetIndex = (args['sheet'] as int?) ?? 0;
+  final name = ((args['name'] as String?) ?? '').trim();
+  final archive = ZipDecoder().decodeBytes(bytes);
+  final wbFiles = archive.files
+      .where((f) => f.isFile && f.name == 'xl/workbook.xml')
+      .toList();
+  if (wbFiles.isEmpty) return {'ok': false, 'reason': 'format', 'bytes': bytes};
+  var xml = utf8.decode(wbFiles.first.content, allowMalformed: true);
+  final namesMatch = RegExp(
+    r'<definedNames>([\s\S]*?)</definedNames>',
+  ).firstMatch(xml);
+  if (namesMatch == null) return {'ok': true, 'bytes': bytes};
+  var inner = namesMatch.group(1) ?? '';
+  for (final m in RegExp(
+    r'<definedName\b[^>]*>[\s\S]*?</definedName>',
+  ).allMatches(namesMatch.group(1) ?? '').toList().reversed) {
+    final tag = m.group(0)!;
+    if (tag.contains('name="$name"') &&
+        tag.contains('localSheetId="$sheetIndex"')) {
+      inner = inner.replaceRange(m.start, m.end, '');
+    }
+  }
+  xml = xml.replaceRange(
+    namesMatch.start,
+    namesMatch.end,
+    inner.trim().isEmpty ? '' : '<definedNames>$inner</definedNames>',
+  );
+  return {
+    'ok': true,
+    'bytes': _zipReplace(archive, {'xl/workbook.xml': xml}),
+  };
+}
+
+/// فهرست نام‌های تعریف‌شدهٔ کاربر (بدون نام‌های داخلی اکسل).
+Map<String, dynamic> listXlsxDefinedNames(Map<String, dynamic> args) {
+  final bytes = (args['bytes'] as List).cast<int>();
+  final archive = ZipDecoder().decodeBytes(bytes);
+  final wbFiles = archive.files
+      .where((f) => f.isFile && f.name == 'xl/workbook.xml')
+      .toList();
+  if (wbFiles.isEmpty) return {'ok': true, 'names': const []};
+  final xml = utf8.decode(wbFiles.first.content, allowMalformed: true);
+  final names = <Map<String, dynamic>>[];
+  for (final m in RegExp(
+    r'<definedName\b([^>]*)>([\s\S]*?)</definedName>',
+  ).allMatches(xml)) {
+    final attrs = m.group(1) ?? '';
+    final name = _unescapeXml(_attr(attrs, 'name'));
+    if (name.isEmpty || name.toLowerCase().startsWith('_xlnm.')) continue;
+    final local = int.tryParse(_attr(attrs, 'localSheetId')) ?? -1;
+    names.add({
+      'name': name,
+      'range': _unescapeXml(m.group(2) ?? '').trim(),
+      'sheet': local,
+    });
+  }
+  return {'ok': true, 'names': names};
+}
+
+/// همهٔ فرمول‌های پشتیبانی‌شدهٔ برگه را دوباره حساب می‌کند.
+Map<String, dynamic> recalculateXlsxSheet(Map<String, dynamic> args) {
+  final bytes = (args['bytes'] as List).cast<int>();
+  final sheetIndex = (args['sheet'] as int?) ?? 0;
+  final sheet = _openSheetFile(bytes, sheetIndex);
+  if (sheet == null) return {'ok': false, 'reason': 'sheet', 'bytes': bytes};
+  final names = _namesForSheet(sheet.archive, sheetIndex);
+  final xml = sheet.xml;
+  var count = 0;
+  final updated = xml.replaceAllMapped(
+    RegExp(r'<c\b([^>]*)>([\s\S]*?)</c>'),
+    (cell) {
+      final attrs = cell.group(1) ?? '';
+      final inner = cell.group(2) ?? '';
+      final fMatch = RegExp(
+        r'<f\b[^>]*>([\s\S]*?)</f>',
+      ).firstMatch(inner);
+      if (fMatch == null) return cell.group(0)!;
+      final formula = _unescapeXml(fMatch.group(1) ?? '').trim();
+      if (formula.isEmpty) return cell.group(0)!;
+      final cached = _evaluateFormula(formula, xml, names);
+      if (cached == null) return cell.group(0)!;
+      var newAttrs = _removeAttr(attrs, 't');
+      if (double.tryParse(cached) == null) {
+        newAttrs = _setAttr(newAttrs, 't', 'str');
+      }
+      final before = inner.substring(0, fMatch.start);
+      final after = inner
+          .substring(fMatch.end)
+          .replaceFirst(RegExp(r'<v>[\s\S]*?</v>'), '');
+      count++;
+      return '<c$newAttrs>$before${fMatch.group(0)}'
+          '<v>${_escapeXml(cached)}</v>$after</c>';
+    },
+  );
+  if (count == 0) return {'ok': true, 'count': 0, 'bytes': bytes};
+  return {
+    'ok': true,
+    'count': count,
+    'bytes': _zipReplace(sheet.archive, {sheet.target: updated}),
+  };
+}
+
 /// ثابت کردن سرستون (`freezeTop`) و راست‌چین کردن برگه (`rtl`).
 Map<String, dynamic> setXlsxSheetView(Map<String, dynamic> args) {
   final bytes = (args['bytes'] as List).cast<int>();
   final sheetIndex = (args['sheet'] as int?) ?? 0;
   final freeze = args['freezeTop'] as bool?;
+  final freezeColumn = args['freezeColumn'] as bool?;
   final rtl = args['rtl'] as bool?;
   final sheet = _openSheetFile(bytes, sheetIndex);
   if (sheet == null) return {'ok': false, 'reason': 'sheet', 'bytes': bytes};
@@ -1211,12 +2315,14 @@ Map<String, dynamic> setXlsxSheetView(Map<String, dynamic> args) {
         attrs = _removeAttr(attrs, 'rightToLeft');
         if (rtl) attrs = _setAttr(attrs, 'rightToLeft', '1');
       }
-      if (freeze != null) {
+      if (freeze != null || freezeColumn != null) {
+        final oldPane =
+            RegExp(r'<pane\b[^>]*/>').firstMatch(svInner)?.group(0) ?? '';
+        final rowsFrozen = freeze ?? oldPane.contains('ySplit=');
+        final columnsFrozen = freezeColumn ?? oldPane.contains('xSplit=');
         svInner = svInner.replaceAll(RegExp(r'<pane\b[^>]*/>'), '');
-        if (freeze) {
-          svInner = '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" '
-              'state="frozen"/>$svInner';
-        }
+        final pane = _freezePane(rowsFrozen, columnsFrozen);
+        if (pane.isNotEmpty) svInner = '$pane$svInner';
       }
       final newView = inner.replaceRange(
         sv.start,
@@ -1233,10 +2339,12 @@ Map<String, dynamic> setXlsxSheetView(Map<String, dynamic> args) {
         'bytes': _zipReplace(sheet.archive, {sheet.target: xml}),
       };
     }
-    final newViews = '<sheetViews>${_newSheetView(rtl, freeze)}</sheetViews>';
+    final newViews =
+        '<sheetViews>${_newSheetView(rtl, freeze, freezeColumn)}</sheetViews>';
     xml = xml.replaceRange(viewsMatch.start, viewsMatch.end, newViews);
   } else {
-    final newViews = '<sheetViews>${_newSheetView(rtl, freeze)}</sheetViews>';
+    final newViews =
+        '<sheetViews>${_newSheetView(rtl, freeze, freezeColumn)}</sheetViews>';
     final at = xml.indexOf(RegExp(r'<sheetData\b'));
     if (at == -1) return {'ok': false, 'reason': 'format', 'bytes': bytes};
     xml = xml.replaceRange(at, at, newViews);
@@ -1247,12 +2355,27 @@ Map<String, dynamic> setXlsxSheetView(Map<String, dynamic> args) {
   };
 }
 
-String _newSheetView(bool? rtl, bool? freeze) {
+String _newSheetView(bool? rtl, bool? freeze, bool? freezeColumn) {
   final attrs = rtl == true ? ' rightToLeft="1"' : '';
-  final pane = freeze == true
-      ? '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
-      : '';
+  final pane = _freezePane(freeze == true, freezeColumn == true);
   return '<sheetView workbookViewId="0"$attrs>$pane</sheetView>';
+}
+
+/// تگ `pane` برای ثابت‌کردن ردیف اول، ستون اول یا هر دو.
+String _freezePane(bool rows, bool columns) {
+  if (rows && columns) {
+    return '<pane xSplit="1" ySplit="1" topLeftCell="B2" '
+        'activePane="bottomRight" state="frozen"/>';
+  }
+  if (columns) {
+    return '<pane xSplit="1" topLeftCell="B1" '
+        'activePane="topRight" state="frozen"/>';
+  }
+  if (rows) {
+    return '<pane ySplit="1" topLeftCell="A2" '
+        'activePane="bottomLeft" state="frozen"/>';
+  }
+  return '';
 }
 
 /// ادغام خانه‌های یک محدوده (مثل `A1:B2`).
@@ -1360,6 +2483,115 @@ Map<String, dynamic> replaceXlsxText(Map<String, dynamic> args) {
     'ok': true,
     'count': count,
     'bytes': _zipReplace(archive, texts),
+  };
+}
+
+/// تگ‌هایی که در ترتیب استاندارد XLSX بعد از `sheetProtection` می‌آیند.
+const List<String> _afterSheetProtection = [
+  'sheetCalcPr',
+  'protectedRanges',
+  'scenarios',
+  'autoFilter',
+  'sortState',
+  'dataConsolidate',
+  'customSheetViews',
+  'mergeCells',
+  'phoneticPr',
+  'conditionalFormatting',
+  'dataValidations',
+  'hyperlinks',
+  'printOptions',
+  'pageMargins',
+  'pageSetup',
+  'headerFooter',
+  'rowBreaks',
+  'colBreaks',
+  'customProperties',
+  'cellWatches',
+  'ignoredErrors',
+  'smartTags',
+  'drawing',
+  'legacyDrawing',
+  'tableParts',
+  'extLst',
+];
+
+/// تگ‌هایی که در ترتیب استاندارد XLSX بعد از `workbookProtection` می‌آیند.
+const List<String> _afterWorkbookProtection = [
+  'bookViews',
+  'sheets',
+  'functionGroups',
+  'externalReferences',
+  'definedNames',
+  'calcPr',
+  'oleSize',
+  'customWorkbookViews',
+  'pivotCaches',
+  'smartTagPr',
+  'smartTagTypes',
+  'webPublishing',
+  'fileRecoveryPr',
+  'webPublishObjects',
+  'extLst',
+];
+
+/// قفل برگه (`protect: true`) یا باز کردن قفل آن.
+Map<String, dynamic> setXlsxSheetProtection(Map<String, dynamic> args) {
+  final bytes = (args['bytes'] as List).cast<int>();
+  final sheetIndex = (args['sheet'] as int?) ?? 0;
+  final protect = args['protect'] != false;
+  final sheet = _openSheetFile(bytes, sheetIndex);
+  if (sheet == null) return {'ok': false, 'reason': 'sheet', 'bytes': bytes};
+  var xml = sheet.xml;
+  if (protect) {
+    xml = _upsertSheetTag(
+      xml,
+      'sheetProtection',
+      '<sheetProtection sheet="1" objects="1" scenarios="1"/>',
+      _afterSheetProtection,
+    );
+  } else {
+    xml = xml.replaceFirst(
+      RegExp(
+        r'<sheetProtection\b[^>]*/>|<sheetProtection\b[^>]*>[\s\S]*?</sheetProtection>',
+      ),
+      '',
+    );
+  }
+  return {
+    'ok': true,
+    'bytes': _zipReplace(sheet.archive, {sheet.target: xml}),
+  };
+}
+
+/// قفل ساختار فایل کاری (جابه‌جایی و تغییر نام برگه‌ها) یا باز کردن آن.
+Map<String, dynamic> setXlsxWorkbookProtection(Map<String, dynamic> args) {
+  final bytes = (args['bytes'] as List).cast<int>();
+  final protect = args['protect'] != false;
+  final archive = ZipDecoder().decodeBytes(bytes);
+  final wbFiles = archive.files
+      .where((f) => f.isFile && f.name == 'xl/workbook.xml')
+      .toList();
+  if (wbFiles.isEmpty) return {'ok': false, 'reason': 'format', 'bytes': bytes};
+  var xml = utf8.decode(wbFiles.first.content, allowMalformed: true);
+  if (protect) {
+    xml = _upsertSheetTag(
+      xml,
+      'workbookProtection',
+      '<workbookProtection lockStructure="1"/>',
+      _afterWorkbookProtection,
+    );
+  } else {
+    xml = xml.replaceFirst(
+      RegExp(
+        r'<workbookProtection\b[^>]*/>|<workbookProtection\b[^>]*>[\s\S]*?</workbookProtection>',
+      ),
+      '',
+    );
+  }
+  return {
+    'ok': true,
+    'bytes': _zipReplace(archive, {'xl/workbook.xml': xml}),
   };
 }
 
