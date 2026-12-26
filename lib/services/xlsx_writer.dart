@@ -2603,3 +2603,143 @@ String _unescapeXml(String input) {
       .replaceAll('&apos;', "'")
       .replaceAll('&amp;', '&');
 }
+
+/// حذف ردیف‌های کاملاً تکراری یک برگه (Remove Duplicates در اکسل).
+///
+/// اولین ردیف هر مقدار می‌ماند و ردیف‌های تکراری بعدی پاک می‌شوند؛ ردیف‌های
+/// باقی‌مانده مثل Sort از یک دوباره شماره‌گذاری می‌شوند.
+Map<String, dynamic> removeXlsxDuplicateRows(Map<String, dynamic> args) {
+  final bytes = (args['bytes'] as List).cast<int>();
+  final sheetIndex = (args['sheet'] as int?) ?? 0;
+  final hasHeader = args['hasHeader'] != false;
+  final sheet = _openSheetFile(bytes, sheetIndex);
+  if (sheet == null) return {'ok': false, 'reason': 'sheet', 'bytes': bytes};
+  if (_complexSheet(sheet.xml)) {
+    return {'ok': false, 'reason': 'complex', 'bytes': bytes};
+  }
+  final xml = sheet.xml;
+  final dataMatch = RegExp(
+    r'(<sheetData\b[^>]*>)([\s\S]*?)(</sheetData>)',
+  ).firstMatch(xml);
+  if (dataMatch == null) return {'ok': true, 'removed': 0, 'bytes': bytes};
+  final shared = _sharedStringsOf(sheet.archive);
+  final rowPattern = RegExp(r'<row\b([^>]*?)(?:/>|>([\s\S]*?)</row>)');
+  final rows = <({int number, String xml, List<String> cells})>[];
+  for (final row in rowPattern.allMatches(dataMatch.group(2)!)) {
+    final attrs = row.group(1) ?? '';
+    final number = int.tryParse(
+      RegExp(r'\br="(\d+)"').firstMatch(attrs)?.group(1) ?? '',
+    );
+    if (number == null) continue;
+    rows.add((
+      number: number,
+      xml: row.group(0)!,
+      cells: _rowCellValues(row.group(2) ?? '', shared),
+    ));
+  }
+  if (rows.length <= 1) return {'ok': true, 'removed': 0, 'bytes': bytes};
+  rows.sort((a, b) => a.number.compareTo(b.number));
+  final kept = <({int number, String xml, List<String> cells})>[];
+  final seen = <String>{};
+  var removed = 0;
+  for (var i = 0; i < rows.length; i++) {
+    final row = rows[i];
+    if (hasHeader && i == 0) {
+      kept.add(row);
+      continue;
+    }
+    final empty = row.cells.every((v) => v.trim().isEmpty);
+    final key = row.cells.map((v) => v.trim()).join('\u0001');
+    if (!empty && !seen.add(key)) {
+      removed++;
+      continue;
+    }
+    kept.add(row);
+  }
+  if (removed == 0) return {'ok': true, 'removed': 0, 'bytes': bytes};
+  final buffer = StringBuffer();
+  for (var i = 0; i < kept.length; i++) {
+    final targetNumber = i + 1;
+    final rowXml = kept[i].xml;
+    final tag = RegExp(r'<row\b([^>]*?)(/?)>').firstMatch(rowXml);
+    if (tag == null) {
+      buffer.write(rowXml);
+      continue;
+    }
+    final attrs = _setAttr(tag.group(1) ?? '', 'r', '$targetNumber');
+    if (tag.group(2) == '/') {
+      buffer.write('<row$attrs/>');
+      continue;
+    }
+    final rest = rowXml.substring(tag.end).replaceAllMapped(
+      RegExp(r'(<c\b[^>]*?\br="[A-Z]+)(\d+)(")'),
+      (m) => '${m.group(1)}$targetNumber${m.group(3)}',
+    );
+    buffer.write('<row$attrs>$rest');
+  }
+  final patched = xml.replaceRange(
+    dataMatch.start,
+    dataMatch.end,
+    '${dataMatch.group(1)}${buffer.toString()}${dataMatch.group(3)}',
+  );
+  return {
+    'ok': true,
+    'removed': removed,
+    'bytes': _zipReplace(sheet.archive, {sheet.target: patched}),
+  };
+}
+
+/// شکستن متن یک ستون به چند ستون بر اساس جداکننده (Text to Columns در اکسل).
+///
+/// تکهٔ اول در همان ستون می‌ماند و تکه‌های بعدی در ستون‌های بعدی نوشته می‌شوند؛
+/// فقط ردیف‌هایی که متن‌شان جداکننده دارند عوض می‌شوند.
+Map<String, dynamic> splitXlsxColumnText(Map<String, dynamic> args) {
+  var bytes = (args['bytes'] as List).cast<int>();
+  final sheetIndex = (args['sheet'] as int?) ?? 0;
+  final column = (args['column'] as int?) ?? 0;
+  final delimiter = (args['delimiter'] as String?) ?? ',';
+  final hasHeader = args['hasHeader'] != false;
+  if (delimiter.isEmpty) {
+    return {'ok': false, 'reason': 'delimiter', 'bytes': bytes};
+  }
+  final sheet = _openSheetFile(bytes, sheetIndex);
+  if (sheet == null) return {'ok': false, 'reason': 'sheet', 'bytes': bytes};
+  final shared = _sharedStringsOf(sheet.archive);
+  final dataMatch = RegExp(
+    r'<sheetData\b[^>]*>([\s\S]*?)</sheetData>',
+  ).firstMatch(sheet.xml);
+  if (dataMatch == null) return {'ok': true, 'split': 0, 'bytes': bytes};
+  final rows = <({int number, List<String> cells})>[];
+  final rowPattern = RegExp(r'<row\b([^>]*?)(?:/>|>([\s\S]*?)</row>)');
+  for (final row in rowPattern.allMatches(dataMatch.group(1)!)) {
+    final attrs = row.group(1) ?? '';
+    final number = int.tryParse(
+      RegExp(r'\br="(\d+)"').firstMatch(attrs)?.group(1) ?? '',
+    );
+    if (number == null) continue;
+    rows.add((
+      number: number,
+      cells: _rowCellValues(row.group(2) ?? '', shared),
+    ));
+  }
+  rows.sort((a, b) => a.number.compareTo(b.number));
+  var split = 0;
+  for (var i = 0; i < rows.length; i++) {
+    if (hasHeader && i == 0) continue;
+    final row = rows[i];
+    final value = column < row.cells.length ? row.cells[column] : '';
+    if (!value.contains(delimiter)) continue;
+    final parts = value.split(delimiter).map((p) => p.trim()).toList();
+    for (var p = 0; p < parts.length; p++) {
+      bytes = patchXlsxCell({
+        'bytes': bytes,
+        'sheet': sheetIndex,
+        'row': row.number - 1,
+        'column': column + p,
+        'value': parts[p],
+      });
+    }
+    split++;
+  }
+  return {'ok': true, 'split': split, 'bytes': bytes};
+}

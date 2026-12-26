@@ -522,4 +522,64 @@ void main() {
     expect(stats['cells'], 4);
     expect(stats['formulas'], 0);
   });
+
+  test('ردیف‌های تکراری XLSX پاک می‌شوند و ردیف اول هر مقدار می‌ماند', () {
+    var bytes = _sampleXlsx();
+    List<int> put(int row, int column, String value) => patchXlsxCell({
+          'bytes': bytes,
+          'sheet': 0,
+          'row': row,
+          'column': column,
+          'value': value,
+        });
+    bytes = put(2, 0, 'جمع کل');
+    bytes = put(2, 1, '250000.5');
+    bytes = put(3, 0, 'سیب');
+    bytes = put(3, 1, '10');
+    bytes = put(4, 0, 'جمع کل');
+    bytes = put(4, 1, '250000.5');
+
+    final result = removeXlsxDuplicateRows({
+      'bytes': bytes,
+      'sheet': 0,
+      'hasHeader': true,
+    });
+    expect(result['ok'], true);
+    expect(result['removed'], 2);
+    final rows = _rowsOf((result['bytes'] as List).cast<int>());
+    expect(rows.length, 3);
+    expect(rows[0][0], 'فاکتور');
+    expect(rows[1], ['جمع کل', '250000.5']);
+    expect(rows[2][0], 'سیب');
+
+    final withoutHeader = removeXlsxDuplicateRows({
+      'bytes': bytes,
+      'sheet': 0,
+      'hasHeader': false,
+    });
+    expect(withoutHeader['removed'], 2);
+  });
+
+  test('متن یک ستون XLSX با جداکننده به چند ستون باز می‌شود', () {
+    var bytes = _sampleXlsx();
+    bytes = patchXlsxCell({
+      'bytes': bytes,
+      'sheet': 0,
+      'row': 2,
+      'column': 0,
+      'value': 'تهران,شمال,5',
+    });
+    final result = splitXlsxColumnText({
+      'bytes': bytes,
+      'sheet': 0,
+      'column': 0,
+      'delimiter': ',',
+      'hasHeader': true,
+    });
+    expect(result['ok'], true);
+    expect(result['split'], 1);
+    final rows = _rowsOf((result['bytes'] as List).cast<int>());
+    expect(rows[0][0], 'فاکتور');
+    expect(rows[2], ['تهران', 'شمال', '5']);
+  });
 }

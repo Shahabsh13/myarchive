@@ -60,6 +60,8 @@ class XlsxViewer extends StatefulWidget {
     this.filterText,
     this.findNotifier,
     this.showFormulas = false,
+    this.freezeTop = false,
+    this.freezeColumn = false,
   });
 
   final FileRecord record;
@@ -104,6 +106,12 @@ class XlsxViewer extends StatefulWidget {
   /// نمایش متن فرمول به‌جای نتیجهٔ خانه‌ها (مثل Show Formulas در اکسل).
   final bool showFormulas;
 
+  /// ثابت‌ماندن ردیف اول هنگام اسکرول عمودی (مثل Freeze Top Row در اکسل).
+  final bool freezeTop;
+
+  /// ثابت‌ماندن ستون اول هنگام اسکرول افقی (مثل Freeze First Column در اکسل).
+  final bool freezeColumn;
+
   /// اگر null باشد، جدول بقیهٔ ارتفاع موجود را پر می‌کند (حالت تمام‌صفحه).
   final double? height;
 
@@ -122,7 +130,14 @@ class _XlsxViewerState extends State<XlsxViewer> {
   final ScrollController _bodyScroll = ScrollController();
   final ScrollController _rowScroll = ScrollController();
   final ScrollController _rowNumberScroll = ScrollController();
+  final ScrollController _frozenTopScroll = ScrollController();
+  final ScrollController _frozenColScroll = ScrollController();
   bool _syncing = false;
+
+  /// وضعیت ثابت‌کردن ردیف اول و ستون اول که از خود فایل خوانده می‌شود.
+  bool _freezeTop = false;
+  bool _freezeColumn = false;
+  Uint8List? _bytes;
 
   /// بزرگ‌نمایی جدول؛ خانه‌ها و سرستون‌ها با هم بزرگ می‌شوند.
   double _zoom = 1.0;
@@ -149,6 +164,8 @@ class _XlsxViewerState extends State<XlsxViewer> {
   void initState() {
     super.initState();
     _selectedSheet = widget.initialSheet;
+    _freezeTop = widget.freezeTop;
+    _freezeColumn = widget.freezeColumn;
     _zoom = (widget.zoomNotifier?.value ?? 1.0)
         .clamp(_minGridZoom, _maxGridZoom)
         .toDouble();
@@ -157,7 +174,9 @@ class _XlsxViewerState extends State<XlsxViewer> {
     _formulaFocus.addListener(_onFormulaFocusChange);
     _bodyScroll.addListener(_syncFromBody);
     _headerScroll.addListener(_syncFromHeader);
+    _frozenTopScroll.addListener(_syncFromFrozenTop);
     _rowScroll.addListener(_syncNumbers);
+    _frozenColScroll.addListener(_syncFromFrozenColumn);
     _load();
   }
 
@@ -175,6 +194,8 @@ class _XlsxViewerState extends State<XlsxViewer> {
     _bodyScroll.dispose();
     _rowScroll.dispose();
     _rowNumberScroll.dispose();
+    _frozenTopScroll.dispose();
+    _frozenColScroll.dispose();
     super.dispose();
   }
 
@@ -409,28 +430,63 @@ class _XlsxViewerState extends State<XlsxViewer> {
     return (points[0] - points[1]).distance;
   }
 
-  void _syncNumbers() {
-    if (!_rowScroll.hasClients || !_rowNumberScroll.hasClients) return;
-    final position = _rowNumberScroll.position;
-    if (!position.hasContentDimensions) return;
-    final target =
-        _rowScroll.offset.clamp(0.0, position.maxScrollExtent).toDouble();
-    if ((_rowNumberScroll.offset - target).abs() < 0.5) return;
-    _rowNumberScroll.jumpTo(target);
-  }
-
-  void _syncFromBody() {
-    if (_syncing || !_headerScroll.hasClients) return;
+  /// اسکرول افقی: سرستون‌ها و ردیف ثابت‌شده با بدنه هم‌قدم می‌شوند.
+  void _syncHorizontal(ScrollController source) {
+    if (_syncing) return;
+    final offset = source.offset;
     _syncing = true;
-    _headerScroll.jumpTo(_bodyScroll.offset);
+    for (final target in [_bodyScroll, _headerScroll, _frozenTopScroll]) {
+      if (identical(target, source) || !target.hasClients) continue;
+      final position = target.position;
+      if (!position.hasContentDimensions) continue;
+      final clamped = offset.clamp(0.0, position.maxScrollExtent).toDouble();
+      if ((target.offset - clamped).abs() < 0.5) continue;
+      target.jumpTo(clamped);
+    }
     _syncing = false;
   }
 
-  void _syncFromHeader() {
-    if (_syncing || !_bodyScroll.hasClients) return;
+  /// اسکرول عمودی: شمارهٔ ردیف‌ها و ستون ثابت‌شده با بدنه هم‌قدم می‌شوند.
+  void _syncVertical(ScrollController source) {
+    if (_syncing) return;
+    final offset = source.offset;
     _syncing = true;
-    _bodyScroll.jumpTo(_headerScroll.offset);
+    for (final target in [_rowScroll, _rowNumberScroll, _frozenColScroll]) {
+      if (identical(target, source) || !target.hasClients) continue;
+      final position = target.position;
+      if (!position.hasContentDimensions) continue;
+      final clamped = offset.clamp(0.0, position.maxScrollExtent).toDouble();
+      if ((target.offset - clamped).abs() < 0.5) continue;
+      target.jumpTo(clamped);
+    }
     _syncing = false;
+  }
+
+  void _syncNumbers() => _syncVertical(_rowScroll);
+
+  void _syncFromBody() => _syncHorizontal(_bodyScroll);
+
+  void _syncFromHeader() => _syncHorizontal(_headerScroll);
+
+  void _syncFromFrozenTop() => _syncHorizontal(_frozenTopScroll);
+
+  void _syncFromFrozenColumn() => _syncVertical(_frozenColScroll);
+
+  /// خواندن وضعیت ثابت‌کردن ردیف و ستون برگه از خود فایل.
+  Future<void> _readSheetView(int sheet) async {
+    final bytes = _bytes;
+    if (bytes == null) return;
+    try {
+      final view = await compute(readXlsxSheetView, <String, dynamic>{
+        'bytes': bytes.toList(),
+        'sheet': sheet,
+      });
+      if (!mounted || _selectedSheet != sheet) return;
+      setState(() {
+        _freezeTop = view['freezeTop'] == true;
+        _freezeColumn = view['freezeColumn'] == true;
+      });
+    } catch (_) {}
   }
 
   Future<void> _load() async {
@@ -445,8 +501,22 @@ class _XlsxViewerState extends State<XlsxViewer> {
         'maxRows': widget.maxRows,
         'maxColumns': widget.maxColumns,
       });
+      Map<String, dynamic> view = const <String, dynamic>{};
+      try {
+        view = await compute(readXlsxSheetView, <String, dynamic>{
+          'bytes': bytes.toList(),
+          'sheet': _selectedSheet,
+        });
+      } catch (_) {}
       if (!mounted) return;
-      setState(() => _sheets = sheets);
+      setState(() {
+        _sheets = sheets;
+        _bytes = bytes;
+        if (view.isNotEmpty) {
+          _freezeTop = view['freezeTop'] == true;
+          _freezeColumn = view['freezeColumn'] == true;
+        }
+      });
     } catch (error) {
       if (!mounted) return;
       setState(() => _error = 'خواندن فایل ممکن نشد');
@@ -533,6 +603,26 @@ class _XlsxViewerState extends State<XlsxViewer> {
       }
       displayRows.add(r);
     }
+    // ردیف و ستون ثابت‌شده (مثل Freeze Panes اکسل) جدا از بخش اسکرول‌شونده
+    // کشیده می‌شوند تا موقع اسکرول سر جایشان بمانند.
+    final frozenCols = _freezeColumn && columns > 0 ? 1 : 0;
+    final frozenRows = _freezeTop && displayRows.isNotEmpty
+        ? displayRows.sublist(0, 1)
+        : const <int>[];
+    final scrollRows = displayRows.sublist(frozenRows.length);
+    final scrollColumns = columns - frozenCols;
+    Widget buildCell(int r, int c) => _cell(
+      rows,
+      r,
+      c,
+      sheet: safeSheet,
+      selected: r == selRow && c == selCol,
+      style: cellStyles['${_columnName(c)}${r + 1}'],
+      link: links['${_columnName(c)}${r + 1}'],
+      formulaText: widget.showFormulas
+          ? formulas['${_columnName(c)}${r + 1}']
+          : null,
+    );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -659,13 +749,20 @@ class _XlsxViewerState extends State<XlsxViewer> {
                         color: _excelGreen,
                       ),
                     ),
+                    if (frozenCols > 0)
+                      Row(
+                        children: [
+                          for (var c = 0; c < frozenCols; c++)
+                            _columnHeader(c, c == selCol),
+                        ],
+                      ),
                     Expanded(
                       child: SingleChildScrollView(
                         scrollDirection: Axis.horizontal,
                         controller: _headerScroll,
                         child: Row(
                           children: [
-                            for (var c = 0; c < columns; c++)
+                            for (var c = frozenCols; c < columns; c++)
                               _columnHeader(c, c == selCol),
                           ],
                         ),
@@ -674,61 +771,125 @@ class _XlsxViewerState extends State<XlsxViewer> {
                   ],
                 ),
                 Expanded(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                        if (widget.showHeadings)
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (widget.showHeadings)
                         SizedBox(
                           width: _indexWidth * _zoom,
-                          child: ListView.builder(
-                            controller: _rowNumberScroll,
-                            physics: const NeverScrollableScrollPhysics(),
-                            itemExtent: _cellHeight * _zoom,
-                            itemCount: displayRows.length,
-                            itemBuilder: (context, index) {
-                              final r = displayRows[index];
-                              return _rowNumber(r, r == selRow);
-                            },
+                          child: Column(
+                            children: [
+                              for (final r in frozenRows)
+                                _rowNumber(r, r == selRow),
+                              Expanded(
+                                child: ListView.builder(
+                                  controller: _rowNumberScroll,
+                                  physics:
+                                      const NeverScrollableScrollPhysics(),
+                                  itemExtent: _cellHeight * _zoom,
+                                  itemCount: scrollRows.length,
+                                  itemBuilder: (context, index) {
+                                    final r = scrollRows[index];
+                                    return _rowNumber(r, r == selRow);
+                                  },
+                                ),
+                              ),
+                            ],
                           ),
                         ),
-                        Expanded(
-                          child: SingleChildScrollView(
-                            scrollDirection: Axis.horizontal,
-                            controller: _bodyScroll,
-                            child: SizedBox(
-                              width: columns * _cellWidth * _zoom,
-                              child: ListView.builder(
-                                controller: _rowScroll,
-                                itemExtent: _cellHeight * _zoom,
-                                itemCount: displayRows.length,
-                                itemBuilder: (context, index) {
-                                  final r = displayRows[index];
-                                  return Row(
-                                    children: [
-                                      for (var c = 0; c < columns; c++)
-                                        _cell(
-                                          rows,
-                                          r,
-                                          c,
-                                          sheet: safeSheet,
-                                          selected: r == selRow && c == selCol,
-                                          style: cellStyles[
-                                              '${_columnName(c)}${r + 1}'],
-                                          link: links[
-                                              '${_columnName(c)}${r + 1}'],
-                                          formulaText: widget.showFormulas
-                                              ? formulas[
-                                                    '${_columnName(c)}${r + 1}']
-                                              : null,
+                      Expanded(
+                        child: Column(
+                          children: [
+                            // ردیف ثابت‌شده: بالا می‌ماند و فقط افقی حرکت می‌کند.
+                            if (frozenRows.isNotEmpty)
+                              Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  if (frozenCols > 0)
+                                    Row(
+                                      children: [
+                                        for (final r in frozenRows)
+                                          for (var c = 0;
+                                              c < frozenCols;
+                                              c++)
+                                            buildCell(r, c),
+                                      ],
+                                    ),
+                                  Expanded(
+                                    child: SingleChildScrollView(
+                                      scrollDirection: Axis.horizontal,
+                                      controller: _frozenTopScroll,
+                                      child: Row(
+                                        children: [
+                                          for (final r in frozenRows)
+                                            for (var c = frozenCols;
+                                                c < columns;
+                                                c++)
+                                              buildCell(r, c),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            Expanded(
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  // ستون ثابت‌شده: کنار می‌ماند و فقط عمودی حرکت می‌کند.
+                                  if (frozenCols > 0)
+                                    SizedBox(
+                                      width: frozenCols * _cellWidth * _zoom,
+                                      child: ListView.builder(
+                                        controller: _frozenColScroll,
+                                        itemExtent: _cellHeight * _zoom,
+                                        itemCount: scrollRows.length,
+                                        itemBuilder: (context, index) {
+                                          final r = scrollRows[index];
+                                          return Row(
+                                            children: [
+                                              for (var c = 0;
+                                                  c < frozenCols;
+                                                  c++)
+                                                buildCell(r, c),
+                                            ],
+                                          );
+                                        },
+                                      ),
+                                    ),
+                                  Expanded(
+                                    child: SingleChildScrollView(
+                                      scrollDirection: Axis.horizontal,
+                                      controller: _bodyScroll,
+                                      child: SizedBox(
+                                        width:
+                                            scrollColumns * _cellWidth * _zoom,
+                                        child: ListView.builder(
+                                          controller: _rowScroll,
+                                          itemExtent: _cellHeight * _zoom,
+                                          itemCount: scrollRows.length,
+                                          itemBuilder: (context, index) {
+                                            final r = scrollRows[index];
+                                            return Row(
+                                              children: [
+                                                for (var c = frozenCols;
+                                                    c < columns;
+                                                    c++)
+                                                  buildCell(r, c),
+                                              ],
+                                            );
+                                          },
                                         ),
-                                    ],
-                                  );
-                                },
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
-                          ),
+                          ],
                         ),
-                    ),
-                      ],
+                      ),
+                    ],
                   ),
                 ),
                 // نوار برگه‌ها، پایین مثل اکسل.
@@ -758,18 +919,17 @@ class _XlsxViewerState extends State<XlsxViewer> {
                                       _selectedColumn = 0;
                                     });
                                     widget.onSelect?.call(i, 0, 0);
-                                    if (_bodyScroll.hasClients) {
-                                      _bodyScroll.jumpTo(0);
+                                    for (final scroll in [
+                                      _bodyScroll,
+                                      _headerScroll,
+                                      _rowScroll,
+                                      _rowNumberScroll,
+                                      _frozenTopScroll,
+                                      _frozenColScroll,
+                                    ]) {
+                                      if (scroll.hasClients) scroll.jumpTo(0);
                                     }
-                                    if (_headerScroll.hasClients) {
-                                      _headerScroll.jumpTo(0);
-                                    }
-                                      if (_rowScroll.hasClients) {
-                                        _rowScroll.jumpTo(0);
-                                      }
-                                      if (_rowNumberScroll.hasClients) {
-                                        _rowNumberScroll.jumpTo(0);
-                                      }
+                                    _readSheetView(i);
                                   },
                                 ),
                             ],
@@ -2511,6 +2671,124 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     });
   }
 
+  /// Text to Columns: شکستن متن ستون انتخاب‌شده با جداکننده به چند ستون.
+  Future<void> _openTextToColumnsDialog() async {
+    final label = _columnLabel(_column);
+    var delimiter = ',';
+    var hasHeader = true;
+    const choices = <({String value, String label})>[
+      (value: ',', label: 'کاما (,)'),
+      (value: ';', label: 'نقطه‌ویرگول (;)'),
+      (value: '|', label: 'خط عمودی (|)'),
+      (value: ' ', label: 'فاصله'),
+    ];
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: Text('Text to Columns — ستون $label'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'متن هر خانه از هم باز می‌شود و تکه‌ها در ستون‌های بعدی می‌نشینند.',
+              ),
+              const SizedBox(height: 10),
+              const Text(
+                'جداکننده',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final choice in choices)
+                    ChoiceChip(
+                      label: Text(choice.label),
+                      selected: delimiter == choice.value,
+                      onSelected: (_) =>
+                          setDialogState(() => delimiter = choice.value),
+                    ),
+                ],
+              ),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                value: hasHeader,
+                onChanged: (value) =>
+                    setDialogState(() => hasHeader = value ?? true),
+                title: const Text('سطر اول عنوان است'),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('انصراف'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('انجام بده'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (confirmed != true) return;
+    await _runSheetOp(
+      (args) => compute(splitXlsxColumnText, args),
+      {'column': _column, 'delimiter': delimiter, 'hasHeader': hasHeader},
+      'متن ستون به چند ستون باز شد',
+    );
+  }
+
+  /// Remove Duplicates: حذف ردیف‌های کاملاً تکراری همین برگه.
+  Future<void> _openRemoveDuplicatesDialog() async {
+    var hasHeader = true;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: const Text('Remove Duplicates'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'ردیف‌هایی که همهٔ خانه‌هایشان مثل ردیف بالاتر است پاک می‌شوند؛ '
+                'ردیف اول هر مقدار می‌ماند.',
+              ),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                value: hasHeader,
+                onChanged: (value) =>
+                    setDialogState(() => hasHeader = value ?? true),
+                title: const Text('سطر اول عنوان است'),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('انصراف'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('حذف تکراری‌ها'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (confirmed != true) return;
+    await _runSheetOp(
+      (args) => compute(removeXlsxDuplicateRows, args),
+      {'hasHeader': hasHeader},
+      'ردیف‌های تکراری پاک شد',
+    );
+  }
+
   Future<void> _openReplaceDialog() async {
     final findController = TextEditingController();
     final replaceController = TextEditingController();
@@ -3283,15 +3561,23 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
 
   /// نوار ابزار به سبک Microsoft Excel با سربرگ‌های انگلیسی.
   Widget _buildRibbon() {
-    const tabs = ['HOME', 'INSERT', 'PAGE LAYOUT', 'FORMULAS', 'REVIEW', 'VIEW'];
+    const tabs = [
+      'HOME',
+      'INSERT',
+      'PAGE LAYOUT',
+      'FORMULAS',
+      'DATA',
+      'REVIEW',
+      'VIEW',
+    ];
     return OfficeRibbon(
       accent: OfficeStyle.excel,
       tabs: tabs,
       selected: _tab,
       onSelect: (i) {
         setState(() => _tab = i);
-        if (i == 4) _refreshProtection();
-        if (i == 5) _refreshViewState();
+        if (i == 5) _refreshProtection();
+        if (i == 6) _refreshViewState();
       },
       groups: _ribbonTools(),
     );
@@ -3659,6 +3945,63 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
           ),
         ];
       case 4:
+        return [
+          OfficeGroup(
+            caption: 'Sort & Filter',
+            children: [
+              OfficeMenuButton<String>(
+                tooltip: 'Sort',
+                enabled: !off,
+                face: OfficeButtonFace(
+                  label: 'Sort',
+                  icon: Icons.sort,
+                  hasMenu: true,
+                  accent: OfficeStyle.excel,
+                  enabled: !off,
+                ),
+                onSelected: (value) {
+                  if (off) return;
+                  _openSortDialog(ascending: value != 'desc');
+                },
+                itemBuilder: (context) => const [
+                  PopupMenuItem(
+                    value: 'asc',
+                    child: Text('مرتب‌سازی A تا Z (صعودی)'),
+                  ),
+                  PopupMenuItem(
+                    value: 'desc',
+                    child: Text('مرتب‌سازی Z تا A (نزولی)'),
+                  ),
+                ],
+              ),
+              OfficeBigButton(
+                icon: Icons.filter_alt_outlined,
+                label: 'Filter',
+                accent: OfficeStyle.excel,
+                active: _filterText.isNotEmpty,
+                onPressed: off ? null : _openFilterDialog,
+              ),
+            ],
+          ),
+          OfficeGroup(
+            caption: 'Data Tools',
+            children: [
+              OfficeBigButton(
+                icon: Icons.call_split,
+                label: 'Text to Columns',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : _openTextToColumnsDialog,
+              ),
+              OfficeBigButton(
+                icon: Icons.cleaning_services_outlined,
+                label: 'Remove Duplicates',
+                accent: OfficeStyle.excel,
+                onPressed: off ? null : _openRemoveDuplicatesDialog,
+              ),
+            ],
+          ),
+        ];
+      case 5:
         return [
           OfficeGroup(
             caption: 'Proofing',
@@ -4156,10 +4499,10 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                       _sheet = sheet;
                       _row = row;
                       _column = column;
-                      if (_tab == 4 && sheet != _protectionSheet) {
+                      if (_tab == 5 && sheet != _protectionSheet) {
                         _refreshProtection();
                       }
-                      if (_tab == 5 && sheet != _viewSheet) {
+                      if (_tab == 6 && sheet != _viewSheet) {
                         _refreshViewState();
                       }
                       if (_formatPainter && _clipStyle != null) {
