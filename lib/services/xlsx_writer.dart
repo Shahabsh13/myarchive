@@ -2290,13 +2290,23 @@ Map<String, dynamic> recalculateXlsxSheet(Map<String, dynamic> args) {
   };
 }
 
-/// ثابت کردن سرستون (`freezeTop`) و راست‌چین کردن برگه (`rtl`).
+/// ثابت کردن ردیف‌ها و ستون‌های بالا/چپ (`freezeRows`/`freezeColumns`)،
+/// ثابت کردن ردیف اول یا ستون اول با `freezeTop`/`freezeColumn`، و راست‌چین
+/// کردن برگه (`rtl`).
 Map<String, dynamic> setXlsxSheetView(Map<String, dynamic> args) {
   final bytes = (args['bytes'] as List).cast<int>();
   final sheetIndex = (args['sheet'] as int?) ?? 0;
   final freeze = args['freezeTop'] as bool?;
   final freezeColumn = args['freezeColumn'] as bool?;
+  final freezeRows = args['freezeRows'] as int?;
+  final freezeColumns = args['freezeColumns'] as int?;
   final rtl = args['rtl'] as bool?;
+  final newRows = freezeRows != null
+      ? math.max(0, freezeRows)
+      : (freeze == true ? 1 : 0);
+  final newColumns = freezeColumns != null
+      ? math.max(0, freezeColumns)
+      : (freezeColumn == true ? 1 : 0);
   final sheet = _openSheetFile(bytes, sheetIndex);
   if (sheet == null) return {'ok': false, 'reason': 'sheet', 'bytes': bytes};
   var xml = sheet.xml;
@@ -2315,13 +2325,20 @@ Map<String, dynamic> setXlsxSheetView(Map<String, dynamic> args) {
         attrs = _removeAttr(attrs, 'rightToLeft');
         if (rtl) attrs = _setAttr(attrs, 'rightToLeft', '1');
       }
-      if (freeze != null || freezeColumn != null) {
+      if (freeze != null ||
+          freezeColumn != null ||
+          freezeRows != null ||
+          freezeColumns != null) {
         final oldPane =
             RegExp(r'<pane\b[^>]*/>').firstMatch(svInner)?.group(0) ?? '';
-        final rowsFrozen = freeze ?? oldPane.contains('ySplit=');
-        final columnsFrozen = freezeColumn ?? oldPane.contains('xSplit=');
+        final rowsCount = freezeRows != null
+            ? math.max(0, freezeRows)
+            : ((freeze ?? _paneSplit(oldPane, 'ySplit') > 0) ? 1 : 0);
+        final columnsCount = freezeColumns != null
+            ? math.max(0, freezeColumns)
+            : ((freezeColumn ?? _paneSplit(oldPane, 'xSplit') > 0) ? 1 : 0);
         svInner = svInner.replaceAll(RegExp(r'<pane\b[^>]*/>'), '');
-        final pane = _freezePane(rowsFrozen, columnsFrozen);
+        final pane = _freezePane(rowsCount, columnsCount);
         if (pane.isNotEmpty) svInner = '$pane$svInner';
       }
       final newView = inner.replaceRange(
@@ -2340,11 +2357,11 @@ Map<String, dynamic> setXlsxSheetView(Map<String, dynamic> args) {
       };
     }
     final newViews =
-        '<sheetViews>${_newSheetView(rtl, freeze, freezeColumn)}</sheetViews>';
+        '<sheetViews>${_newSheetView(rtl, newRows, newColumns)}</sheetViews>';
     xml = xml.replaceRange(viewsMatch.start, viewsMatch.end, newViews);
   } else {
     final newViews =
-        '<sheetViews>${_newSheetView(rtl, freeze, freezeColumn)}</sheetViews>';
+        '<sheetViews>${_newSheetView(rtl, newRows, newColumns)}</sheetViews>';
     final at = xml.indexOf(RegExp(r'<sheetData\b'));
     if (at == -1) return {'ok': false, 'reason': 'format', 'bytes': bytes};
     xml = xml.replaceRange(at, at, newViews);
@@ -2355,27 +2372,29 @@ Map<String, dynamic> setXlsxSheetView(Map<String, dynamic> args) {
   };
 }
 
-String _newSheetView(bool? rtl, bool? freeze, bool? freezeColumn) {
+String _newSheetView(bool? rtl, int rows, int columns) {
   final attrs = rtl == true ? ' rightToLeft="1"' : '';
-  final pane = _freezePane(freeze == true, freezeColumn == true);
+  final pane = _freezePane(rows, columns);
   return '<sheetView workbookViewId="0"$attrs>$pane</sheetView>';
 }
 
-/// تگ `pane` برای ثابت‌کردن ردیف اول، ستون اول یا هر دو.
-String _freezePane(bool rows, bool columns) {
-  if (rows && columns) {
-    return '<pane xSplit="1" ySplit="1" topLeftCell="B2" '
-        'activePane="bottomRight" state="frozen"/>';
-  }
-  if (columns) {
-    return '<pane xSplit="1" topLeftCell="B1" '
-        'activePane="topRight" state="frozen"/>';
-  }
-  if (rows) {
-    return '<pane ySplit="1" topLeftCell="A2" '
-        'activePane="bottomLeft" state="frozen"/>';
-  }
-  return '';
+int _paneSplit(String pane, String name) {
+  final value = RegExp('\\b$name="(\\d+)"').firstMatch(pane)?.group(1);
+  return int.tryParse(value ?? '') ?? 0;
+}
+
+/// تگ `pane` برای ثابت‌کردن `rows` ردیف بالا و `columns` ستون چپ.
+String _freezePane(int rows, int columns) {
+  if (rows <= 0 && columns <= 0) return '';
+  final topLeft = '${_columnName(columns)}${rows + 1}';
+  final attrs = StringBuffer();
+  if (columns > 0) attrs.write(' xSplit="$columns"');
+  if (rows > 0) attrs.write(' ySplit="$rows"');
+  final active = rows > 0 && columns > 0
+      ? 'bottomRight'
+      : (rows > 0 ? 'bottomLeft' : 'topRight');
+  return '<pane$attrs topLeftCell="$topLeft" '
+      'activePane="$active" state="frozen"/>';
 }
 
 /// ادغام خانه‌های یک محدوده (مثل `A1:B2`).

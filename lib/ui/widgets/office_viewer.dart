@@ -60,8 +60,8 @@ class XlsxViewer extends StatefulWidget {
     this.filterText,
     this.findNotifier,
     this.showFormulas = false,
-    this.freezeTop = false,
-    this.freezeColumn = false,
+    this.freezeRows = 0,
+    this.freezeColumns = 0,
   });
 
   final FileRecord record;
@@ -106,11 +106,11 @@ class XlsxViewer extends StatefulWidget {
   /// نمایش متن فرمول به‌جای نتیجهٔ خانه‌ها (مثل Show Formulas در اکسل).
   final bool showFormulas;
 
-  /// ثابت‌ماندن ردیف اول هنگام اسکرول عمودی (مثل Freeze Top Row در اکسل).
-  final bool freezeTop;
+  /// تعداد ردیف‌های بالا که هنگام اسکرول عمودی ثابت می‌مانند (Freeze Panes).
+  final int freezeRows;
 
-  /// ثابت‌ماندن ستون اول هنگام اسکرول افقی (مثل Freeze First Column در اکسل).
-  final bool freezeColumn;
+  /// تعداد ستون‌های چپ که هنگام اسکرول افقی ثابت می‌مانند (Freeze Panes).
+  final int freezeColumns;
 
   /// اگر null باشد، جدول بقیهٔ ارتفاع موجود را پر می‌کند (حالت تمام‌صفحه).
   final double? height;
@@ -134,9 +134,9 @@ class _XlsxViewerState extends State<XlsxViewer> {
   final ScrollController _frozenColScroll = ScrollController();
   bool _syncing = false;
 
-  /// وضعیت ثابت‌کردن ردیف اول و ستون اول که از خود فایل خوانده می‌شود.
-  bool _freezeTop = false;
-  bool _freezeColumn = false;
+  /// تعداد ردیف‌ها و ستون‌های ثابت‌شده که از خود فایل خوانده می‌شود.
+  int _freezeRows = 0;
+  int _freezeColumns = 0;
   Uint8List? _bytes;
 
   /// بزرگ‌نمایی جدول؛ خانه‌ها و سرستون‌ها با هم بزرگ می‌شوند.
@@ -164,8 +164,8 @@ class _XlsxViewerState extends State<XlsxViewer> {
   void initState() {
     super.initState();
     _selectedSheet = widget.initialSheet;
-    _freezeTop = widget.freezeTop;
-    _freezeColumn = widget.freezeColumn;
+    _freezeRows = widget.freezeRows;
+    _freezeColumns = widget.freezeColumns;
     _zoom = (widget.zoomNotifier?.value ?? 1.0)
         .clamp(_minGridZoom, _maxGridZoom)
         .toDouble();
@@ -472,6 +472,12 @@ class _XlsxViewerState extends State<XlsxViewer> {
 
   void _syncFromFrozenColumn() => _syncVertical(_frozenColScroll);
 
+  int _viewFreezeRows(Map<String, dynamic> view) =>
+      (view['freezeRows'] as int?) ?? (view['freezeTop'] == true ? 1 : 0);
+
+  int _viewFreezeColumns(Map<String, dynamic> view) =>
+      (view['freezeColumns'] as int?) ?? (view['freezeColumn'] == true ? 1 : 0);
+
   /// خواندن وضعیت ثابت‌کردن ردیف و ستون برگه از خود فایل.
   Future<void> _readSheetView(int sheet) async {
     final bytes = _bytes;
@@ -483,8 +489,8 @@ class _XlsxViewerState extends State<XlsxViewer> {
       });
       if (!mounted || _selectedSheet != sheet) return;
       setState(() {
-        _freezeTop = view['freezeTop'] == true;
-        _freezeColumn = view['freezeColumn'] == true;
+        _freezeRows = _viewFreezeRows(view);
+        _freezeColumns = _viewFreezeColumns(view);
       });
     } catch (_) {}
   }
@@ -513,8 +519,8 @@ class _XlsxViewerState extends State<XlsxViewer> {
         _sheets = sheets;
         _bytes = bytes;
         if (view.isNotEmpty) {
-          _freezeTop = view['freezeTop'] == true;
-          _freezeColumn = view['freezeColumn'] == true;
+          _freezeRows = _viewFreezeRows(view);
+          _freezeColumns = _viewFreezeColumns(view);
         }
       });
     } catch (error) {
@@ -605,10 +611,9 @@ class _XlsxViewerState extends State<XlsxViewer> {
     }
     // ردیف و ستون ثابت‌شده (مثل Freeze Panes اکسل) جدا از بخش اسکرول‌شونده
     // کشیده می‌شوند تا موقع اسکرول سر جایشان بمانند.
-    final frozenCols = _freezeColumn && columns > 0 ? 1 : 0;
-    final frozenRows = _freezeTop && displayRows.isNotEmpty
-        ? displayRows.sublist(0, 1)
-        : const <int>[];
+    final frozenCols = _freezeColumns.clamp(0, columns).toInt();
+    final frozenRowCount = _freezeRows.clamp(0, displayRows.length).toInt();
+    final frozenRows = displayRows.sublist(0, frozenRowCount);
     final scrollRows = displayRows.sublist(frozenRows.length);
     final scrollColumns = columns - frozenCols;
     Widget buildCell(int r, int c) => _cell(
@@ -1314,12 +1319,12 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
   int _tab = 0;
   final ValueNotifier<double> _zoom = ValueNotifier<double>(1.0);
   bool _showGrid = true;
-  bool _frozen = false;
+  int _freezeRows = 0;
   bool _rtl = false;
   bool _sheetProtected = false;
   bool _workbookProtected = false;
   int? _protectionSheet;
-  bool _freezeColumn = false;
+  int _freezeColumns = 0;
   int? _viewSheet;
   bool _showHeadings = true;
   bool _showFormulaBar = true;
@@ -3422,27 +3427,27 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
   }
 
   Future<void> _setSheetView({
-    bool? freezeTop,
+    int? freezeRows,
     bool? rtl,
-    bool? freezeColumn,
+    int? freezeColumns,
   }) async {
-    final nextFreeze = freezeTop ?? _frozen;
+    final nextRows = freezeRows ?? _freezeRows;
     final nextRtl = rtl ?? _rtl;
-    final nextColumn = freezeColumn ?? _freezeColumn;
+    final nextColumns = freezeColumns ?? _freezeColumns;
     final ok = await _runSheetOp(
       (args) => compute(setXlsxSheetView, args),
       {
-        'freezeTop': nextFreeze,
+        'freezeRows': nextRows,
         'rtl': nextRtl,
-        'freezeColumn': nextColumn,
+        'freezeColumns': nextColumns,
       },
       'تنظیم نمایش ذخیره شد',
     );
     if (ok && mounted) {
       setState(() {
-        _frozen = nextFreeze;
+        _freezeRows = nextRows;
         _rtl = nextRtl;
-        _freezeColumn = nextColumn;
+        _freezeColumns = nextColumns;
       });
     }
   }
@@ -3459,8 +3464,12 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
       });
       if (!mounted) return;
       setState(() {
-        _frozen = result['freezeTop'] == true;
-        _freezeColumn = result['freezeColumn'] == true;
+        _freezeRows =
+            (result['freezeRows'] as int?) ??
+            (result['freezeTop'] == true ? 1 : 0);
+        _freezeColumns =
+            (result['freezeColumns'] as int?) ??
+            (result['freezeColumn'] == true ? 1 : 0);
         _rtl = result['rtl'] == true;
         _viewSheet = _sheet;
       });
@@ -4052,40 +4061,46 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                   hasMenu: true,
                   accent: OfficeStyle.excel,
                   enabled: !off,
-                  active: _frozen || _freezeColumn,
+                  active: _freezeRows > 0 || _freezeColumns > 0,
                 ),
                 onSelected: (value) {
                   if (off) return;
                   switch (value) {
+                    case 'selection':
+                      _setSheetView(freezeRows: _row, freezeColumns: _column);
                     case 'row':
-                      _setSheetView(freezeTop: true);
+                      _setSheetView(freezeRows: 1, freezeColumns: 0);
                     case 'column':
-                      _setSheetView(freezeColumn: true);
-                    case 'both':
-                      _setSheetView(freezeTop: true, freezeColumn: true);
+                      _setSheetView(freezeRows: 0, freezeColumns: 1);
                     case 'none':
-                      _setSheetView(freezeTop: false, freezeColumn: false);
+                      _setSheetView(freezeRows: 0, freezeColumns: 0);
                   }
                 },
                 itemBuilder: (context) => [
+                  PopupMenuItem(
+                    value: 'selection',
+                    enabled: _row > 0 || _column > 0,
+                    child: Text(
+                      _row == 0 && _column == 0
+                          ? 'Freeze Panes — اول یک خانهٔ پایین‌تر یا راست‌تر انتخاب کن'
+                          : 'Freeze Panes — ثابت‌شدن ${DualDate.persianDigits('$_row')} ردیف بالا و '
+                                '${DualDate.persianDigits('$_column')} ستون چپ',
+                    ),
+                  ),
                   CheckedPopupMenuItem(
                     value: 'row',
-                    checked: _frozen,
+                    checked: _freezeRows == 1 && _freezeColumns == 0,
                     child: const Text('Freeze Top Row'),
                   ),
                   CheckedPopupMenuItem(
                     value: 'column',
-                    checked: _freezeColumn,
+                    checked: _freezeRows == 0 && _freezeColumns == 1,
                     child: const Text('Freeze First Column'),
-                  ),
-                  const PopupMenuItem(
-                    value: 'both',
-                    child: Text('Freeze Top Row and First Column'),
                   ),
                   const PopupMenuDivider(),
                   PopupMenuItem(
                     value: 'none',
-                    enabled: _frozen || _freezeColumn,
+                    enabled: _freezeRows > 0 || _freezeColumns > 0,
                     child: const Text('Unfreeze Panes'),
                   ),
                 ],

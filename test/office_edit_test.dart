@@ -514,6 +514,83 @@ void main() {
     expect(view['freezeTop'], false);
   });
 
+  test('ثابت‌کردن چند ردیف و ستون در برگه ذخیره و خوانده می‌شود', () {
+    final frozen = setXlsxSheetView({
+      'bytes': _sampleXlsx(),
+      'sheet': 0,
+      'freezeRows': 2,
+      'freezeColumns': 3,
+    });
+    expect(frozen['ok'], true);
+    var view = readXlsxSheetView({'bytes': frozen['bytes'], 'sheet': 0});
+    expect(view['freezeRows'], 2);
+    expect(view['freezeColumns'], 3);
+    expect(view['freezeTop'], true);
+    expect(view['freezeColumn'], true);
+    final archive = ZipDecoder().decodeBytes(frozen['bytes'] as List<int>);
+    final xml = utf8.decode(
+      archive.files
+          .firstWhere((f) => f.name == 'xl/worksheets/sheet1.xml')
+          .content,
+    );
+    expect(xml, contains('xSplit="3"'));
+    expect(xml, contains('ySplit="2"'));
+    expect(xml, contains('topLeftCell="D3"'));
+    expect(xml, contains('activePane="bottomRight"'));
+
+    final rowsOnly = setXlsxSheetView({
+      'bytes': frozen['bytes'],
+      'sheet': 0,
+      'freezeRows': 2,
+      'freezeColumns': 0,
+    });
+    view = readXlsxSheetView({'bytes': rowsOnly['bytes'], 'sheet': 0});
+    expect(view['freezeRows'], 2);
+    expect(view['freezeColumns'], 0);
+    expect(view['freezeColumn'], false);
+    final rowsXml = utf8.decode(
+      ZipDecoder()
+          .decodeBytes(rowsOnly['bytes'] as List<int>)
+          .files
+          .firstWhere((f) => f.name == 'xl/worksheets/sheet1.xml')
+          .content,
+    );
+    expect(rowsXml, contains('ySplit="2"'));
+    expect(rowsXml, isNot(contains('xSplit=')));
+    expect(rowsXml, contains('topLeftCell="A3"'));
+
+    final colsOnly = setXlsxSheetView({
+      'bytes': rowsOnly['bytes'],
+      'sheet': 0,
+      'freezeRows': 0,
+      'freezeColumns': 2,
+    });
+    view = readXlsxSheetView({'bytes': colsOnly['bytes'], 'sheet': 0});
+    expect(view['freezeRows'], 0);
+    expect(view['freezeColumns'], 2);
+    final colsXml = utf8.decode(
+      ZipDecoder()
+          .decodeBytes(colsOnly['bytes'] as List<int>)
+          .files
+          .firstWhere((f) => f.name == 'xl/worksheets/sheet1.xml')
+          .content,
+    );
+    expect(colsXml, contains('xSplit="2"'));
+    expect(colsXml, contains('topLeftCell="C1"'));
+    expect(colsXml, contains('activePane="topRight"'));
+
+    // عوض کردن فقط راست‌چین، ردیف/ستون‌های ثابت‌شده را دست نمی‌زند.
+    final rtlOnly = setXlsxSheetView({
+      'bytes': colsOnly['bytes'],
+      'sheet': 0,
+      'rtl': true,
+    });
+    view = readXlsxSheetView({'bytes': rtlOnly['bytes'], 'sheet': 0});
+    expect(view['freezeRows'], 0);
+    expect(view['freezeColumns'], 2);
+    expect(view['rtl'], true);
+  });
+
   test('آمار فایل کاری شمارش می‌شود', () {
     final stats = xlsxWorkbookStats({'bytes': _sampleXlsx()});
     expect(stats['ok'], true);

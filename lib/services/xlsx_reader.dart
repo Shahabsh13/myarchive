@@ -445,8 +445,8 @@ Map<String, dynamic> readXlsxSheetView(Map<String, dynamic> args) {
       .where((name) => name.startsWith('xl/worksheets/sheet'))
       .toList()
     ..sort(_bySheetNumber);
-  var freezeTop = false;
-  var freezeColumn = false;
+  var freezeRows = 0;
+  var freezeColumns = 0;
   var rtl = false;
   if (sheetIndex >= 0 && sheetIndex < paths.length) {
     final xml = utf8.decode(entries[paths[sheetIndex]]!, allowMalformed: true);
@@ -465,12 +465,26 @@ Map<String, dynamic> readXlsxSheetView(Map<String, dynamic> args) {
               '';
       if (pane.contains('state="frozen"') ||
           pane.contains('state="frozenSplit"')) {
-        freezeTop = RegExp(r'\bySplit="[1-9]').hasMatch(pane);
-        freezeColumn = RegExp(r'\bxSplit="[1-9]').hasMatch(pane);
+        freezeRows =
+            int.tryParse(
+              RegExp(r'\bySplit="(\d+)"').firstMatch(pane)?.group(1) ?? '',
+            ) ??
+            0;
+        freezeColumns =
+            int.tryParse(
+              RegExp(r'\bxSplit="(\d+)"').firstMatch(pane)?.group(1) ?? '',
+            ) ??
+            0;
       }
     }
   }
-  return {'freezeTop': freezeTop, 'freezeColumn': freezeColumn, 'rtl': rtl};
+  return {
+    'freezeTop': freezeRows > 0,
+    'freezeColumn': freezeColumns > 0,
+    'freezeRows': freezeRows,
+    'freezeColumns': freezeColumns,
+    'rtl': rtl,
+  };
 }
 
 /// آمار کوتاه فایل کاری: برگه‌ها، ردیف‌های دارای داده، خانه‌های پر و فرمول‌ها.
