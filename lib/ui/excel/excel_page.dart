@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
@@ -8,22 +9,21 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
 
-import '../../core/dates.dart';
 import '../../core/services.dart';
-import '../../core/theme.dart';
 import '../../data/models/file_record.dart';
 import '../../services/formula_engine.dart';
-import '../../services/xlsx_reader.dart';
-import '../../services/xlsx_writer.dart';
 import '../widgets/file_actions.dart';
 import '../widgets/office_ribbon.dart';
+import 'excel_chart.dart';
+import 'excel_dialogs.dart';
 import 'excel_grid.dart';
+import 'grid_painter.dart' show hexToColor, kExcelGreen;
+import 'sheet_ops.dart';
+import 'xlsx_io.dart';
 
-const Color _excelGreen = Color(0xFF217346);
-const double _minGridZoom = kMinGridZoom;
-const double _maxGridZoom = kMaxGridZoom;
+const Color _green = OfficeStyle.excel;
 
-/// صفحهٔ تمام‌صفحهٔ نمایش فایل اکسل.
+/// Full-screen Excel page: the sheet grid with Excel's ribbon.
 class XlsxPreviewPage extends StatefulWidget {
   const XlsxPreviewPage({
     super.key,
@@ -35,210 +35,628 @@ class XlsxPreviewPage extends StatefulWidget {
   final FileRecord record;
   final String? highlight;
 
-  /// اگر درست باشد، صفحه مستقیم در حالت ویرایش باز می‌شود.
+  /// Opens straight in editing mode.
   final bool startEditing;
 
   @override
   State<XlsxPreviewPage> createState() => _XlsxPreviewPageState();
 }
 
-class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
+class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplaceHost {
   late FileRecord _record = widget.record;
   late bool _editing = widget.startEditing;
+  int _tab = 0;
   int _sheet = 0;
+  CellRange _range = const CellRange.cell(0, 0);
   int _row = 0;
   int _column = 0;
-  int _tab = 0;
   final ValueNotifier<double> _zoom = ValueNotifier<double>(1.0);
-  bool _showGrid = true;
-  int _freezeRows = 0;
-  bool _rtl = false;
-  bool _sheetProtected = false;
-  bool _workbookProtected = false;
-  int? _protectionSheet;
-  int _freezeColumns = 0;
-  int? _viewSheet;
-  bool _showHeadings = true;
-  bool _showFormulaBar = true;
-  bool _busy = false;
-  int? _filterColumn;
-  String _filterText = '';
-  final ValueNotifier<String?> _findRequest = ValueNotifier<String?>(null);
-  bool _showFormulas = false;
-  List<String> _watchRefs = [];
-  Map<String, dynamic>? _clipStyle;
-  bool _clipCut = false;
-  bool _formatPainter = false;
-  String? _textBox;
-
-  /// Copied block: its range, sheet, cell inputs and styles.
-  CellRange? _clipRange;
-  int _clipSheet = 0;
-  List<List<String>>? _clipInputs;
-  List<List<Map<String, dynamic>?>>? _clipStyles;
-
-  /// The grid's in-memory workbook and selection.
   final XlsxGridController _grid = XlsxGridController();
-  CellRange _range = const CellRange.cell(0, 0);
-
-  /// Bumped when the file changed in a way the grid must re-read (formats,
-  /// structure); cell edits stay in memory and do not bump it.
   int _dataVersion = 0;
+  bool _showFormulaBar = true;
+  bool _showHeadings = true;
+  bool _showFormulas = false;
+  List<(int, int, int, int)> _arrows = const [];
+  int? _selectedObject;
 
-  /// Cell changes waiting for the debounced save.
-  final List<CellChange> _pendingChanges = [];
+  // Format Painter: 0 off, 1 once, 2 sticky.
+  int _painterMode = 0;
+  ClipBlock? _painterSource;
+
+  ClipBlock? _clip;
+  String _fontColor = 'FF0000';
+  String _fillColor = 'FFFF00';
+  String _borderStyle = 'thin';
+  String? _borderColor;
+  List<String> _watch = [];
+
+  // Undo / redo snapshots of the whole workbook.
+  final List<WorkbookModel> _undo = [];
+  final List<WorkbookModel> _redo = [];
+
+  // Saving.
   Timer? _saveTimer;
+  bool _dirty = false;
+  Future<void> _saveChain = Future<void>.value();
   bool _disposed = false;
+
+  WorkbookModel? get _book => _grid.workbook;
+  SheetModel? get _model => _grid.sheetModel;
+  bool get _canEdit => _record.ext == 'xlsx' || _record.ext == 'xlsm';
 
   @override
   void dispose() {
     _disposed = true;
-    _saveTimer?.cancel();
     _grid.commitEditing();
-    _flushEdits();
+    if (_dirty) _save();
+    _saveTimer?.cancel();
     _zoom.dispose();
-    _findRequest.dispose();
     super.dispose();
   }
 
   // -------------------------------------------------------------------------
-  // Saving: edits change the in-memory workbook at once; the file is written
-  // shortly after, in one batch, through a serial queue so nothing is lost.
+  // Saving and undo
   // -------------------------------------------------------------------------
 
-  void _queueChanges(List<CellChange> changes) {
-    _pendingChanges.addAll(changes);
+  void _markDirty() {
+    _dirty = true;
     _saveTimer?.cancel();
-    if (_disposed) {
-      _flushEdits();
-      return;
-    }
-    _saveTimer = Timer(const Duration(milliseconds: 700), _flushEdits);
+    _saveTimer = Timer(const Duration(milliseconds: 900), _save);
+    if (mounted && !_disposed) setState(() {});
   }
 
-  /// Starts writing every pending cell change now.
-  void _flushEdits() {
+  Future<void> _save() {
     _saveTimer?.cancel();
-    _saveTimer = null;
-    if (_pendingChanges.isEmpty) return;
-    final bySheet = <int, List<CellChange>>{};
-    for (final change in _pendingChanges) {
-      bySheet.putIfAbsent(change.sheet, () => []).add(change);
-    }
-    _pendingChanges.clear();
-    bySheet.forEach((sheet, changes) {
-      _enqueue(() => _writeBatch(sheet, changes));
-    });
-  }
-
-  /// Runs file jobs one after another.
-  Future<void> _enqueue(Future<void> Function() job) {
-    final next = _saveQueue.then((_) => job());
-    _saveQueue = next.catchError((Object _) {});
-    return next;
-  }
-
-  /// Waits until every edit is on disk (before reading the file).
-  Future<void> _settle() async {
-    _grid.commitEditing();
-    _flushEdits();
-    await _saveQueue;
-  }
-
-  Future<void> _writeBatch(int sheet, List<CellChange> changes) async {
-    try {
-      final file = await Services.store.absolute(_record.storedPath);
-      final bytes = await file.readAsBytes();
-      final patched = await compute(patchXlsxCells, <String, dynamic>{
-        'bytes': bytes.toList(),
-        'sheet': sheet,
-        'cells': [for (final change in changes) change.toPatch()],
-      });
-      await _applyPatched(patched, '', reload: false);
-    } catch (_) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Couldn\'t save changes')));
-    }
-  }
-
-  /// A quiet file operation (column width, row height) that the grid has
-  /// already shown; queued so it never races cell saves.
-  void _patchQuiet(
-    ComputeCallback<Map<String, dynamic>, Map<String, dynamic>> operation,
-    Map<String, dynamic> extra,
-  ) {
-    _enqueue(() async {
+    final book = _book;
+    if (book == null || !_dirty) return _saveChain;
+    _dirty = false;
+    _saveChain = _saveChain.then((_) async {
       try {
-        final file = await Services.store.absolute(_record.storedPath);
-        final bytes = await file.readAsBytes();
-        final result = await compute(operation, <String, dynamic>{'bytes': bytes.toList(), ...extra});
-        if (result['ok'] != true) return;
-        await _applyPatched((result['bytes'] as List).cast<int>(), '', reload: false);
-      } catch (_) {}
+        final parts = encodeXlsxParts(book);
+        final bytes = await compute(zipParts, parts);
+        final temp = File('${Directory.systemTemp.path}/myarchive_edit_${DateTime.now().microsecondsSinceEpoch}.${_record.ext}');
+        await temp.writeAsBytes(bytes, flush: true);
+        final updated = await Services.files.replaceContent(
+          fileId: _record.id,
+          sourcePath: temp.path,
+          originalName: _record.originalName,
+        );
+        try {
+          await temp.delete();
+        } catch (_) {}
+        if (mounted && !_disposed) setState(() => _record = updated);
+      } catch (_) {
+        _dirty = true;
+        if (mounted && !_disposed) _snack('Couldn\'t save changes');
+      }
     });
+    return _saveChain;
   }
 
-  /// The selection, trimmed to the used area when it is huge (whole
-  /// columns or rows), so operations stay fast.
-  CellRange _limitedRange([CellRange? range]) {
-    final r = range ?? _range;
-    if (r.cellCount <= 5000) return r;
-    final model = _grid.sheetModel;
-    final usedRows = model?.usedRows ?? 1;
-    final usedColumns = model?.usedColumns ?? 1;
-    var bottom = math.min(r.bottom, math.max(r.top, usedRows - 1));
-    final right = math.min(r.right, math.max(r.left, usedColumns - 1));
-    while ((bottom - r.top + 1) * (right - r.left + 1) > 20000 && bottom > r.top) {
-      bottom = r.top + ((bottom - r.top) ~/ 2);
+  /// Keeps a copy of the workbook for Undo before a change.
+  void _snapshot() {
+    final book = _book;
+    if (book == null) return;
+    final cells = book.sheets.fold<int>(0, (n, s) => n + s.usedRows * math.max(1, s.usedColumns));
+    final limit = cells > 300000 ? 10 : 50;
+    _undo.add(book.clone());
+    while (_undo.length > limit) {
+      _undo.removeAt(0);
     }
+    _redo.clear();
+  }
+
+  void _undoStep() {
+    final book = _book;
+    if (book == null || _undo.isEmpty) return;
+    _grid.commitEditing();
+    _redo.add(book.clone());
+    _grid.replaceWorkbook(_undo.removeLast());
+    _arrows = const [];
+    _markDirty();
+  }
+
+  void _redoStep() {
+    final book = _book;
+    if (book == null || _redo.isEmpty) return;
+    _grid.commitEditing();
+    _undo.add(book.clone());
+    _grid.replaceWorkbook(_redo.removeLast());
+    _markDirty();
+  }
+
+  /// Runs a change on the workbook with Undo, redraw and save.
+  bool _change(void Function(WorkbookModel book, SheetModel sheet) action, {bool structure = false, bool format = false}) {
+    final book = _book;
+    final sheet = _model;
+    if (book == null || sheet == null || !_editing) return false;
+    _grid.commitEditing();
+    if (!_allowed(sheet, structure: structure, format: format)) return false;
+    if (sheet.protection.on && !structure && !format && _cells(_sel).any((c) => book.isCellLocked(_sheet, c.$1, c.$2))) {
+      inform(context, 'Microsoft Excel',
+          'The cell or chart you\'re trying to change is on a protected sheet. To make a change, unprotect the sheet (REVIEW > Unprotect Sheet).');
+      return false;
+    }
+    _snapshot();
+    action(book, sheet);
+    sheet.touch();
+    _grid.refresh();
+    _markDirty();
+    return true;
+  }
+
+  /// Sheet protection blocks formatting and structure changes like Excel.
+  bool _allowed(SheetModel sheet, {bool structure = false, bool format = false}) {
+    if (!sheet.protection.on) return true;
+    final opts = sheet.protection.options;
+    if (format && opts['formatCells'] == '0') return true;
+    if (structure && (opts['insertRows'] == '0' || opts['deleteRows'] == '0')) return true;
+    if (format || structure) {
+      inform(context, 'Microsoft Excel',
+          'The cell or chart you\'re trying to change is on a protected sheet. To make a change, unprotect the sheet (REVIEW > Unprotect Sheet).');
+      return false;
+    }
+    return true;
+  }
+
+  bool _workbookAllowed() {
+    if (_book?.lockStructure != true) return true;
+    inform(context, 'Microsoft Excel', 'The workbook is protected. To change its sheets, unprotect it (REVIEW > Protect Workbook).');
+    return false;
+  }
+
+  void _snack(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  // -------------------------------------------------------------------------
+  // Selection helpers
+  // -------------------------------------------------------------------------
+
+  /// The selection trimmed to the used area when it covers whole rows or
+  /// columns.
+  CellRange get _sel {
+    final r = _range;
+    final m = _model;
+    if (m == null || r.cellCount <= 20000) return r;
+    final bottom = math.min(r.bottom, math.max(r.top, m.usedRows - 1));
+    final right = math.min(r.right, math.max(r.left, m.usedColumns - 1));
     return CellRange(r.top, r.left, bottom, right);
   }
 
-  /// Applies formats to many cells in one pass, then re-reads the file.
-  Future<void> _applyStyles(List<(int, int, Map<String, dynamic>)> cells) async {
-    if (cells.isEmpty) return;
-    try {
-      await _settle();
-      final file = await Services.store.absolute(_record.storedPath);
-      final bytes = await file.readAsBytes();
-      final patched = await compute(patchXlsxCells, <String, dynamic>{
-        'bytes': bytes.toList(),
-        'sheet': _sheet,
-        'cells': [
-          for (final (row, column, style) in cells)
-            {'row': row, 'column': column, 'mode': 'style', 'style': style},
-        ],
-      });
-      await _applyPatched(patched, '');
-    } catch (_) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Couldn\'t save changes')));
+  Iterable<(int, int)> _cells(CellRange r) sync* {
+    for (var row = r.top; row <= r.bottom; row++) {
+      for (var c = r.left; c <= r.right; c++) {
+        yield (row, c);
+      }
     }
   }
 
-  /// AutoSum like Excel: under a selected block, after a selected row, or
-  /// a guessed range above/left of the active cell for you to confirm.
-  void _autoSum(String fn) {
-    final model = _grid.sheetModel;
-    if (model == null) {
-      _openFormulaDialog(fn);
+  Map<String, dynamic> get _activeStyle => _model?.style(_row, _column) ?? const {};
+
+  void _style(Map<String, dynamic> patch) {
+    _change((book, sheet) => book.applyStyle(_sheet, _cells(_sel), patch), format: true);
+  }
+
+  bool get _wholeColumns => _range.top == 0 && _range.bottom >= 500;
+
+  // -------------------------------------------------------------------------
+  // Clipboard
+  // -------------------------------------------------------------------------
+
+  Future<void> _copy({bool cut = false}) async {
+    final m = _model;
+    if (m == null) return;
+    _grid.commitEditing();
+    _clip = copyBlock(m, _sheet, _sel, cut: cut);
+    await Clipboard.setData(ClipboardData(text: _clip!.inputs.map((r) => r.join('\t')).join('\n')));
+    _snack(cut ? 'Cut ${_sel.name}' : 'Copied ${_sel.name}');
+  }
+
+  Future<void> _paste({String what = 'all', bool transpose = false, bool skipBlanks = false}) async {
+    final book = _book;
+    if (book == null) return;
+    final clip = _clip;
+    if (clip != null) {
+      CellRange? pasted;
+      final ok = _change((book, sheet) {
+        pasted = pasteBlock(book, _sheet, clip, _range.top, _range.left, what: what, transpose: transpose, skipBlanks: skipBlanks);
+      });
+      if (ok && pasted != null) {
+        if (clip.cut) _clip = null;
+        _grid.select(pasted!);
+      }
       return;
     }
+    // Text from other apps: tabs and new lines split cells.
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text;
+    if (text == null || text.isEmpty) return;
+    final lines = text.replaceAll('\r\n', '\n').split('\n');
+    if (lines.length > 1 && lines.last.isEmpty) lines.removeLast();
+    final inputs = <(int, int), String>{};
+    for (var i = 0; i < lines.length; i++) {
+      final parts = lines[i].split('\t');
+      for (var j = 0; j < parts.length; j++) {
+        inputs[transpose ? (_range.top + j, _range.left + i) : (_range.top + i, _range.left + j)] = parts[j];
+      }
+    }
+    _change((book, sheet) => book.setCells(_sheet, inputs));
+  }
+
+  void _formatPainterTap() {
+    final m = _model;
+    if (m == null) return;
+    if (_painterMode != 0) {
+      setState(() {
+        _painterMode = 0;
+        _painterSource = null;
+      });
+      return;
+    }
+    setState(() {
+      _painterMode = 1;
+      _painterSource = copyBlock(m, _sheet, _sel);
+    });
+  }
+
+  void _formatPainterDouble() {
+    final m = _model;
+    if (m == null) return;
+    setState(() {
+      _painterMode = 2;
+      _painterSource = copyBlock(m, _sheet, _sel);
+    });
+  }
+
+  void _applyPainter(CellRange target) {
+    final src = _painterSource;
+    if (src == null) return;
+    final rows = src.styles.length, cols = src.styles.first.length;
+    final area = target.isSingle ? CellRange(target.top, target.left, target.top + rows - 1, target.left + cols - 1) : target;
+    _change((book, sheet) {
+      for (final (r, c) in _cells(area)) {
+        book.setStyleId(sheet, r, c, src.styles[(r - area.top) % rows][(c - area.left) % cols]);
+      }
+    }, format: true);
+    if (_painterMode == 1) setState(() => _painterMode = 0);
+  }
+
+  // -------------------------------------------------------------------------
+  // Font, alignment, number
+  // -------------------------------------------------------------------------
+
+  void _toggle(String key) => _style({key: _activeStyle[key] != true});
+
+  void _fontSizeStep(int direction) {
+    final current = (_activeStyle['fontSize'] as num?)?.toDouble() ?? 11;
+    double next;
+    if (direction > 0) {
+      next = kFontSizes.firstWhere((s) => s > current, orElse: () => current + 2);
+    } else {
+      next = kFontSizes.lastWhere((s) => s < current, orElse: () => math.max(1, current - 1));
+    }
+    _style({'fontSize': next});
+  }
+
+  String get _activeFormat => (_activeStyle['formatCode'] as String?) ?? 'General';
+
+  void _decimals(int delta) {
+    final value = _model?.value(_row, _column) ?? '';
+    _style({'formatCode': changeDecimals(_activeFormat, delta, value)});
+  }
+
+  void _borders(String preset) {
+    final r = _sel;
+    final side = {'style': _borderStyle, if (_borderColor != null) 'color': _borderColor};
+    Map<String, dynamic> thick = {'style': 'thick', if (_borderColor != null) 'color': _borderColor};
+    final groups = <String, List<(int, int)>>{};
+    final patches = <String, Map<String, dynamic>>{};
+    void add((int, int) cell, Map<String, dynamic> sides) {
+      if (sides.isEmpty) return;
+      final key = sides.toString();
+      patches[key] = {'borders': sides};
+      groups.putIfAbsent(key, () => []).add(cell);
+    }
+
+    for (final (row, c) in _cells(r)) {
+      final sides = <String, dynamic>{};
+      final top = row == r.top, bottom = row == r.bottom, left = c == r.left, right = c == r.right;
+      switch (preset) {
+        case 'bottom':
+          if (bottom) sides['bottom'] = side;
+        case 'top':
+          if (top) sides['top'] = side;
+        case 'left':
+          if (left) sides['left'] = side;
+        case 'right':
+          if (right) sides['right'] = side;
+        case 'none':
+          sides['all'] = null;
+        case 'all':
+          sides.addAll({'top': side, 'bottom': side, 'left': side, 'right': side});
+        case 'outside' || 'thickBox':
+          final s = preset == 'thickBox' ? thick : side;
+          if (top) sides['top'] = s;
+          if (bottom) sides['bottom'] = s;
+          if (left) sides['left'] = s;
+          if (right) sides['right'] = s;
+        case 'bottomDouble':
+          if (bottom) sides['bottom'] = {'style': 'double', if (_borderColor != null) 'color': _borderColor};
+        case 'thickBottom':
+          if (bottom) sides['bottom'] = thick;
+        case 'topBottom':
+          if (top) sides['top'] = side;
+          if (bottom) sides['bottom'] = side;
+        case 'topDoubleBottom':
+          if (top) sides['top'] = side;
+          if (bottom) sides['bottom'] = {'style': 'double', if (_borderColor != null) 'color': _borderColor};
+      }
+      add((row, c), sides);
+    }
+    _change((book, sheet) {
+      groups.forEach((key, cells) => book.applyStyle(_sheet, cells, patches[key]!));
+    }, format: true);
+  }
+
+  Future<void> _merge(String kind) async {
+    final m = _model;
+    if (m == null) return;
+    final r = _sel;
+    if (kind == 'unmerge') {
+      _change((book, sheet) {
+        sheet.merges.removeWhere((x) => x.intersects(r));
+        sheet.reindexMerges();
+      }, format: true);
+      return;
+    }
+    if (r.isSingle) return;
+    final pieces = kind == 'across' ? [for (var row = r.top; row <= r.bottom; row++) CellRange(row, r.left, row, r.right)] : [r];
+    var values = 0;
+    for (final p in pieces) {
+      var count = 0;
+      for (final (row, c) in _cells(p)) {
+        if (m.input(row, c).isNotEmpty) count++;
+      }
+      if (count > 1) values++;
+    }
+    if (values > 0 &&
+        !await confirm(context, 'Merge Cells', 'Merging cells only keeps the upper-left value and discards other values.')) {
+      return;
+    }
+    _change((book, sheet) {
+      sheet.merges.removeWhere((x) => x.intersects(r));
+      final clear = <(int, int), String>{};
+      for (final p in pieces) {
+        if (p.isSingle) continue;
+        sheet.merges.add(p);
+        for (final (row, c) in _cells(p)) {
+          if ((row != p.top || c != p.left) && sheet.input(row, c).isNotEmpty) clear[(row, c)] = '';
+        }
+      }
+      sheet.reindexMerges();
+      if (clear.isNotEmpty) book.setCells(_sheet, clear);
+      if (kind == 'center') book.applyStyle(_sheet, [(r.top, r.left)], {'align': 'center'});
+    }, format: true);
+  }
+
+  Future<void> _formatCells({int tab = 0}) async {
+    final m = _model;
+    if (m == null) return;
+    final patch = await showFormatCellsDialog(context, _activeStyle, sample: m.value(_row, _column).isEmpty ? '1234.5' : m.value(_row, _column), initialTab: tab);
+    if (patch == null || patch.isEmpty) return;
+    if (patch.containsKey('fontName')) patch.remove('fontFamily');
+    _style(patch);
+  }
+
+  void _cellStyle(String name) {
+    const presets = <String, Map<String, dynamic>>{
+      'Good': {'fill': 'C6EFCE', 'color': '006100'},
+      'Bad': {'fill': 'FFC7CE', 'color': '9C0006'},
+      'Neutral': {'fill': 'FFEB9C', 'color': '9C5700'},
+      'Title': {'fontSize': 18, 'color': '44546A', 'bold': false},
+      'Heading 1': {'fontSize': 15, 'bold': true, 'color': '44546A', 'borders': {'bottom': {'style': 'thick', 'color': '4472C4'}}},
+      'Heading 2': {'fontSize': 13, 'bold': true, 'color': '44546A', 'borders': {'bottom': {'style': 'thick', 'color': 'A2B8E1'}}},
+      'Total': {'bold': true, 'borders': {'top': {'style': 'thin', 'color': '4472C4'}, 'bottom': {'style': 'double', 'color': '4472C4'}}},
+      'Input': {'fill': 'FFCC99', 'color': '3F3F76', 'borders': {'top': {'style': 'thin', 'color': '7F7F7F'}, 'bottom': {'style': 'thin', 'color': '7F7F7F'}, 'left': {'style': 'thin', 'color': '7F7F7F'}, 'right': {'style': 'thin', 'color': '7F7F7F'}}},
+      'Output': {'fill': 'F2F2F2', 'color': '3F3F3F', 'bold': true, 'borders': {'top': {'style': 'thin', 'color': '3F3F3F'}, 'bottom': {'style': 'thin', 'color': '3F3F3F'}, 'left': {'style': 'thin', 'color': '3F3F3F'}, 'right': {'style': 'thin', 'color': '3F3F3F'}}},
+      'Calculation': {'fill': 'F2F2F2', 'color': 'FA7D00', 'bold': true, 'borders': {'top': {'style': 'thin', 'color': '7F7F7F'}, 'bottom': {'style': 'thin', 'color': '7F7F7F'}, 'left': {'style': 'thin', 'color': '7F7F7F'}, 'right': {'style': 'thin', 'color': '7F7F7F'}}},
+      'Note': {'fill': 'FFFFCC', 'borders': {'top': {'style': 'thin', 'color': 'B2B2B2'}, 'bottom': {'style': 'thin', 'color': 'B2B2B2'}, 'left': {'style': 'thin', 'color': 'B2B2B2'}, 'right': {'style': 'thin', 'color': 'B2B2B2'}}},
+      'Warning Text': {'color': 'FF0000'},
+      'Comma': {'formatCode': '_(* #,##0.00_);_(* \\(#,##0.00\\);_(* "-"??_);_(@_)'},
+      'Currency': {'formatCode': '_("\$"* #,##0.00_);_("\$"* \\(#,##0.00\\);_("\$"* "-"??_);_(@_)'},
+      'Percent': {'formatCode': '0%'},
+    };
+    if (name == 'Normal') {
+      _change((book, sheet) {
+        for (final (r, c) in _cells(_sel)) {
+          book.setStyleId(sheet, r, c, null);
+        }
+      }, format: true);
+      return;
+    }
+    final patch = presets[name];
+    if (patch != null) _style(Map<String, dynamic>.from(patch));
+  }
+
+  // -------------------------------------------------------------------------
+  // Cells: insert, delete, size, hide
+  // -------------------------------------------------------------------------
+
+  void _insertRows() {
+    final r = _sel;
+    _change((book, sheet) => shiftCells(book, _sheet, rows: true, at: r.top, count: r.rowCount), structure: true);
+  }
+
+  void _insertColumns() {
+    final r = _sel;
+    _change((book, sheet) => shiftCells(book, _sheet, rows: false, at: r.left, count: r.columnCount), structure: true);
+  }
+
+  void _deleteRows() {
+    final r = _sel;
+    _change((book, sheet) => shiftCells(book, _sheet, rows: true, at: r.top, count: -r.rowCount), structure: true);
+  }
+
+  void _deleteColumns() {
+    final r = _sel;
+    _change((book, sheet) => shiftCells(book, _sheet, rows: false, at: r.left, count: -r.columnCount), structure: true);
+  }
+
+  Future<void> _insertCellsDialog({required bool delete}) async {
+    final choice = await pickOne(context, delete ? 'Delete' : 'Insert', ['Entire row', 'Entire column'], selected: _wholeColumns ? 1 : 0);
+    if (choice == null) return;
+    if (delete) {
+      choice == 0 ? _deleteRows() : _deleteColumns();
+    } else {
+      choice == 0 ? _insertRows() : _insertColumns();
+    }
+  }
+
+  Future<void> _columnWidth() async {
+    final m = _model;
+    if (m == null) return;
+    final width = await askNumber(context, 'Column Width', 'Column width', m.colWidths[_column] ?? m.defaultColWidth ?? 8.43, max: 255);
+    if (width == null) return;
+    final r = _sel;
+    _change((book, sheet) {
+      for (var c = r.left; c <= r.right; c++) {
+        sheet.colWidths[c] = width;
+        if (width == 0) {
+          sheet.hiddenCols.add(c);
+        } else {
+          sheet.hiddenCols.remove(c);
+        }
+      }
+    }, format: true);
+  }
+
+  Future<void> _rowHeight() async {
+    final m = _model;
+    if (m == null) return;
+    final height = await askNumber(context, 'Row Height', 'Row height', m.rowHeights[_row] ?? m.defaultRowHeight ?? 15, max: 409);
+    if (height == null) return;
+    final r = _sel;
+    _change((book, sheet) {
+      for (var row = r.top; row <= r.bottom; row++) {
+        sheet.rowHeights[row] = height;
+        if (height == 0) {
+          sheet.hiddenRows.add(row);
+        } else {
+          sheet.hiddenRows.remove(row);
+        }
+      }
+    }, format: true);
+  }
+
+  double _textWidthPx(String text, Map<String, dynamic>? style) {
+    final pt = (style?['fontSize'] as num?)?.toDouble() ?? 11;
+    final painter = TextPainter(
+      text: TextSpan(
+        text: text,
+        style: TextStyle(fontSize: pt * 96 / 72, fontWeight: style?['bold'] == true ? FontWeight.w700 : FontWeight.w400, fontFamily: style?['fontFamily'] as String?),
+      ),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+    )..layout();
+    final w = painter.width;
+    painter.dispose();
+    return w;
+  }
+
+  void _autoFitColumns() {
+    final m = _model;
+    if (m == null) return;
+    final r = _range;
+    final bottom = math.min(m.usedRows - 1, 3000);
+    _change((book, sheet) {
+      for (var c = r.left; c <= math.min(r.right, math.max(r.left, m.usedColumns - 1)); c++) {
+        var widest = 0.0;
+        for (var row = 0; row <= bottom; row++) {
+          if (!_wholeColumns && (row < r.top || row > r.bottom)) continue;
+          if (sheet.mergeAt(row, c) != null) continue;
+          final text = cellDisplayText(sheet, row, c);
+          if (text.isEmpty) continue;
+          widest = math.max(widest, _textWidthPx(text, sheet.style(row, c)));
+        }
+        if (widest > 0) sheet.colWidths[c] = double.parse(((widest + 12) / 7).clamp(1, 255).toStringAsFixed(2));
+      }
+    }, format: true);
+  }
+
+  void _autoFitRows() {
+    final m = _model;
+    if (m == null) return;
+    final r = _sel;
+    _change((book, sheet) {
+      for (var row = r.top; row <= math.min(r.bottom, sheet.usedRows - 1); row++) {
+        var tallest = 0.0;
+        for (var c = 0; c < (row < sheet.rows.length ? sheet.rows[row].length : 0); c++) {
+          final text = cellDisplayText(sheet, row, c);
+          if (text.isEmpty) continue;
+          final style = sheet.style(row, c);
+          final pt = (style?['fontSize'] as num?)?.toDouble() ?? 11;
+          var lines = text.split('\n').length;
+          if (style?['wrap'] == true) {
+            final colPx = excelWidthPx(sheet.colWidths[c] ?? sheet.defaultColWidth ?? 8.43);
+            lines = math.max(lines, (_textWidthPx(text, style) / math.max(10, colPx - 6)).ceil());
+          }
+          tallest = math.max(tallest, lines * pt * 1.32);
+        }
+        final base = sheet.defaultRowHeight ?? 15;
+        if (tallest <= base + 0.1) {
+          sheet.rowHeights.remove(row);
+        } else {
+          sheet.rowHeights[row] = double.parse(tallest.toStringAsFixed(2));
+        }
+      }
+    }, format: true);
+  }
+
+  static double excelWidthPx(double width) => width * 7 + 5;
+
+  void _hide({required bool rows, required bool hide}) {
+    final r = _sel;
+    _change((book, sheet) {
+      if (rows) {
+        for (var row = r.top; row <= r.bottom; row++) {
+          hide ? sheet.hiddenRows.add(row) : sheet.hiddenRows.remove(row);
+        }
+        if (!hide) {
+          // Unhide also the rows between the selection's ends.
+          sheet.hiddenRows.removeWhere((x) => x >= r.top - 1 && x <= r.bottom + 1 && r.rowCount > 1);
+        }
+      } else {
+        for (var c = r.left; c <= r.right; c++) {
+          hide ? sheet.hiddenCols.add(c) : sheet.hiddenCols.remove(c);
+          if (!hide && (sheet.colWidths[c] ?? 1) == 0) sheet.colWidths.remove(c);
+        }
+      }
+    }, format: true);
+  }
+
+  // -------------------------------------------------------------------------
+  // Editing group: AutoSum, Fill, Clear, Sort & Filter, Find
+  // -------------------------------------------------------------------------
+
+  void _autoSum(String fn) {
+    final m = _model;
+    if (m == null) return;
     final r = _range;
     if (!r.isSingle && r.rowCount > 1) {
-      _grid.setCells({
-        for (var c = r.left; c <= r.right; c++)
-          (r.bottom + 1, c): '=$fn(${CellRange(r.top, c, r.bottom, c).name})',
-      });
+      _change((book, sheet) => book.setCells(_sheet, {
+            for (var c = r.left; c <= r.right; c++) (r.bottom + 1, c): '=$fn(${CellRange(r.top, c, r.bottom, c).name})',
+          }));
       _grid.select(CellRange(r.bottom + 1, r.left, r.bottom + 1, r.right));
       return;
     }
     if (!r.isSingle) {
-      _grid.setCells({(r.top, r.right + 1): '=$fn(${r.name})'});
+      _change((book, sheet) => book.setCells(_sheet, {(r.top, r.right + 1): '=$fn(${r.name})'}));
       _grid.select(CellRange.cell(r.top, r.right + 1));
       return;
     }
-    bool numeric(int row, int column) => parseNumber(model.value(row, column)) != null;
+    bool numeric(int row, int column) => parseNumber(m.value(row, column)) != null;
     CellRange? guess;
     var top = _row - 1;
     while (top >= 0 && numeric(top, _column)) {
@@ -253,3085 +671,1720 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
       }
       if (left < _column - 1) guess = CellRange(_row, left + 1, _row, _column - 1);
     }
-    if (guess == null) {
-      _openFormulaDialog(fn);
+    _grid.beginEdit(guess == null ? '=$fn(' : '=$fn(${guess.name})');
+  }
+
+  void _fill(String direction) {
+    final r = _sel;
+    switch (direction) {
+      case 'down':
+        if (r.rowCount < 2) return;
+        _change((book, sheet) => fillRange(book, _sheet, CellRange(r.top, r.left, r.top, r.right), r, copyOnly: true));
+      case 'right':
+        if (r.columnCount < 2) return;
+        _change((book, sheet) => fillRange(book, _sheet, CellRange(r.top, r.left, r.bottom, r.left), r, copyOnly: true));
+      case 'up':
+        if (r.rowCount < 2) return;
+        _change((book, sheet) => fillRange(book, _sheet, CellRange(r.bottom, r.left, r.bottom, r.right), r, copyOnly: true));
+      case 'left':
+        if (r.columnCount < 2) return;
+        _change((book, sheet) => fillRange(book, _sheet, CellRange(r.top, r.right, r.bottom, r.right), r, copyOnly: true));
+    }
+  }
+
+  Future<void> _fillSeriesDialog() async {
+    final r = _sel;
+    final result = await showSeriesDialog(context, columns: r.rowCount >= r.columnCount);
+    if (result == null) return;
+    final (columns, type, step, stop, unit) = result;
+    _change((book, sheet) => fillSeries(book, _sheet, r, columns: columns, step: step, stop: stop, growth: type == 'growth', dateUnit: unit));
+  }
+
+  void _clear(String what) {
+    final r = _sel;
+    _change((book, sheet) {
+      final keys = [for (final (row, c) in _cells(r)) cellName(row, c)];
+      if (what == 'all' || what == 'contents') {
+        final inputs = <(int, int), String>{};
+        for (final (row, c) in _cells(r)) {
+          if (sheet.input(row, c).isNotEmpty) inputs[(row, c)] = '';
+        }
+        if (inputs.isNotEmpty) book.setCells(_sheet, inputs, interpret: false);
+      }
+      if (what == 'all' || what == 'formats') {
+        for (final (row, c) in _cells(r)) {
+          book.setStyleId(sheet, row, c, null);
+        }
+        sheet.merges.removeWhere((m) => m.intersects(r) && what == 'formats');
+        sheet.reindexMerges();
+      }
+      if (what == 'all' || what == 'notes') keys.forEach(sheet.notes.remove);
+      if (what == 'all' || what == 'links') keys.forEach(sheet.links.remove);
+    }, format: what == 'formats');
+  }
+
+  CellRange _sortRegion() {
+    final m = _model!;
+    if (!_range.isSingle) return _sel;
+    final f = m.autoFilter;
+    if (f != null && f.range.contains(_row, _column)) return f.range;
+    return currentRegion(m, _row, _column);
+  }
+
+  void _quickSort(bool ascending) {
+    final m = _model;
+    if (m == null) return;
+    final region = _sortRegion();
+    final headers = m.autoFilter?.range == region || guessHeaders(m, region);
+    final col = _column.clamp(region.left, region.right);
+    _change((book, sheet) {
+      sortRange(book, _sheet, region, [(col, ascending)], hasHeader: headers);
+      if (sheet.autoFilter != null) applyAutoFilter(sheet);
+    }, structure: true);
+  }
+
+  Future<void> _customSort() async {
+    final m = _model;
+    if (m == null) return;
+    final region = _sortRegion();
+    final headers = guessHeaders(m, region);
+    final columns = [
+      for (var c = region.left; c <= region.right; c++)
+        (c, headers && m.value(region.top, c).isNotEmpty ? m.value(region.top, c) : 'Column ${columnName(c)}'),
+    ];
+    final result = await showSortDialog(context, columns, headers);
+    if (result == null) return;
+    _change((book, sheet) {
+      sortRange(book, _sheet, region, result.$1, hasHeader: result.$2);
+      if (sheet.autoFilter != null) applyAutoFilter(sheet);
+    }, structure: true);
+    _grid.select(region);
+  }
+
+  void _toggleFilter() {
+    final m = _model;
+    if (m == null) return;
+    if (m.autoFilter != null) {
+      _change((book, sheet) => removeAutoFilter(sheet));
       return;
     }
-    _grid.beginEdit('=$fn(${guess.name})');
+    final region = _range.isSingle ? currentRegion(m, _row, _column) : _sel;
+    _change((book, sheet) => sheet.autoFilter = AutoFilterModel(region));
   }
 
-  /// ساختن برگهٔ تازه با دکمهٔ «+» پایین جدول؛ نام خودکار مثل Sheet1.
-  Future<void> _addSheet() async {
-    if (_busy || !_canEdit) return;
-    setState(() => _busy = true);
-    try {
-      await _settle();
-      final file = await Services.store.absolute(_record.storedPath);
-      final bytes = await file.readAsBytes();
-      final result = await compute(addXlsxSheet, <String, dynamic>{
-        'bytes': bytes.toList(),
-        'name': '',
-      });
-      if (!mounted) return;
-      if (result['ok'] != true) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(_failureText(result))));
-        return;
-      }
-      final index = (result['index'] as int?) ?? 0;
-      await _applyPatched(
-        (result['bytes'] as List).cast<int>(),
-        'Sheet added',
-      );
-      if (!mounted) return;
-      setState(() {
-        _sheet = index;
-        _row = 0;
-        _column = 0;
-      });
-      _grid.showSheet(index);
-    } catch (_) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Couldn\'t complete the operation')));
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  bool get _canEdit => _record.ext == 'xlsx' || _record.ext == 'xlsm';
-
-  String _columnLabel(int index) {
-    var name = '';
-    var value = index;
-    do {
-      name = String.fromCharCode(65 + (value % 26)) + name;
-      value = value ~/ 26 - 1;
-    } while (value >= 0);
-    return name;
-  }
-
-  /// یک عملیات ویرایشی روی بایت‌های فایل انجام می‌دهد و نتیجه را ذخیره می‌کند.
-  Future<bool> _runSheetOp(
-    Future<Map<String, dynamic>> Function(Map<String, dynamic>) operation,
-    Map<String, dynamic> extra,
-    String successMessage,
-  ) async {
-    if (_busy) return false;
-    setState(() => _busy = true);
-    try {
-      await _settle();
-      final file = await Services.store.absolute(_record.storedPath);
-      final bytes = await file.readAsBytes();
-      final result = await operation(<String, dynamic>{
-        'bytes': bytes.toList(),
-        'sheet': _sheet,
-        ...extra,
-      });
-      if (!mounted) return false;
-      if (result['ok'] != true) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(_failureText(result))),
-        );
-        return false;
-      }
-      await _applyPatched(
-        (result['bytes'] as List).cast<int>(),
-        successMessage,
-      );
-      return true;
-    } catch (_) {
-      if (!mounted) return false;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Couldn\'t complete the operation')));
-      return false;
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  String _failureText(Map<String, dynamic> result) {
-    switch (result['reason']) {
-      case 'complex':
-        return 'This sheet has formulas, merged cells or tables; '
-            'this operation is not supported on it.';
-      case 'name':
-        return 'The name is empty or already used by another sheet.';
-      case 'overlap':
-        return 'This range overlaps other merged cells.';
-      case 'range':
-        return 'Enter a valid range (e.g. A1:B2).';
-      default:
-        if (result['count'] == 0) return 'No matches found';
-        return 'Couldn\'t complete the operation';
-    }
-  }
-
-  Future<void> _openStyleDialog() async {
-    Map<String, dynamic> current = const {
-      'bold': false,
-      'italic': false,
-      'underline': false,
-      'color': null,
-      'fill': null,
-      'align': null,
-      'percent': false,
-      'fontSize': null,
-      'fontFamily': null,
-      'wrap': false,
-      'border': false,
-      'numberFormat': 'general',
-    };
-    try {
-      await _settle();
-      final file = await Services.store.absolute(_record.storedPath);
-      final bytes = await file.readAsBytes();
-      current = await compute(readXlsxCellStyle, <String, dynamic>{
-        'bytes': bytes.toList(),
-        'sheet': _sheet,
-        'row': _row,
-        'column': _column,
-      });
-    } catch (_) {}
-    if (!mounted) return;
-    var bold = current['bold'] == true;
-    var italic = current['italic'] == true;
-    var underline = current['underline'] == true;
-    var fontSize = (current['fontSize'] as num?)?.toDouble();
-    var numberFormat = current['percent'] == true
-        ? 'percent'
-        : ((current['numberFormat'] as String?) ?? 'general');
-    var fontFamily = current['fontFamily'] as String?;
-    var wrap = current['wrap'] == true;
-    var border = current['border'] == true;
-    var align = (current['align'] as String?) ?? '';
-    var color = current['color'] as String?;
-    var fill = current['fill'] as String?;
-    const colors = <String>[
-      '1E2B24',
-      'C0392B',
-      'D4A017',
-      '1F7A4D',
-      '217346',
-      '2F6FCC',
-      '7030A0',
-    ];
-    const fills = <String>[
-      'FFF2CC',
-      'E6F2EC',
-      'FDE2E1',
-      'E8F0FE',
-      'F3E8FD',
-      'EDEDED',
-    ];
-    final saved = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, setDialogState) {
-          Widget chip(String label, bool active, VoidCallback onTap) {
-            return Padding(
-              padding: const EdgeInsetsDirectional.only(end: 4, bottom: 4),
-              child: GestureDetector(
-                onTap: onTap,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 6,
-                  ),
-                  decoration: BoxDecoration(
-                    color: active ? AppTheme.primary : const Color(0xFFF3F6F4),
-                    borderRadius: BorderRadius.circular(9),
-                  ),
-                  child: Text(
-                    label,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w700,
-                      color: active ? Colors.white : const Color(0xFF44544B),
-                    ),
-                  ),
-                ),
-              ),
-            );
-          }
-
-          Widget swatch(String hex, bool active, VoidCallback onTap) {
-            return Padding(
-              padding: const EdgeInsetsDirectional.only(end: 6, bottom: 6),
-              child: GestureDetector(
-                onTap: onTap,
-                child: Container(
-                  width: 26,
-                  height: 26,
-                  decoration: BoxDecoration(
-                    color: _hexColor(hex),
-                    borderRadius: BorderRadius.circular(7),
-                    border: Border.all(
-                      color:
-                          active ? AppTheme.primary : const Color(0xFFDDE3DE),
-                      width: active ? 2.5 : 1,
-                    ),
-                  ),
-                ),
-              ),
-            );
-          }
-
-          return AlertDialog(
-            title: Text('Format Cells (${_range.isSingle ? _cellName(_column, _row) : _range.name})'),
-            content: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Wrap(
-                    children: [
-                      chip('Bold', bold, () {
-                        setDialogState(() => bold = !bold);
-                      }),
-                      chip('Italic', italic, () {
-                        setDialogState(() => italic = !italic);
-                      }),
-                      chip('Underline', underline, () {
-                        setDialogState(() => underline = !underline);
-                      }),
-                      chip('Wrap Text', wrap, () {
-                        setDialogState(() => wrap = !wrap);
-                      }),
-                      chip('Borders', border, () {
-                        setDialogState(() => border = !border);
-                      }),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  const Text('Font Size',
-                      style: TextStyle(
-                          fontSize: 11.5, fontWeight: FontWeight.w700)),
-                  const SizedBox(height: 4),
-                  Wrap(
-                    children: [
-                      for (final size in const [10, 11, 12, 14, 16, 18])
-                        chip('$size', fontSize == size, () {
-                          setDialogState(() {
-                            fontSize = fontSize == size ? null : size.toDouble();
-                          });
-                        }),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  const Text('Font',
-                      style: TextStyle(
-                          fontSize: 11.5, fontWeight: FontWeight.w700)),
-                  const SizedBox(height: 4),
-                  Wrap(
-                    children: [
-                      chip('Default', fontFamily == null, () {
-                        setDialogState(() => fontFamily = null);
-                      }),
-                      for (final font in const [
-                        'Arial',
-                        'Calibri',
-                        'Tahoma',
-                        'Vazirmatn',
-                      ])
-                        chip(font, fontFamily == font, () {
-                          setDialogState(() => fontFamily = font);
-                        }),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  const Text('Number Format',
-                      style: TextStyle(
-                          fontSize: 11.5, fontWeight: FontWeight.w700)),
-                  const SizedBox(height: 4),
-                  Wrap(
-                    children: [
-                      chip('General', numberFormat == 'general', () {
-                        setDialogState(() => numberFormat = 'general');
-                      }),
-                      chip('Percentage', numberFormat == 'percent', () {
-                        setDialogState(() => numberFormat = 'percent');
-                      }),
-                      chip('Number (1,000)', numberFormat == 'thousands', () {
-                        setDialogState(() => numberFormat = 'thousands');
-                      }),
-                      chip('Number (0.00)', numberFormat == 'decimal', () {
-                        setDialogState(() => numberFormat = 'decimal');
-                      }),
-                      chip('Currency', numberFormat == 'currency', () {
-                        setDialogState(() => numberFormat = 'currency');
-                      }),
-                      chip('Date', numberFormat == 'date', () {
-                        setDialogState(() => numberFormat = 'date');
-                      }),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  Wrap(
-                    children: [
-                      chip('Right', align == 'right', () {
-                        setDialogState(
-                            () => align = align == 'right' ? '' : 'right');
-                      }),
-                      chip('Center', align == 'center', () {
-                        setDialogState(
-                            () => align = align == 'center' ? '' : 'center');
-                      }),
-                      chip('Left', align == 'left', () {
-                        setDialogState(
-                            () => align = align == 'left' ? '' : 'left');
-                      }),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  const Text('Font Color',
-                      style: TextStyle(
-                          fontSize: 11.5, fontWeight: FontWeight.w700)),
-                  const SizedBox(height: 4),
-                  Wrap(
-                    children: [
-                      for (final hex in colors)
-                        swatch(hex, color == hex, () {
-                          setDialogState(
-                              () => color = color == hex ? null : hex);
-                        }),
-                    ],
-                  ),
-                  const Text('Fill Color',
-                      style: TextStyle(
-                          fontSize: 11.5, fontWeight: FontWeight.w700)),
-                  const SizedBox(height: 4),
-                  Wrap(
-                    children: [
-                      for (final hex in fills)
-                        swatch(hex, fill == hex, () {
-                          setDialogState(() => fill = fill == hex ? null : hex);
-                        }),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(dialogContext, false),
-                child: const Text('Cancel'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(dialogContext, true),
-                child: const Text('OK'),
-              ),
-            ],
-          );
-        },
-      ),
-    );
-    if (saved != true) return;
-    await _saveCellStyle({
-      'bold': bold,
-      'italic': italic,
-      'underline': underline,
-      'fontSize': fontSize,
-      'fontFamily': fontFamily,
-      'wrap': wrap,
-      'border': border,
-      'numberFormat': numberFormat,
-      'align': align.isEmpty ? null : align,
-      'color': color,
-      'fill': fill,
+  void _clearFilter() {
+    _change((book, sheet) {
+      sheet.autoFilter?.columns.clear();
+      applyAutoFilter(sheet);
     });
   }
 
-  /// Applies a format to every selected cell.
-  Future<void> _saveCellStyle(Map<String, dynamic> style) async {
-    final r = _limitedRange();
-    await _applyStyles([
-      for (var row = r.top; row <= r.bottom; row++)
-        for (var column = r.left; column <= r.right; column++) (row, column, style),
-    ]);
+  void _reapplyFilter() => _change((book, sheet) => applyAutoFilter(sheet));
+
+  Future<void> _onFilterButton(int sheetIndex, int column, Offset position) async {
+    final m = _model;
+    final f = m?.autoFilter;
+    if (m == null || f == null) return;
+    final offset = column - f.range.left;
+    final (values, blanks) = filterValues(m, f, offset);
+    var numbers = 0, texts = 0;
+    for (var r = f.range.top + 1; r <= f.range.bottom; r++) {
+      final v = m.value(r, column);
+      if (v.isEmpty) continue;
+      parseNumber(v) != null ? numbers++ : texts++;
+    }
+    final numeric = numbers > texts;
+    final label = m.value(f.range.top, column).isEmpty ? 'Column ${columnName(column)}' : m.value(f.range.top, column);
+    final choice = await showFilterMenu(context, label, values, blanks, f.columns[offset], numeric: numeric);
+    if (choice == null || !mounted) return;
+    FilterSpec? spec = choice.spec;
+    switch (choice.action) {
+      case 'sortAsc' || 'sortDesc':
+        _change((book, sheet) {
+          sortRange(book, _sheet, f.range, [(column, choice.action == 'sortAsc')], hasHeader: true);
+          applyAutoFilter(sheet);
+        }, structure: true);
+        return;
+      case 'clear':
+        _change((book, sheet) {
+          f.columns.remove(offset);
+          applyAutoFilter(sheet);
+        });
+        return;
+      case 'custom':
+        spec = await showCustomFilterDialog(context, numeric: numeric);
+      case 'top10':
+        spec = await showTop10Dialog(context);
+    }
+    if (spec == null) return;
+    final chosen = spec;
+    _change((book, sheet) {
+      f.columns[offset] = chosen;
+      applyAutoFilter(sheet);
+    });
   }
 
-  Future<void> _openNumberDialog({
-    required String title,
-    required String label,
-    required String initial,
-    required ValueChanged<String> onConfirm,
-  }) async {
-    final controller = TextEditingController(text: initial);
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text(title),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          keyboardType: TextInputType.number,
-          decoration: InputDecoration(labelText: label),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('OK'),
-          ),
-        ],
-      ),
+  // FindReplaceHost --------------------------------------------------------
+
+  @override
+  String findNext(String query, FindOptions options) {
+    final book = _book;
+    if (book == null || query.isEmpty) return '';
+    final all = findAll(query, options);
+    if (all.isEmpty) return 'Microsoft Excel cannot find the data you\'re searching for.';
+    final next = all.firstWhere(
+      (h) => h.$1 > _sheet || (h.$1 == _sheet && (h.$2 > _row || (h.$2 == _row && h.$3 > _column))),
+      orElse: () => all.first,
     );
-    final text = controller.text.trim();
-    controller.dispose();
-    if (confirmed == true && text.isNotEmpty) onConfirm(text);
+    goTo(next);
+    return cellLabel(next);
   }
 
-  void _changeColumnWidth() {
-    _openNumberDialog(
-      title: 'Column Width (${_columnLabel(_column)})',
-      label: 'Width (characters)',
-      initial: formatNumber(
-        _grid.sheetModel?.colWidths[_column] ??
-            _grid.sheetModel?.defaultColWidth ??
-            8.43,
-      ),
-      onConfirm: (text) {
-        final width = double.tryParse(DualDate.persianDigits(text));
-        if (width == null) return;
-        _runSheetOp(
-          (args) => compute(setXlsxColumnWidth, args),
-          {'column': _column, 'width': width},
-          '',
-        );
-      },
-    );
+  @override
+  List<(int, int, int)> findAll(String query, FindOptions options) {
+    final book = _book;
+    if (book == null) return const [];
+    return findAllCells(book, _sheet, query, options);
   }
 
-  void _changeRowHeight() {
-    _openNumberDialog(
-      title: 'Row Height (row ${_row + 1})',
-      label: 'Height (points)',
-      initial: formatNumber(
-        _grid.sheetModel?.rowHeights[_row] ??
-            _grid.sheetModel?.defaultRowHeight ??
-            15,
-      ),
-      onConfirm: (text) {
-        final height = double.tryParse(DualDate.persianDigits(text));
-        if (height == null) return;
-        _runSheetOp(
-          (args) => compute(setXlsxRowHeight, args),
-          {'row': _row, 'height': height},
-          '',
-        );
-      },
-    );
+  @override
+  String cellLabel((int, int, int) cell) {
+    final book = _book!;
+    final (s, r, c) = cell;
+    return '${book.sheets[s].name}!${cellName(r, c)}   ${book.sheets[s].input(r, c)}';
   }
 
-  Future<void> _openAddSheetDialog() async {
-    final controller = TextEditingController();
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Insert Sheet'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          decoration: const InputDecoration(labelText: 'Sheet name'),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('OK'),
-          ),
-        ],
-      ),
-    );
-    final name = controller.text.trim();
-    controller.dispose();
-    if (confirmed != true || name.isEmpty) return;
-    await _runSheetOp(
-      (args) => compute(addXlsxSheet, args),
-      {'name': name},
-      'Sheet added',
-    );
+  @override
+  void goTo((int, int, int) cell) {
+    final (s, r, c) = cell;
+    if (s != _sheet) _grid.showSheet(s);
+    Future<void>.delayed(const Duration(milliseconds: 30), () => _grid.select(CellRange.cell(r, c)));
   }
 
-  Future<void> _openMergeDialog() async {
-    if (!_range.isSingle) {
-      await _runSheetOp(
-        (args) => compute(mergeXlsxCells, args),
-        {'range': _range.name},
-        '',
-      );
+  @override
+  String replaceCurrent(String query, String replacement, FindOptions options) {
+    final m = _model;
+    if (m == null) return '';
+    final next = replaceInCell(m.input(_row, _column), query, replacement, options);
+    if (next != null) {
+      _change((book, sheet) => book.setCells(_sheet, {(_row, _column): next}));
+    }
+    return findNext(query, options);
+  }
+
+  @override
+  int replaceAll(String query, String replacement, FindOptions options) {
+    final book = _book;
+    if (book == null || query.isEmpty) return 0;
+    final hits = findAllCells(book, _sheet, query, options);
+    if (hits.isEmpty) return 0;
+    var count = 0;
+    _change((book, sheet) {
+      final bySheet = <int, Map<(int, int), String>>{};
+      for (final (s, r, c) in hits) {
+        if (book.sheets[s].protection.on && book.isCellLocked(s, r, c)) continue;
+        final next = replaceInCell(book.sheets[s].input(r, c), query, replacement, options);
+        if (next == null) continue;
+        bySheet.putIfAbsent(s, () => {})[(r, c)] = next;
+        count++;
+      }
+      bySheet.forEach((s, inputs) => book.setCells(s, inputs));
+    });
+    return count;
+  }
+
+  Future<void> _goToDialog() async {
+    final text = await askText(context, 'Go To', 'Reference (e.g. B7, A1:C5 or a name)', initial: _range.name);
+    if (text == null) return;
+    var t = text.trim();
+    final named = _book?.definedNameValue(t, _sheet);
+    if (named != null) t = named;
+    var sheet = _sheet;
+    final bang = t.lastIndexOf('!');
+    if (bang > 0) {
+      var name = t.substring(0, bang);
+      if (name.startsWith("'")) name = name.substring(1, name.length - 1).replaceAll("''", "'");
+      sheet = _book?.sheetIndex(name) ?? -1;
+      t = t.substring(bang + 1);
+    }
+    final range = CellRange.tryParse(t.toUpperCase());
+    if (range == null || sheet < 0) {
+      _snack('Reference isn\'t valid.');
       return;
     }
-    final defaultRange =
-        '${_columnLabel(_column)}${_row + 1}:${_columnLabel(_column + 1)}${_row + 1}';
-    final controller = TextEditingController(text: defaultRange);
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Merge Cells'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          textDirection: TextDirection.ltr,
-          decoration: const InputDecoration(
-            labelText: 'Range (e.g. A1:B2)',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('Merge'),
-          ),
-        ],
-      ),
-    );
-    final range = controller.text.trim().toUpperCase();
-    controller.dispose();
-    if (confirmed != true || range.isEmpty) return;
-    await _runSheetOp(
-      (args) => compute(mergeXlsxCells, args),
-      {'range': range},
-      '',
-    );
+    if (sheet != _sheet) _grid.showSheet(sheet);
+    Future<void>.delayed(const Duration(milliseconds: 30), () => _grid.select(range));
   }
 
-  /// نام توابع پشتیبانی‌شده و توضیح کوتاه فارسی برای کادر Insert Function.
-  static List<(String, String)> get _formulaHelp => [
-        for (final entry in formulaFunctions.entries) (entry.key, entry.value),
-      ];
+  // -------------------------------------------------------------------------
+  // Conditional formatting & validation
+  // -------------------------------------------------------------------------
 
-  /// Argument names for functions the dialog builds generically.
-  static const Map<String, List<String>> _genericArgs = {
-    'VLOOKUP': ['Lookup_value', 'Table_array', 'Col_index_num', 'Range_lookup (FALSE = exact)'],
-    'HLOOKUP': ['Lookup_value', 'Table_array', 'Row_index_num', 'Range_lookup (FALSE = exact)'],
-    'XLOOKUP': ['Lookup_value', 'Lookup_array', 'Return_array', 'If_not_found'],
-    'INDEX': ['Array', 'Row_num', 'Column_num'],
-    'MATCH': ['Lookup_value', 'Lookup_array', 'Match_type (0 = exact)'],
-    'LEFT': ['Text', 'Num_chars'],
-    'RIGHT': ['Text', 'Num_chars'],
-    'MID': ['Text', 'Start_num', 'Num_chars'],
-    'TEXT': ['Value', 'Format_text (e.g. "#,##0.00")'],
-    'SUBSTITUTE': ['Text', 'Old_text', 'New_text'],
-    'AND': ['Logical1', 'Logical2'],
-    'OR': ['Logical1', 'Logical2'],
-    'NOT': ['Logical'],
-    'IFS': ['Logical_test1', 'Value_if_true1', 'Logical_test2', 'Value_if_true2'],
-    'ROUNDUP': ['Number', 'Num_digits'],
-    'ROUNDDOWN': ['Number', 'Num_digits'],
-    'AVERAGEIF': ['Range', 'Criteria (e.g. ">5")', 'Average_range'],
-    'COUNTIFS': ['Criteria_range1', 'Criteria1', 'Criteria_range2', 'Criteria2'],
-    'SUMIFS': ['Sum_range', 'Criteria_range1', 'Criteria1', 'Criteria_range2', 'Criteria2'],
-    'SUMPRODUCT': ['Array1', 'Array2'],
-    'COUNTBLANK': ['Range'],
-    'DATE': ['Year', 'Month', 'Day'],
-    'YEAR': ['Serial_number'],
-    'MONTH': ['Serial_number'],
-    'DAY': ['Serial_number'],
-    'VALUE': ['Text'],
-    'ISBLANK': ['Value'],
-    'ISNUMBER': ['Value'],
-    'ISTEXT': ['Value'],
-    'ISERROR': ['Value'],
-  };
-
-  /// کادر Insert Function مثل Excel: جست‌وجو بین توابع و باز کردن فرمول.
-  Future<void> _openInsertFunctionDialog() async {
-    var query = '';
-    final chosen = await showDialog<String>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, setDialogState) {
-          final q = query.trim().toUpperCase();
-          final items = _formulaHelp
-              .where((f) => q.isEmpty || f.$1.contains(q) || f.$2.contains(q))
-              .toList();
-          return AlertDialog(
-            title: const Text('Insert Function'),
-            content: SizedBox(
-              width: double.maxFinite,
-              height: 380,
-              child: Column(
-                children: [
-                  TextField(
-                    textDirection: TextDirection.ltr,
-                    decoration: const InputDecoration(
-                      prefixIcon: Icon(Icons.search),
-                      hintText: 'Search for a function',
-                    ),
-                    onChanged: (v) => setDialogState(() => query = v),
-                  ),
-                  const SizedBox(height: 8),
-                  Expanded(
-                    child: items.isEmpty
-                        ? const Center(child: Text('No functions found'))
-                        : ListView.builder(
-                            itemCount: items.length,
-                            itemBuilder: (context, i) {
-                              final fn = items[i];
-                              return ListTile(
-                                dense: true,
-                                leading: const Icon(Icons.functions, size: 20),
-                                title: Text(
-                                  fn.$1,
-                                  textDirection: TextDirection.ltr,
-                                  style: const TextStyle(
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                                subtitle: Text(fn.$2),
-                                onTap: () =>
-                                    Navigator.pop(dialogContext, fn.$1),
-                              );
-                            },
-                          ),
-                  ),
-                ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(dialogContext),
-                child: const Text('Cancel'),
-              ),
-            ],
-          );
-        },
-      ),
-    );
-    if (chosen == null || !mounted) return;
-    await _openFormulaDialog(chosen);
-  }
-
-  /// کادر فرمول‌های آمادهٔ تب FORMULAS؛ نتیجه در خانهٔ انتخاب‌شده می‌نشیند.
-  Future<void> _openFormulaDialog(String fn) async {
-    if (const {'TODAY', 'NOW', 'PI', 'NA'}.contains(fn)) {
-      await _saveCell(_sheet, _row, _column, '=$fn()');
-      return;
+  Future<void> _cf(String kind) async {
+    final book = _book;
+    if (book == null) return;
+    final ranges = [_sel];
+    CfRule? rule;
+    int dxf(int preset) {
+      final p = kCfPresets[preset];
+      return book.styles.addDxf(fontColor: p.$2, fill: p.$3, borderColor: p.$4);
     }
-    final columnName = _columnLabel(_column);
-    final range = !_range.isSingle
-        ? _range.name
-        : (_row > 0
-            ? '$columnName' '1:$columnName$_row'
-            : '$columnName' '1:${columnName}5');
-    final List<String> labels;
-    final List<String> defaults;
-    switch (fn) {
-      case 'IF':
-        labels = ['Logical_test', 'Value_if_true', 'Value_if_false'];
-        defaults = ['A1>0', 'TRUE', 'FALSE'];
-      case 'ROUND':
-        labels = ['Number', 'Num_digits'];
-        defaults = ['A1', '0'];
-      case 'ABS':
-        labels = ['Number'];
-        defaults = ['A1'];
-      case 'COUNTIF' || 'SUMIF':
-        labels = ['Range', 'Criteria'];
-        defaults = [range, '>0'];
-      case 'POWER':
-        labels = ['Number', 'Power'];
-        defaults = ['A1', '2'];
-      case 'MOD':
-        labels = ['Number', 'Divisor'];
-        defaults = ['A1', '2'];
-      case 'LEN' || 'UPPER' || 'LOWER' || 'TRIM':
-        labels = ['Text'];
-        defaults = ['A1'];
-      case 'SQRT' || 'INT':
-        labels = ['Number'];
-        defaults = ['A1'];
-      case 'CONCAT' || 'CONCATENATE':
-        labels = ['Text1'];
-        defaults = [range];
-      case 'IFERROR':
-        labels = ['Value', 'Value_if_error'];
-        defaults = ['A1', '0'];
+
+    String formulaValue(String v) {
+      final n = parseNumber(v);
+      if (n != null) return formatNumber(n);
+      if (v.startsWith('=')) return v.substring(1);
+      return '"${v.replaceAll('"', '""')}"';
+    }
+
+    final topLeft = cellName(_sel.top, _sel.left);
+    switch (kind) {
+      case 'greaterThan' || 'lessThan' || 'equal':
+        final label = {'greaterThan': 'Greater Than', 'lessThan': 'Less Than', 'equal': 'Equal To'}[kind]!;
+        final r = await showCfValueDialog(context, label, 'Format cells that are ${label.toUpperCase()}:', 1);
+        if (r == null) return;
+        rule = CfRule(ranges: ranges, type: 'cellIs', operator: kind, formulas: [formulaValue(r.$1[0])], dxfId: dxf(r.$2));
+      case 'between':
+        final r = await showCfValueDialog(context, 'Between', 'Format cells that are BETWEEN:', 2);
+        if (r == null) return;
+        rule = CfRule(ranges: ranges, type: 'cellIs', operator: 'between', formulas: [formulaValue(r.$1[0]), formulaValue(r.$1[1])], dxfId: dxf(r.$2));
+      case 'text':
+        final r = await showCfValueDialog(context, 'Text That Contains', 'Format cells that contain the text:', 1);
+        if (r == null) return;
+        final t = r.$1[0].replaceAll('"', '""');
+        rule = CfRule(ranges: ranges, type: 'containsText', operator: 'containsText', text: r.$1[0], formulas: ['NOT(ISERROR(SEARCH("$t",$topLeft)))'], dxfId: dxf(r.$2));
+      case 'duplicate' || 'unique':
+        final r = await showCfValueDialog(context, kind == 'duplicate' ? 'Duplicate Values' : 'Unique Values', 'Format cells that contain ${kind == 'duplicate' ? 'duplicate' : 'unique'} values', 0);
+        if (r == null) return;
+        rule = CfRule(ranges: ranges, type: kind == 'duplicate' ? 'duplicateValues' : 'uniqueValues', dxfId: dxf(r.$2));
+      case 'top10' || 'bottom10' || 'top10p' || 'bottom10p':
+        final top = kind.startsWith('top');
+        final percent = kind.endsWith('p');
+        final r = await showCfValueDialog(context, '${top ? 'Top' : 'Bottom'} 10${percent ? '%' : ' Items'}', 'Format cells that rank in the ${top ? 'TOP' : 'BOTTOM'}:', 1, hint: '10');
+        if (r == null) return;
+        rule = CfRule(ranges: ranges, type: 'top10', rank: int.tryParse(r.$1[0]) ?? 10, percent: percent, bottom: !top, dxfId: dxf(r.$2));
+      case 'above' || 'below':
+        final r = await showCfValueDialog(context, kind == 'above' ? 'Above Average' : 'Below Average', 'Format cells that are ${kind.toUpperCase()} AVERAGE', 0);
+        if (r == null) return;
+        rule = CfRule(ranges: ranges, type: 'aboveAverage', aboveAverage: kind == 'above' ? null : false, dxfId: dxf(r.$2));
+      case 'clearSelection':
+        _change((book, sheet) {
+          for (final rule in sheet.cfRules) {
+            rule.ranges = [for (final r in rule.ranges) if (!_sel.contains(r.top, r.left) || !_sel.contains(r.bottom, r.right)) r];
+          }
+          sheet.cfRules.removeWhere((r) => r.ranges.isEmpty);
+        }, format: true);
+        return;
+      case 'clearSheet':
+        _change((book, sheet) => sheet.cfRules.clear(), format: true);
+        return;
       default:
-        final generic = _genericArgs[fn];
-        if (generic != null) {
-          labels = generic;
-          defaults = [
-            for (var i = 0; i < generic.length; i++)
-              i == 0 ? (generic.first.contains('range') || generic.first.contains('Array') ? range : 'A1') : '',
-          ];
-        } else {
-          labels = ['Number1'];
-          defaults = [range];
+        if (kind.startsWith('bar:')) {
+          rule = CfRule(ranges: ranges, type: 'dataBar', colors: [kind.substring(4)], cfvos: [('min', null), ('max', null)]);
+        } else if (kind.startsWith('scale:')) {
+          final colors = kind.substring(6).split('-');
+          rule = CfRule(
+            ranges: ranges,
+            type: 'colorScale',
+            colors: colors,
+            cfvos: colors.length == 3 ? [('min', null), ('percentile', '50'), ('max', null)] : [('min', null), ('max', null)],
+          );
         }
     }
-    final controllers = [
-      for (final text in defaults) TextEditingController(text: text),
-    ];
-    final confirmed = await showDialog<bool>(
+    final add = rule;
+    if (add == null) return;
+    _change((book, sheet) {
+      for (final r in sheet.cfRules) {
+        r.priority++;
+      }
+      add.priority = 1;
+      sheet.cfRules.insert(0, add);
+    }, format: true);
+  }
+
+  Future<void> _validation() async {
+    final m = _model;
+    if (m == null) return;
+    final rule = await showValidationDialog(context, m.validationAt(_row, _column), [_sel]);
+    if (rule == null) return;
+    final target = _sel;
+    _change((book, sheet) {
+      // Remove the selection from rules that cover it (simple: drop rules
+      // fully inside, keep the others).
+      for (final r in sheet.validations) {
+        r.ranges = [for (final x in r.ranges) if (!(target.contains(x.top, x.left) && target.contains(x.bottom, x.right))) x];
+      }
+      sheet.validations.removeWhere((r) => r.ranges.isEmpty || r.ranges.any((x) => x == target));
+      if (rule.type != 'clear') sheet.validations.add(rule);
+    });
+  }
+
+  Future<void> _onValidationList(int sheet, int row, int column) async {
+    final book = _book;
+    final rule = _model?.validationAt(row, column);
+    if (book == null || rule == null) return;
+    final items = validationList(book, sheet, rule);
+    if (items.isEmpty) return;
+    final picked = await showModalBottomSheet<String>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text('Function Arguments: $fn'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              for (var i = 0; i < controllers.length; i++)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: TextField(
-                    controller: controllers[i],
-                    textDirection: TextDirection.ltr,
-                    decoration: InputDecoration(
-                      labelText: labels[i],
-                      helperText: i == 0
-                          ? 'Result goes to ${_cellName(_column, _row)}'
-                          : null,
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('OK'),
-          ),
-        ],
+      builder: (ctx) => SafeArea(
+        child: ListView(shrinkWrap: true, children: [
+          for (final i in items) ListTile(title: Text(i), onTap: () => Navigator.pop(ctx, i)),
+        ]),
       ),
     );
-    final values = [
-      for (final controller in controllers) _latinDigits(controller.text.trim()),
-    ];
-    for (final controller in controllers) {
-      controller.dispose();
+    if (picked != null) _grid.setCells({(row, column): picked});
+  }
+
+  // -------------------------------------------------------------------------
+  // Notes, protection
+  // -------------------------------------------------------------------------
+
+  Future<void> _editNote() async {
+    final m = _model;
+    if (m == null) return;
+    final current = m.note(_row, _column);
+    final text = await askText(context, current == null ? 'New Note' : 'Edit Note', cellName(_row, _column), initial: current?.text ?? '', multiline: true);
+    if (text == null) return;
+    _change((book, sheet) {
+      if (text.trim().isEmpty) {
+        sheet.notes.remove(cellName(_row, _column));
+      } else {
+        sheet.notes[cellName(_row, _column)] = NoteModel(current?.author ?? '', text);
+      }
+    });
+  }
+
+  void _deleteNote() {
+    final r = _sel;
+    _change((book, sheet) {
+      for (final (row, c) in _cells(r)) {
+        sheet.notes.remove(cellName(row, c));
+      }
+    });
+  }
+
+  void _nextNote(int direction) {
+    final m = _model;
+    if (m == null || m.notes.isEmpty) return;
+    final cells = [for (final k in m.notes.keys) parseCellName(k)!]..sort((a, b) => a.$1 != b.$1 ? a.$1 - b.$1 : a.$2 - b.$2);
+    final index = cells.indexWhere((c) => c.$1 > _row || (c.$1 == _row && c.$2 > _column));
+    (int, int) target;
+    if (direction > 0) {
+      target = index < 0 ? cells.first : cells[index];
+    } else {
+      final before = cells.lastIndexWhere((c) => c.$1 < _row || (c.$1 == _row && c.$2 < _column));
+      target = before < 0 ? cells.last : cells[before];
     }
-    if (confirmed != true) return;
-    final String formula;
-    switch (fn) {
-      case 'IF':
-        if (values[0].isEmpty) return;
-        formula = '=IF(${values[0]},'
-            '${_formulaOperand(values[1])},${_formulaOperand(values[2])})';
-      case 'ROUND':
-        if (values[0].isEmpty) return;
-        final digits = int.tryParse(values.length > 1 ? values[1] : '') ?? 0;
-        formula = '=ROUND(${values[0]},$digits)';
-      case 'ABS':
-        if (values[0].isEmpty) return;
-        formula = '=ABS(${values[0]})';
-      case 'COUNTIF' || 'SUMIF':
-        if (values[0].isEmpty || values.length < 2) return;
-        formula = '=$fn(${values[0]},${_formulaCriteria(values[1])})';
-      case 'POWER' || 'MOD':
-        if (values[0].isEmpty || values.length < 2 || values[1].isEmpty) {
+    _grid.select(CellRange.cell(target.$1, target.$2));
+  }
+
+  Future<void> _toggleSheetProtection() async {
+    final m = _model;
+    final book = _book;
+    if (m == null || book == null) return;
+    if (m.protection.on) {
+      if (m.protection.hash.isNotEmpty) {
+        final pw = await askText(context, 'Unprotect Sheet', 'Password', obscure: true);
+        if (pw == null) return;
+        if (legacyPasswordHash(pw) != m.protection.hash.toUpperCase()) {
+          if (mounted) inform(context, 'Microsoft Excel', 'The password you supplied is not correct.');
           return;
         }
-        formula = '=$fn(${values[0]},${values[1]})';
-      case 'IFERROR':
-        if (values[0].isEmpty || values.length < 2) return;
-        formula = '=IFERROR(${values[0]},${_formulaOperand(values[1])})';
-      case 'SQRT' || 'INT':
-        if (values[0].isEmpty) return;
-        formula = '=$fn(${values[0]})';
-      case 'CONCAT' || 'CONCATENATE' || 'LEN' || 'UPPER' || 'LOWER' || 'TRIM':
-        if (values[0].isEmpty) return;
-        final raw = values[0];
-        final isRefLike =
-            RegExp(r'^[A-Za-z]+\d+(:[A-Za-z]+\d+)?$').hasMatch(raw) ||
-            (raw.startsWith('"') && raw.endsWith('"'));
-        formula = '=$fn(${isRefLike ? raw : '"${raw.replaceAll('"', '')}"'})';
-      default:
-        if (values[0].isEmpty) return;
-        if (_genericArgs.containsKey(fn)) {
-          // Arguments are typed as Excel expects them; drop empty trailing ones.
-          final args = [...values];
-          while (args.isNotEmpty && args.last.isEmpty) {
-            args.removeLast();
-          }
-          formula = '=$fn(${args.join(',')})';
-        } else {
-          formula = '=$fn(${values[0]})';
+      }
+      _snapshot();
+      m.protection.on = false;
+      m.protection.hash = '';
+      _grid.refresh();
+      _markDirty();
+      return;
+    }
+    final pw = await askNewPassword(context, 'Protect Sheet', note: 'Protect worksheet and contents of locked cells.');
+    if (pw == null) return;
+    _snapshot();
+    m.protection = SheetProtectionModel(on: true, hash: legacyPasswordHash(pw));
+    _grid.refresh();
+    _markDirty();
+  }
+
+  Future<void> _toggleWorkbookProtection() async {
+    final book = _book;
+    if (book == null) return;
+    if (book.lockStructure) {
+      if (book.workbookPasswordHash.isNotEmpty) {
+        final pw = await askText(context, 'Unprotect Workbook', 'Password', obscure: true);
+        if (pw == null) return;
+        if (legacyPasswordHash(pw) != book.workbookPasswordHash.toUpperCase()) {
+          if (mounted) inform(context, 'Microsoft Excel', 'The password you supplied is not correct.');
+          return;
         }
+      }
+      _snapshot();
+      book.lockStructure = false;
+      book.workbookPasswordHash = '';
+      _markDirty();
+      return;
     }
-    await _saveCell(_sheet, _row, _column, formula);
+    final pw = await askNewPassword(context, 'Protect Structure and Windows', note: 'Protect workbook for structure.');
+    if (pw == null) return;
+    _snapshot();
+    book.lockStructure = true;
+    book.workbookPasswordHash = legacyPasswordHash(pw);
+    _markDirty();
   }
 
-  /// رقم فارسی/عربی را به رقم لاتین برمی‌گرداند تا فرمول در اکسل درست باشد.
-  String _latinDigits(String input) {
-    const persian = '۰۱۲۳۴۵۶۷۸۹';
-    const arabic = '٠١٢٣٤٥٦٧٨٩';
-    final buffer = StringBuffer();
-    for (final ch in input.split('')) {
-      final p = persian.indexOf(ch);
-      final a = arabic.indexOf(ch);
-      buffer.write(p >= 0 ? '$p' : (a >= 0 ? '$a' : ch));
-    }
-    return buffer.toString();
+  // -------------------------------------------------------------------------
+  // Sheets
+  // -------------------------------------------------------------------------
+
+  Future<void> _addSheet() async {
+    if (!_workbookAllowed()) return;
+    final book = _book;
+    if (book == null) return;
+    _snapshot();
+    final index = addSheet(book, index: _sheet + 1);
+    _grid.refresh();
+    _grid.showSheet(index);
+    _markDirty();
   }
 
-  /// مقدار شاخه‌های IF: عدد یا ارجاع خانه را خام می‌گذارد، متن را در گیومه.
-  String _formulaOperand(String text) {
-    final trimmed = text.trim();
-    if (trimmed.isEmpty) return '""';
-    if (trimmed.startsWith('"') && trimmed.endsWith('"')) return trimmed;
-    if (RegExp(r'^-?\d+(\.\d+)?$').hasMatch(trimmed) ||
-        RegExp(r'^\$?[A-Za-z]+\$?\d+$').hasMatch(trimmed)) {
-      return trimmed;
-    }
-    return '"${trimmed.replaceAll('"', '')}"';
+  Future<void> _sheetMenu(int index, Offset position) async {
+    final book = _book;
+    if (book == null || !_editing) return;
+    final hidden = book.sheets.where((s) => s.state != 'visible').isNotEmpty;
+    final value = await showMenu<String>(
+      context: context,
+      position: RelativeRect.fromLTRB(position.dx, position.dy, position.dx, position.dy),
+      items: [
+        const PopupMenuItem(value: 'insert', child: Text('Insert')),
+        const PopupMenuItem(value: 'delete', child: Text('Delete')),
+        const PopupMenuItem(value: 'rename', child: Text('Rename')),
+        const PopupMenuItem(value: 'move', child: Text('Move or Copy…')),
+        const PopupMenuItem(value: 'color', child: Text('Tab Color')),
+        const PopupMenuItem(value: 'hide', child: Text('Hide')),
+        PopupMenuItem(value: 'unhide', enabled: hidden, child: const Text('Unhide…')),
+        PopupMenuItem(value: 'protect', child: Text(book.sheets[index].protection.on ? 'Unprotect Sheet…' : 'Protect Sheet…')),
+      ],
+    );
+    if (value == null || !mounted) return;
+    await _sheetAction(value, index);
   }
 
-  /// شرط COUNTIF/SUMIF را در گیومه می‌گذارد (مثل `">5"`).
-  String _formulaCriteria(String text) {
-    final trimmed = text.trim();
-    if (trimmed.length >= 2 &&
-        trimmed.startsWith('"') &&
-        trimmed.endsWith('"')) {
-      return trimmed;
+  Future<void> _sheetAction(String action, int index) async {
+    final book = _book;
+    if (book == null) return;
+    if (action == 'protect') {
+      await _toggleSheetProtection();
+      return;
     }
-    return '"${trimmed.replaceAll('"', '')}"';
+    if (!_workbookAllowed()) return;
+    switch (action) {
+      case 'insert':
+        await _addSheet();
+      case 'delete':
+        if (book.sheets.length <= 1) {
+          inform(context, 'Microsoft Excel', 'A workbook must contain at least one visible worksheet.');
+          return;
+        }
+        if (!await confirm(context, 'Delete', 'Microsoft Excel will permanently delete this sheet. Do you want to continue?', ok: 'Delete')) return;
+        _snapshot();
+        deleteSheet(book, index);
+        _grid.refresh();
+        _grid.showSheet(math.min(index, book.sheets.length - 1));
+        _markDirty();
+      case 'rename':
+        final name = await askText(context, 'Rename Sheet', 'Sheet name', initial: book.sheets[index].name);
+        if (name == null) return;
+        if (!validSheetName(book, name, except: index)) {
+          if (mounted) inform(context, 'Microsoft Excel', 'That sheet name is not valid or is already taken. Names can\'t be blank, exceed 31 characters, or contain \\ / ? * [ ] :');
+          return;
+        }
+        _snapshot();
+        renameSheet(book, index, name.trim());
+        _grid.refresh();
+        _markDirty();
+      case 'move':
+        await _moveOrCopy(index);
+      case 'color':
+        final c = await pickColor(context, 'Tab Color', noneLabel: 'No Color');
+        if (c == null) return;
+        _snapshot();
+        book.sheets[index].tabColor = c.isEmpty ? null : c;
+        _grid.refresh();
+        _markDirty();
+      case 'hide':
+        if (book.sheets.where((s) => s.state == 'visible').length <= 1) {
+          inform(context, 'Microsoft Excel', 'A workbook must contain at least one visible worksheet.');
+          return;
+        }
+        _snapshot();
+        book.sheets[index].state = 'hidden';
+        final next = book.sheets.indexWhere((s) => s.state == 'visible');
+        _grid.refresh();
+        _grid.showSheet(next);
+        _markDirty();
+      case 'unhide':
+        final hidden = [for (var i = 0; i < book.sheets.length; i++) if (book.sheets[i].state != 'visible') i];
+        final pick = await pickOne(context, 'Unhide', [for (final i in hidden) book.sheets[i].name]);
+        if (pick == null) return;
+        _snapshot();
+        book.sheets[hidden[pick]].state = 'visible';
+        _grid.refresh();
+        _grid.showSheet(hidden[pick]);
+        _markDirty();
+    }
   }
 
-  /// Copies (or cuts) the selected block: values, formulas and formats.
-  Future<void> _copySelected({bool cut = false}) async {
-    final model = _grid.sheetModel;
-    if (model == null) return;
-    final r = _limitedRange();
-    final inputs = [
-      for (var row = r.top; row <= r.bottom; row++)
-        [for (var column = r.left; column <= r.right; column++) model.input(row, column)],
-    ];
-    final styles = [
-      for (var row = r.top; row <= r.bottom; row++)
-        [for (var column = r.left; column <= r.right; column++) model.style(row, column)],
-    ];
-    // Plain text on the system clipboard too (tab-separated, like Excel).
-    final text = [
-      for (var row = r.top; row <= r.bottom; row++)
-        [for (var column = r.left; column <= r.right; column++) model.value(row, column)].join('\t'),
-    ].join('\n');
-    unawaited(Clipboard.setData(ClipboardData(text: text)));
-    setState(() {
-      _clipRange = r;
-      _clipSheet = _sheet;
-      _clipInputs = inputs;
-      _clipStyles = styles;
-      _clipStyle = model.style(_row, _column);
-      _clipCut = cut;
-      _formatPainter = false;
+  Future<void> _moveOrCopy(int index) async {
+    final book = _book;
+    if (book == null) return;
+    var before = index;
+    var copy = false;
+    final result = await showDialog<(int, bool)>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setState) => AlertDialog(
+            title: const Text('Move or Copy'),
+            content: SizedBox(
+              width: 320,
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                const Align(alignment: Alignment.centerLeft, child: Text('Before sheet:')),
+                SizedBox(
+                  height: 220,
+                  child: ListView(children: [
+                    for (var i = 0; i <= book.sheets.length; i++)
+                      RadioListTile<int>(
+                        dense: true,
+                        value: i,
+                        groupValue: before,
+                        title: Text(i == book.sheets.length ? '(move to end)' : book.sheets[i].name),
+                        onChanged: (v) => setState(() => before = v ?? before),
+                      ),
+                  ]),
+                ),
+                CheckboxListTile(contentPadding: EdgeInsets.zero, value: copy, title: const Text('Create a copy'), onChanged: (v) => setState(() => copy = v == true)),
+              ]),
+            ),
+            actions: okCancel(ctx, () => Navigator.pop(ctx, (before, copy))),
+          )),
+    );
+    if (result == null) return;
+    _snapshot();
+    int shown;
+    if (result.$2) {
+      shown = copySheet(book, index, result.$1);
+    } else {
+      final to = result.$1 > index ? result.$1 - 1 : result.$1;
+      moveSheet(book, index, to.clamp(0, book.sheets.length - 1));
+      shown = to.clamp(0, book.sheets.length - 1);
+    }
+    _grid.refresh();
+    _grid.showSheet(shown);
+    _markDirty();
+  }
+
+  // -------------------------------------------------------------------------
+  // Insert tab
+  // -------------------------------------------------------------------------
+
+  Anchor _anchorBesideSelection(int width, int height) {
+    final r = _sel;
+    final col = r.right + 2;
+    return Anchor(col, r.top, col + width, r.top + height);
+  }
+
+  Future<void> _insertChart(String type) async {
+    final book = _book;
+    final m = _model;
+    if (book == null || m == null) return;
+    final range = _range.isSingle ? currentRegion(m, _row, _column) : _sel;
+    final result = await showChartDialog(context, book, _sheet, range, type);
+    if (result == null) return;
+    final (chartType, title, data, byRows) = result;
+    _change((book, sheet) {
+      sheet.objects.add(SheetObject(
+        kind: 'chart',
+        anchor: _anchorBesideSelection(7, 15),
+        chartType: chartType,
+        title: title,
+        dataSheet: sheet.name,
+        seriesInRows: byRows,
+        seriesRefs: seriesRefsForRange(book, _sheet, data.top, data.left, data.bottom, data.right, byRows: byRows),
+      ));
     });
   }
 
-  /// Pastes the copied block at the active cell; relative references in
-  /// formulas move with it, like Excel.
-  Future<void> _pasteClipboard() async {
-    final source = _clipRange;
-    final inputs = _clipInputs;
-    if (source == null || inputs == null || !_grid.isReady) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Copy a cell first')),
-      );
+  Future<void> _insertTextBox() async {
+    final text = await askText(context, 'Text Box', 'Text', multiline: true);
+    if (text == null || text.trim().isEmpty) return;
+    _change((book, sheet) => sheet.objects.add(SheetObject(kind: 'textbox', anchor: _anchorBesideSelection(3, 4), text: text)));
+  }
+
+  Future<void> _insertPicture() async {
+    final picked = await FilePicker.pickFiles(type: FileType.image);
+    if (picked.isEmpty) return;
+    final file = picked.first;
+    final path = file.path;
+    if (path == null) return;
+    final bytes = await File(path).readAsBytes();
+    var ext = file.name.split('.').last.toLowerCase();
+    if (ext == 'jpg') ext = 'jpeg';
+    if (!const ['png', 'jpeg', 'gif', 'bmp'].contains(ext)) {
+      _snack('This picture format isn\'t supported (use PNG or JPEG).');
       return;
     }
-    final dr = _row - source.top;
-    final dc = _column - source.left;
-    final target = CellRange(_row, _column, _row + source.rowCount - 1, _column + source.columnCount - 1);
-    final cut = _clipCut;
-    if (cut) {
-      final clear = <(int, int), String>{};
-      for (var row = source.top; row <= source.bottom; row++) {
-        for (var column = source.left; column <= source.right; column++) {
-          if (_clipSheet == _sheet && target.contains(row, column)) continue;
-          clear[(row, column)] = '';
-        }
-      }
-      if (clear.isNotEmpty) _grid.setCells(clear, sheet: _clipSheet);
-    }
-    final values = <(int, int), String>{};
-    for (var i = 0; i < inputs.length; i++) {
-      for (var j = 0; j < inputs[i].length; j++) {
-        var value = inputs[i][j];
-        if (!cut && value.trimLeft().startsWith('=')) value = shiftFormula(value, dr, dc);
-        values[(_row + i, _column + j)] = value;
-      }
-    }
-    _grid.setCells(values);
-    _grid.select(target);
-    final styles = _clipStyles;
-    if (styles != null) {
-      await _applyStyles([
-        for (var i = 0; i < styles.length; i++)
-          for (var j = 0; j < styles[i].length; j++)
-            if (styles[i][j] != null && styles[i][j]!.isNotEmpty)
-              (_row + i, _column + j, Map<String, dynamic>.from(styles[i][j]!)),
-      ]);
-    }
-    if (!mounted) return;
-    setState(() {
-      if (cut) {
-        _clipRange = null;
-        _clipInputs = null;
-        _clipStyles = null;
-        _clipStyle = null;
-      }
-      _clipCut = false;
-    });
-  }
-
-  Future<void> _startFormatPainter() async {
+    // Size from the image header when possible (default 4 x 12 cells).
+    var cols = 4, rows = 12;
     try {
-      await _settle();
-      final file = await Services.store.absolute(_record.storedPath);
-      final bytes = await file.readAsBytes();
-      final style = await compute(readXlsxCellStyle, <String, dynamic>{
-        'bytes': bytes.toList(),
-        'sheet': _sheet,
-        'row': _row,
-        'column': _column,
-      });
-      if (!mounted) return;
-      setState(() {
-        _clipStyle = style;
-        _clipCut = false;
-        _formatPainter = true;
-      });
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Tap a cell to apply the format'),
-        ),
-      );
-    } catch (_) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Couldn\'t copy')));
-    }
-  }
-
-  Future<void> _openFindDialog() async {
-    final controller = TextEditingController();
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Find'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          decoration: const InputDecoration(
-            labelText: 'Find what',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('Find'),
-          ),
-        ],
-      ),
-    );
-    final text = controller.text.trim();
-    controller.dispose();
-    if (confirmed != true || text.isEmpty) return;
-    _findRequest.value = text;
-  }
-
-  Future<void> _openSymbolDialog() async {
-    const symbols = <String>[
-      '\$', '€', '£', '¥', '©', '®', '™', '°', '±', '×', '÷', '•',
-      '→', '←', '√', '∞', 'ریال', 'تومان', '﷼', '٪', '#', '&', '@',
-    ];
-    final picked = await showDialog<String>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text('Insert Symbol (${_cellName(_column, _row)})'),
-        content: SingleChildScrollView(
-          child: Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            children: [
-              for (final symbol in symbols)
-                InkWell(
-                  borderRadius: BorderRadius.circular(8),
-                  onTap: () => Navigator.pop(dialogContext, symbol),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFF3F6F4),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Text(
-                      symbol,
-                      style: const TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Cancel'),
-          ),
-        ],
-      ),
-    );
-    if (picked == null) return;
-    await _saveCell(_sheet, _row, _column, picked);
-  }
-
-  Future<void> _openLinkDialog() async {
-    final controller = TextEditingController();
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text('Insert Hyperlink (${_cellName(_column, _row)})'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          textDirection: TextDirection.ltr,
-          decoration: const InputDecoration(
-            labelText: 'Address',
-            hintText: 'https://example.com',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('OK'),
-          ),
-        ],
-      ),
-    );
-    final url = _latinDigits(controller.text.trim());
-    controller.dispose();
-    if (confirmed != true || url.isEmpty) return;
-    if (!url.startsWith('http://') && !url.startsWith('https://')) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('The address must start with http:// or https://')),
-      );
-      return;
-    }
-    try {
-      await _settle();
-      final file = await Services.store.absolute(_record.storedPath);
-      final bytes = await file.readAsBytes();
-      final result = await compute(setXlsxHyperlink, <String, dynamic>{
-        'bytes': bytes.toList(),
-        'sheet': _sheet,
-        'row': _row,
-        'column': _column,
-        'url': url,
-      });
-      if (!mounted) return;
-      if (result['ok'] != true) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('Couldn\'t save the hyperlink')));
-        return;
-      }
-      await _applyPatched(
-        (result['bytes'] as List).cast<int>(),
-        '',
-      );
-    } catch (_) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Couldn\'t save the hyperlink')));
-    }
-  }
-
-  Future<void> _openTextBoxDialog() async {
-    final controller = TextEditingController(text: _textBox ?? '');
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Text Box'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          minLines: 2,
-          maxLines: 4,
-          decoration: const InputDecoration(
-            labelText: 'Text',
-            helperText: 'Shown in the app only; not saved to the file',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('Insert'),
-          ),
-        ],
-      ),
-    );
-    final text = controller.text.trim();
-    controller.dispose();
-    if (confirmed != true) return;
-    setState(() => _textBox = text.isEmpty ? null : text);
-  }
-
-  Future<void> _openChartDialog({String initialKind = 'bar'}) async {
-    var kind = initialKind;
-    final controller = TextEditingController(
-      text: _range.isSingle ? 'A1:B5' : _range.name,
-    );
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, setDialogState) => AlertDialog(
-          title: const Text('Insert Chart'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Wrap(
-                  spacing: 6,
-                  children: [
-                    for (final item in const [
-                      ('bar', 'Column'),
-                      ('line', 'Line'),
-                      ('pie', 'Pie'),
-                    ])
-                      ChoiceChip(
-                        label: Text(item.$2),
-                        selected: kind == item.$1,
-                        onSelected: (_) =>
-                            setDialogState(() => kind = item.$1),
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: controller,
-                  textDirection: TextDirection.ltr,
-                  decoration: const InputDecoration(
-                    labelText: 'Data range (e.g. A1:B5)',
-                    helperText:
-                        'First column = labels, second = values',
-                  ),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext, false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(dialogContext, true),
-              child: const Text('OK'),
-            ),
-          ],
-        ),
-      ),
-    );
-    final rangeText = _latinDigits(controller.text.trim()).toUpperCase();
-    controller.dispose();
-    if (confirmed != true) return;
-    final match = RegExp(
-      r'^([A-Z]+)(\d+):([A-Z]+)(\d+)$',
-    ).firstMatch(rangeText);
-    if (match == null) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Enter a valid range (e.g. A1:B5)')),
-      );
-      return;
-    }
-    int columnIndex(String letters) {
-      var index = 0;
-      for (final code in letters.codeUnits) {
-        index = index * 26 + (code - 64);
-      }
-      return index - 1;
-    }
-
-    final c1 = columnIndex(match.group(1)!);
-    final r1 = int.parse(match.group(2)!);
-    final c2 = columnIndex(match.group(3)!);
-    final r2 = int.parse(match.group(4)!);
-    final left = math.min(c1, c2);
-    final right = math.max(c1, c2);
-    final top = math.min(r1, r2);
-    final bottom = math.max(r1, r2);
-    final labels = <String>[];
-    final values = <double>[];
-    try {
-      await _settle();
-      final file = await Services.store.absolute(_record.storedPath);
-      final bytes = await file.readAsBytes();
-      final tables = await compute(parseXlsxTables, <String, dynamic>{
-        'bytes': bytes.toList(),
-        'maxRows': bottom,
-        'maxColumns': right + 1,
-      });
-      if (_sheet < tables.length) {
-        final rows = (tables[_sheet]['rows'] as List).cast<List<String>>();
-        for (var r = top - 1; r <= bottom - 1 && r < rows.length; r++) {
-          final row = rows[r];
-          final labelIndex = left;
-          final valueIndex = right > left ? right : left;
-          final label =
-              labelIndex < row.length && row[labelIndex].trim().isNotEmpty
-              ? row[labelIndex].trim()
-              : '${r + 1}';
-          final rawValue = valueIndex < row.length ? row[valueIndex] : '';
-          final value = double.tryParse(rawValue.trim().replaceAll(',', ''));
-          if (value == null) continue;
-          labels.add(label);
-          values.add(value);
+      final codec = await instantiateImageCodecFromBytes(bytes);
+      if (codec != null) {
+        cols = math.max(1, (codec.$1 / 64).round());
+        rows = math.max(1, (codec.$2 / 20).round());
+        if (cols > 10) {
+          rows = (rows * 10 / cols).round();
+          cols = 10;
         }
       }
     } catch (_) {}
-    if (!mounted) return;
-    if (values.isEmpty) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('No numeric data in this range')));
-      return;
-    }
-    await showDialog<void>(
+    _change((book, sheet) => sheet.objects.add(SheetObject(kind: 'picture', anchor: _anchorBesideSelection(cols, rows), image: Uint8List.fromList(bytes), imageExt: ext)));
+  }
+
+  Future<(int, int)?> instantiateImageCodecFromBytes(Uint8List bytes) async {
+    final image = await decodeImageFromList(bytes);
+    final size = (image.width, image.height);
+    image.dispose();
+    return size;
+  }
+
+  Future<void> _insertLink() async {
+    final m = _model;
+    if (m == null) return;
+    final address = TextEditingController(text: m.link(_row, _column) ?? '');
+    final display = TextEditingController(text: m.value(_row, _column));
+    final result = await showDialog<(String, String)>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text(
-          kind == 'bar'
-              ? 'Column Chart'
-              : (kind == 'line' ? 'Line Chart' : 'Pie Chart'),
-        ),
-        content: SizedBox(
-          width: double.maxFinite,
-          height: 260,
-          child: Column(
-            children: [
-              Expanded(
-                child: CustomPaint(
-                  size: Size.infinite,
-                  painter: _ChartPainter(kind, values),
-                ),
-              ),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 10,
-                runSpacing: 4,
-                children: [
-                  for (var i = 0; i < labels.length; i++)
-                    Text(
-                      '${labels[i]}: ${_plainNumber(values[i])}',
-                      style: const TextStyle(fontSize: 11),
-                    ),
-                ],
-              ),
-            ],
-          ),
-        ),
+      builder: (ctx) => AlertDialog(
+        title: const Text('Insert Hyperlink'),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          TextField(controller: display, decoration: const InputDecoration(labelText: 'Text to display')),
+          TextField(controller: address, decoration: const InputDecoration(labelText: 'Address', helperText: 'https://… or #Sheet2!A1 for a place in this document')),
+        ]),
         actions: [
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Close'),
-          ),
+          if (m.link(_row, _column) != null) TextButton(onPressed: () => Navigator.pop(ctx, ('', '')), child: const Text('Remove Link')),
+          ...okCancel(ctx, () => Navigator.pop(ctx, (address.text.trim(), display.text))),
         ],
       ),
     );
-  }
-
-  Future<void> _openSortDialog({required bool ascending}) async {
-    var hasHeader = true;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, setDialogState) => AlertDialog(
-          title: Text('Sort (column ${_columnLabel(_column)})'),
-          content: CheckboxListTile(
-            contentPadding: EdgeInsets.zero,
-            value: hasHeader,
-            onChanged: (value) =>
-                setDialogState(() => hasHeader = value ?? true),
-            title: const Text('My data has headers'),
-            subtitle: Text(
-              ascending ? 'Sort A to Z' : 'Sort Z to A',
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext, false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(dialogContext, true),
-              child: const Text('Sort'),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (confirmed != true) return;
-    await _runSheetOp(
-      (args) => compute(sortXlsxRows, args),
-      {'column': _column, 'ascending': ascending, 'hasHeader': hasHeader},
-      '',
-    );
-  }
-
-  /// فیلتر نمایشی روی ستون انتخاب‌شده؛ فقط در نمایش اثر دارد و فایل را عوض نمی‌کند.
-  Future<void> _openFilterDialog() async {
-    final column = _columnLabel(_column);
-    final controller = TextEditingController(
-      text: _filterColumn == _column ? _filterText : '',
-    );
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text('Filter (column $column)'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          decoration: const InputDecoration(
-            labelText: 'Show rows that contain',
-            helperText: 'Leave empty to clear the filter',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('OK'),
-          ),
-        ],
-      ),
-    );
-    final text = controller.text.trim();
-    controller.dispose();
-    if (confirmed != true) return;
-    setState(() {
-      _filterColumn = text.isEmpty ? null : _column;
-      _filterText = text;
+    if (result == null) return;
+    _change((book, sheet) {
+      final key = cellName(_row, _column);
+      if (result.$1.isEmpty) {
+        sheet.links.remove(key);
+        return;
+      }
+      var target = result.$1;
+      if (!target.startsWith('#') && !target.contains(':')) target = 'https://$target';
+      sheet.links[key] = target;
+      if (result.$2.isNotEmpty || sheet.value(_row, _column).isEmpty) {
+        book.setCells(_sheet, {(_row, _column): result.$2.isEmpty ? result.$1 : result.$2});
+      }
+      if (sheet.style(_row, _column)?['underline'] != true) {
+        book.applyStyle(_sheet, [(_row, _column)], {'underline': true, 'color': '0563C1'});
+      }
     });
   }
 
-  /// Text to Columns: شکستن متن ستون انتخاب‌شده با جداکننده به چند ستون.
-  Future<void> _openTextToColumnsDialog() async {
-    final label = _columnLabel(_column);
-    var delimiter = ',';
-    var hasHeader = true;
-    const choices = <({String value, String label})>[
-      (value: ',', label: 'Comma (,)'),
-      (value: ';', label: 'Semicolon (;)'),
-      (value: '|', label: 'Pipe (|)'),
-      (value: ' ', label: 'Space'),
-    ];
-    final confirmed = await showDialog<bool>(
+  Future<void> _insertSymbol() async {
+    const symbols = ['©', '®', '™', '€', '£', '¥', '\$', '¢', '°', '±', '×', '÷', '≠', '≤', '≥', '∞', '√', '∑', 'π', 'µ', '§', '¶', '•', '…', '←', '→', '↑', '↓', '✓', '✗', '★', '☆', '♦', '½', '¼', '¾', 'ریال', '٪', '٫', '،'];
+    final pick = await showDialog<String>(
       context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, setDialogState) => AlertDialog(
-          title: Text('Text to Columns (column $label)'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'Splits each cell into the columns to the right.',
+      builder: (ctx) => AlertDialog(
+        title: const Text('Symbol'),
+        content: SizedBox(
+          width: 300,
+          child: Wrap(children: [
+            for (final s in symbols)
+              InkWell(
+                onTap: () => Navigator.pop(ctx, s),
+                child: Container(width: 44, height: 40, alignment: Alignment.center, child: Text(s, style: const TextStyle(fontSize: 18))),
               ),
-              const SizedBox(height: 10),
-              const Text(
-                'Delimiter',
-                style: TextStyle(fontWeight: FontWeight.w700),
-              ),
-              const SizedBox(height: 6),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: [
-                  for (final choice in choices)
-                    ChoiceChip(
-                      label: Text(choice.label),
-                      selected: delimiter == choice.value,
-                      onSelected: (_) =>
-                          setDialogState(() => delimiter = choice.value),
-                    ),
-                ],
-              ),
-              CheckboxListTile(
-                contentPadding: EdgeInsets.zero,
-                value: hasHeader,
-                onChanged: (value) =>
-                    setDialogState(() => hasHeader = value ?? true),
-                title: const Text('My data has headers'),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext, false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(dialogContext, true),
-              child: const Text('Finish'),
-            ),
-          ],
+          ]),
         ),
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel'))],
       ),
     );
-    if (confirmed != true) return;
-    await _runSheetOp(
-      (args) => compute(splitXlsxColumnText, args),
-      {'column': _column, 'delimiter': delimiter, 'hasHeader': hasHeader},
-      '',
+    if (pick == null) return;
+    final m = _model;
+    if (m == null) return;
+    _grid.beginEdit('${m.input(_row, _column)}$pick');
+  }
+
+  Future<void> _editObject() async {
+    final m = _model;
+    final i = _selectedObject;
+    if (m == null || i == null || i >= m.objects.length) return;
+    final o = m.objects[i];
+    if (o.kind == 'textbox') {
+      final text = await askText(context, 'Text Box', 'Text', initial: o.text, multiline: true);
+      if (text == null) return;
+      _change((book, sheet) {
+        o.text = text;
+        o.rawXml = null;
+        o.rawRels.clear();
+      });
+    } else if (o.kind == 'chart') {
+      final type = await pickOne(context, 'Change Chart Type', [for (final t in kChartTypes) t.$2], selected: kChartTypes.indexWhere((t) => t.$1 == o.chartType));
+      if (type == null || !mounted) return;
+      final title = await askText(context, 'Chart Title', 'Title', initial: o.title);
+      _change((book, sheet) {
+        o.chartType = kChartTypes[type].$1;
+        if (title != null) o.title = title;
+        o.rawXml = null;
+        o.rawRels.clear();
+        o.foreignChart = false;
+      });
+    }
+  }
+
+  void _deleteObject() {
+    final i = _selectedObject;
+    if (i == null) return;
+    _change((book, sheet) {
+      if (i < sheet.objects.length) sheet.objects.removeAt(i);
+    });
+    _grid.selectObject(null);
+  }
+
+  Widget _buildObject(BuildContext context, SheetObject o, int sheet) {
+    final book = _book;
+    switch (o.kind) {
+      case 'chart':
+        if (book == null) return const SizedBox.shrink();
+        return IgnorePointer(child: ExcelChartView(type: o.chartType, title: o.title, data: ChartData.of(book, o, sheet)));
+      case 'picture':
+        final image = o.image;
+        return image == null ? const ColoredBox(color: Color(0xFFEFEFEF)) : Image.memory(image, fit: BoxFit.fill, gaplessPlayback: true);
+      case 'textbox':
+        return Container(
+          padding: const EdgeInsets.all(4),
+          decoration: BoxDecoration(color: Colors.white, border: Border.all(color: const Color(0xFFBFBFBF))),
+          child: Text(o.text, style: const TextStyle(fontSize: 12)),
+        );
+    }
+    return Container(
+      decoration: BoxDecoration(border: Border.all(color: const Color(0xFFBFBFBF)), color: const Color(0x11000000)),
+      alignment: Alignment.center,
+      child: Text(o.name.startsWith('\u0000') ? 'Object' : (o.name.isEmpty ? 'Object' : o.name), style: const TextStyle(fontSize: 11)),
     );
   }
 
-  /// Remove Duplicates: حذف ردیف‌های کاملاً تکراری همین برگه.
-  Future<void> _openRemoveDuplicatesDialog() async {
-    var hasHeader = true;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, setDialogState) => AlertDialog(
-          title: const Text('Remove Duplicates'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'Rows that duplicate an earlier row are deleted; '
-                'the first occurrence is kept.',
-              ),
-              CheckboxListTile(
-                contentPadding: EdgeInsets.zero,
-                value: hasHeader,
-                onChanged: (value) =>
-                    setDialogState(() => hasHeader = value ?? true),
-                title: const Text('My data has headers'),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext, false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(dialogContext, true),
-              child: const Text('Remove Duplicates'),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (confirmed != true) return;
-    await _runSheetOp(
-      (args) => compute(removeXlsxDuplicateRows, args),
-      {'hasHeader': hasHeader},
-      'Duplicate rows removed',
-    );
-  }
+  // -------------------------------------------------------------------------
+  // Page Layout
+  // -------------------------------------------------------------------------
 
-  Future<void> _openReplaceDialog() async {
-    final findController = TextEditingController();
-    final replaceController = TextEditingController();
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Find and Replace'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: findController,
-              decoration: const InputDecoration(labelText: 'Find'),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: replaceController,
-              decoration: const InputDecoration(labelText: 'Replace with'),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('Replace All'),
-          ),
-        ],
-      ),
-    );
-    final find = findController.text;
-    final replace = replaceController.text;
-    findController.dispose();
-    replaceController.dispose();
-    if (confirmed != true || find.isEmpty) return;
-    await _runSheetOp(
-      (args) => compute(replaceXlsxText, args),
-      {'find': find, 'replace': replace},
-      'Replacements made',
-    );
-  }
+  void _pageSetup({String? orientation, int? paper, String? margins, bool? fitWidth, bool? printGrid, bool? printHeadings}) {
+    _change((book, sheet) {
+      var setup = sheet.raw['pageSetup'] ?? '<pageSetup/>';
+      String setAttr(String xml, String name, String? value) {
+        final m = RegExp(r'^<pageSetup\b([^>]*?)/?>').firstMatch(xml);
+        var attrs = (m?.group(1) ?? '').replaceAll(RegExp('\\s*\\b$name="[^"]*"'), '');
+        if (value != null) attrs = '$attrs $name="$value"';
+        return '<pageSetup$attrs/>';
+      }
 
-  Future<void> _openPageSetupDialog() async {
-    var orientation = 'portrait';
-    var paperSize = 9;
-    var margins = 'normal';
-    var printGridlines = false;
-    var printHeadings = false;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, setDialogState) {
-          Widget chip(String label, bool active, VoidCallback onTap) {
-            return Padding(
-              padding: const EdgeInsetsDirectional.only(end: 4, bottom: 4),
-              child: GestureDetector(
-                onTap: onTap,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 6,
-                  ),
-                  decoration: BoxDecoration(
-                    color: active ? AppTheme.primary : const Color(0xFFF3F6F4),
-                    borderRadius: BorderRadius.circular(9),
-                  ),
-                  child: Text(
-                    label,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w700,
-                      color: active
-                          ? Colors.white
-                          : const Color(0xFF44544B),
-                    ),
-                  ),
-                ),
-              ),
-            );
+      if (orientation != null) setup = setAttr(setup, 'orientation', orientation);
+      if (paper != null) setup = setAttr(setup, 'paperSize', '$paper');
+      if (fitWidth != null) {
+        setup = setAttr(setup, 'fitToWidth', fitWidth ? '1' : null);
+        setup = setAttr(setup, 'fitToHeight', fitWidth ? '0' : null);
+        var pr = sheet.raw['sheetPr'] ?? '';
+        pr = pr.replaceAll(RegExp(r'<pageSetUpPr\b[^>]*/>'), '');
+        if (fitWidth) {
+          if (pr.isEmpty || pr == '<sheetPr/>') {
+            pr = '<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>';
+          } else if (pr.endsWith('/>')) {
+            pr = '${pr.substring(0, pr.length - 2)}><pageSetUpPr fitToPage="1"/></sheetPr>';
+          } else {
+            pr = pr.replaceFirst('</sheetPr>', '<pageSetUpPr fitToPage="1"/></sheetPr>');
           }
+        }
+        sheet.raw['sheetPr'] = pr;
+      }
+      // pageSetup must keep its relationship id when it has one.
+      sheet.raw['pageSetup'] = setup;
+      if (margins != null) {
+        const presets = {
+          'Normal': (0.7, 0.7, 0.75, 0.75, 0.3, 0.3),
+          'Wide': (1.0, 1.0, 1.0, 1.0, 0.5, 0.5),
+          'Narrow': (0.25, 0.25, 0.75, 0.75, 0.3, 0.3),
+        };
+        final p = presets[margins]!;
+        sheet.raw['pageMargins'] = '<pageMargins left="${p.$1}" right="${p.$2}" top="${p.$3}" bottom="${p.$4}" header="${p.$5}" footer="${p.$6}"/>';
+      }
+      if (printGrid != null || printHeadings != null) {
+        final old = sheet.raw['printOptions'] ?? '';
+        var grid = old.contains('gridLines="1"');
+        var heads = old.contains('headings="1"');
+        if (printGrid != null) grid = printGrid;
+        if (printHeadings != null) heads = printHeadings;
+        sheet.raw['printOptions'] = grid || heads ? '<printOptions${heads ? ' headings="1"' : ''}${grid ? ' gridLines="1"' : ''}/>' : '';
+      }
+    });
+  }
 
-          return AlertDialog(
-            title: const Text('Page Setup'),
-            content: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    'Orientation',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Wrap(
-                    children: [
-                      chip(
-                        'Portrait',
-                        orientation == 'portrait',
-                        () => setDialogState(() => orientation = 'portrait'),
-                      ),
-                      chip(
-                        'Landscape',
-                        orientation == 'landscape',
-                        () => setDialogState(
-                          () => orientation = 'landscape',
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  const Text(
-                    'Paper Size',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Wrap(
-                    children: [
-                      for (final item in const [
-                        (9, 'A4'),
-                        (1, 'Letter'),
-                        (8, 'A3'),
-                      ])
-                        chip(
-                          item.$2,
-                          paperSize == item.$1,
-                          () => setDialogState(() => paperSize = item.$1),
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  const Text(
-                    'Margins',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Wrap(
-                    children: [
-                      for (final item in const [
-                        ('normal', 'Normal'),
-                        ('narrow', 'Narrow'),
-                        ('wide', 'Wide'),
-                      ])
-                        chip(
-                          item.$2,
-                          margins == item.$1,
-                          () => setDialogState(() => margins = item.$1),
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 4),
-                  CheckboxListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    controlAffinity: ListTileControlAffinity.leading,
-                    value: printGridlines,
-                    onChanged: (value) => setDialogState(
-                      () => printGridlines = value == true,
-                    ),
-                    title: const Text(
-                      'Print Gridlines',
-                      style: TextStyle(fontSize: 12.5),
-                    ),
-                  ),
-                  CheckboxListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    controlAffinity: ListTileControlAffinity.leading,
-                    value: printHeadings,
-                    onChanged: (value) => setDialogState(
-                      () => printHeadings = value == true,
-                    ),
-                    title: const Text(
-                      'Print Headings',
-                      style: TextStyle(fontSize: 12.5),
-                    ),
-                  ),
+  void _setPrintArea({bool clear = false}) {
+    final book = _book;
+    if (book == null) return;
+    _change((book, sheet) {
+      book.definedNames.removeWhere((d) => d.name == '_xlnm.Print_Area' && d.localSheet == _sheet);
+      if (!clear) book.definedNames.add(DefinedNameModel('_xlnm.Print_Area', absoluteRef(book, _sheet, _sel), localSheet: _sheet));
+    });
+  }
+
+  Future<void> _printTitles() async {
+    final text = await askText(context, 'Print Titles', 'Rows to repeat at top (e.g. 1:1)', initial: '${_range.top + 1}:${_range.top + 1}');
+    if (text == null) return;
+    final m = RegExp(r'^\$?(\d+):\$?(\d+)$').firstMatch(text.trim());
+    _change((book, sheet) {
+      book.definedNames.removeWhere((d) => d.name == '_xlnm.Print_Titles' && d.localSheet == _sheet);
+      if (m != null) {
+        book.definedNames.add(DefinedNameModel('_xlnm.Print_Titles', '${quoteSheetName(sheet.name)}!\$${m.group(1)}:\$${m.group(2)}', localSheet: _sheet));
+      }
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Formulas tab
+  // -------------------------------------------------------------------------
+
+  Future<void> _insertFunction({String? category}) async {
+    final fn = await showInsertFunctionDialog(context, category: category);
+    if (fn == null) return;
+    final m = _model;
+    final current = m?.input(_row, _column) ?? '';
+    _grid.beginEdit(current.startsWith('=') && !current.endsWith(')') ? '$current$fn(' : '=$fn(');
+  }
+
+  Future<void> _defineName({DefinedNameModel? editing}) async {
+    final book = _book;
+    if (book == null) return;
+    final name = TextEditingController(text: editing?.name ?? '');
+    final refers = TextEditingController(text: editing == null ? absoluteRef(book, _sheet, _sel) : editing.value);
+    final comment = TextEditingController(text: editing?.comment ?? '');
+    int? scope = editing?.localSheet;
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setState) => AlertDialog(
+            title: Text(editing == null ? 'New Name' : 'Edit Name'),
+            content: Column(mainAxisSize: MainAxisSize.min, children: [
+              TextField(controller: name, decoration: const InputDecoration(labelText: 'Name')),
+              DropdownButtonFormField<int?>(
+                initialValue: scope,
+                decoration: const InputDecoration(labelText: 'Scope'),
+                items: [
+                  const DropdownMenuItem<int?>(value: null, child: Text('Workbook')),
+                  for (var i = 0; i < book.sheets.length; i++) DropdownMenuItem<int?>(value: i, child: Text(book.sheets[i].name)),
                 ],
+                onChanged: (v) => setState(() => scope = v),
               ),
+              TextField(controller: comment, decoration: const InputDecoration(labelText: 'Comment')),
+              TextField(controller: refers, decoration: const InputDecoration(labelText: 'Refers to')),
+            ]),
+            actions: okCancel(ctx, () => Navigator.pop(ctx, true)),
+          )),
+    );
+    if (result != true) return;
+    final n = name.text.trim();
+    final valid = RegExp(r'^[A-Za-z_\\][A-Za-z0-9_.]*$').hasMatch(n) && parseCellName(n) == null && n.length <= 255;
+    final taken = book.definedNames.any((d) => d != editing && d.name.toLowerCase() == n.toLowerCase() && d.localSheet == scope);
+    if (!valid || taken) {
+      if (mounted) inform(context, 'Microsoft Excel', taken ? 'The name already exists. Enter a unique name.' : 'The name that you entered is not valid.');
+      return;
+    }
+    var value = refers.text.trim();
+    if (value.startsWith('=')) value = value.substring(1);
+    _change((book, sheet) {
+      if (editing != null) book.definedNames.remove(editing);
+      book.definedNames.add(DefinedNameModel(n, value, localSheet: scope, comment: comment.text));
+      book.recalculateAll();
+    });
+  }
+
+  Future<void> _nameManager() async {
+    final book = _book;
+    if (book == null) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setState) {
+        final names = book.definedNames.where((d) => !d.hidden && !d.name.startsWith('_xlnm.')).toList();
+        return AlertDialog(
+          title: const Text('Name Manager'),
+          content: SizedBox(
+            width: 380,
+            height: 360,
+            child: names.isEmpty
+                ? const Center(child: Text('No names defined.'))
+                : ListView(children: [
+                    for (final d in names)
+                      ListTile(
+                        dense: true,
+                        title: Text(d.name, style: const TextStyle(fontWeight: FontWeight.w600)),
+                        subtitle: Text('=${d.value}   ${d.localSheet == null ? 'Workbook' : book.sheets[d.localSheet!].name}'),
+                        trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                          IconButton(
+                            icon: const Icon(Icons.edit_outlined, size: 18),
+                            onPressed: () async {
+                              Navigator.pop(ctx);
+                              await _defineName(editing: d);
+                            },
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.delete_outline, size: 18),
+                            onPressed: () {
+                              _change((book, sheet) => book.definedNames.remove(d));
+                              setState(() {});
+                            },
+                          ),
+                        ]),
+                      ),
+                  ]),
+          ),
+          actions: [
+            TextButton(onPressed: () { Navigator.pop(ctx); _defineName(); }, child: const Text('New…')),
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+          ],
+        );
+      }),
+    );
+  }
+
+  void _trace({required bool precedents}) {
+    final m = _model;
+    if (m == null) return;
+    final arrows = List<(int, int, int, int)>.of(_arrows);
+    if (precedents) {
+      final f = m.formula(_row, _column);
+      if (f == null) {
+        _snack('The active cell doesn\'t contain a formula.');
+        return;
+      }
+      for (final r in formulaReferences(f)) {
+        if (r.sheet != null && r.sheet!.toLowerCase() != m.name.toLowerCase()) continue;
+        arrows.add((r.top, r.left, _row, _column));
+      }
+    } else {
+      m.formulas.forEach((key, f) {
+        for (final r in formulaReferences(f)) {
+          if (r.sheet != null && r.sheet!.toLowerCase() != m.name.toLowerCase()) continue;
+          if (r.contains(_row, _column)) {
+            final p = parseCellName(key)!;
+            arrows.add((_row, _column, p.$1, p.$2));
+            break;
+          }
+        }
+      });
+      if (arrows.length == _arrows.length) _snack('No formulas refer to the active cell.');
+    }
+    setState(() => _arrows = arrows);
+  }
+
+  Future<void> _errorChecking() async {
+    final m = _model;
+    if (m == null) return;
+    final errors = <(int, int)>[];
+    m.formulas.forEach((key, _) {
+      final p = parseCellName(key)!;
+      if (FormulaError.tryParse(m.value(p.$1, p.$2)) != null) errors.add(p);
+    });
+    errors.sort((a, b) => a.$1 != b.$1 ? a.$1 - b.$1 : a.$2 - b.$2);
+    if (errors.isEmpty) {
+      inform(context, 'Error Checking', 'The error check is complete for the entire sheet.');
+      return;
+    }
+    final pick = await pickOne(context, 'Error Checking', [for (final (r, c) in errors) '${cellName(r, c)}   ${m.value(r, c)}   ${m.formula(r, c)}']);
+    if (pick != null) _grid.select(CellRange.cell(errors[pick].$1, errors[pick].$2));
+  }
+
+  Future<void> _watchWindow() async {
+    final book = _book;
+    if (book == null) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setState) => AlertDialog(
+            title: const Text('Watch Window'),
+            content: SizedBox(
+              width: 360,
+              height: 300,
+              child: ListView(children: [
+                for (final w in _watch)
+                  ListTile(
+                    dense: true,
+                    title: Text(w),
+                    subtitle: Text(resolveRefValues(book, w, _sheet).firstOrNull ?? ''),
+                    trailing: IconButton(icon: const Icon(Icons.close, size: 18), onPressed: () => setState(() => _watch.remove(w))),
+                  ),
+              ]),
             ),
             actions: [
               TextButton(
-                onPressed: () => Navigator.pop(dialogContext, false),
-                child: const Text('Cancel'),
+                onPressed: () => setState(() => _watch = [..._watch, '${quoteSheetName(book.sheets[_sheet].name)}!${cellName(_row, _column)}']),
+                child: const Text('Add Watch'),
               ),
-              FilledButton(
-                onPressed: () => Navigator.pop(dialogContext, true),
-                child: const Text('OK'),
-              ),
+              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
             ],
-          );
-        },
-      ),
-    );
-    if (confirmed != true) return;
-    await _runSheetOp(
-      (args) => compute(setXlsxPageSetup, args),
-      {
-        'orientation': orientation,
-        'paperSize': paperSize,
-        'margins': margins,
-        'printGridlines': printGridlines,
-        'printHeadings': printHeadings,
-      },
-      '',
+          )),
     );
   }
 
-  Future<void> _openPrintAreaDialog() async {
-    final defaultRange = _range.isSingle
-        ? 'A1:${_columnLabel(_column)}${_row + 1}'
-        : _range.name;
-    final controller = TextEditingController(text: defaultRange);
-    final confirmed = await showDialog<bool>(
+  void _calculate({bool sheetOnly = false}) {
+    _change((book, sheet) => book.recalculateAll(onlySheet: sheetOnly ? _sheet : null));
+  }
+
+  // -------------------------------------------------------------------------
+  // Data tools
+  // -------------------------------------------------------------------------
+
+  Future<void> _textToColumns() async {
+    const options = [(',', 'Comma'), (';', 'Semicolon'), ('\t', 'Tab'), (' ', 'Space'), ('|', 'Pipe (|)'), ('-', 'Dash (-)')];
+    final pick = await pickOne(context, 'Convert Text to Columns', [for (final o in options) o.$2]);
+    if (pick == null) return;
+    final r = _sel;
+    _change((book, sheet) => textToColumns(book, _sheet, r, options[pick].$1, treatConsecutive: options[pick].$1 == ' '));
+  }
+
+  Future<void> _removeDuplicates() async {
+    final m = _model;
+    if (m == null) return;
+    final region = _range.isSingle ? currentRegion(m, _row, _column) : _sel;
+    final headers = guessHeaders(m, region);
+    final selected = {for (var c = region.left; c <= region.right; c++) c};
+    var hasHeader = headers;
+    final ok = await showDialog<bool>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Set Print Area'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          textDirection: TextDirection.ltr,
-          decoration: const InputDecoration(
-            labelText: 'Range (e.g. A1:D20)',
-            helperText: 'Saved in the workbook',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('OK'),
-          ),
-        ],
-      ),
-    );
-    final range = _latinDigits(controller.text.trim()).toUpperCase();
-    controller.dispose();
-    if (confirmed != true) return;
-    if (!RegExp(
-      r'^[A-Z]+[0-9]+(:[A-Z]+[0-9]+)?$',
-    ).hasMatch(range)) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Enter a valid range (e.g. A1:D20)')),
-      );
-      return;
-    }
-    try {
-      await _settle();
-      final file = await Services.store.absolute(_record.storedPath);
-      final bytes = await file.readAsBytes();
-      final result = await compute(setXlsxPrintArea, <String, dynamic>{
-        'bytes': bytes.toList(),
-        'sheet': _sheet,
-        'range': range,
-      });
-      if (!mounted) return;
-      if (result['ok'] != true) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('Couldn\'t save changes')));
-        return;
-      }
-      await _applyPatched(
-        (result['bytes'] as List).cast<int>(),
-        '',
-      );
-    } catch (_) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Couldn\'t save changes')));
-    }
-  }
-
-  Future<void> _openWatchDialog() async {
-    final currentRef = '${_columnLabel(_column)}${_row + 1}';
-    var refs = [..._watchRefs];
-    var values = <String, String>{};
-    var formulas = <String, String>{};
-
-    Future<void> load() async {
-      var maxRow = _row + 1;
-      var maxCol = _column + 1;
-      for (final ref in refs) {
-        final m = RegExp(r'^([A-Z]+)(\d+)$').firstMatch(ref);
-        if (m == null) continue;
-        var col = 0;
-        for (final code in m.group(1)!.codeUnits) {
-          col = col * 26 + (code - 64);
-        }
-        maxCol = math.max(maxCol, col);
-        maxRow = math.max(maxRow, int.tryParse(m.group(2)!) ?? 1);
-      }
-      try {
-        await _settle();
-      final file = await Services.store.absolute(_record.storedPath);
-        final bytes = await file.readAsBytes();
-        final tables = await compute(parseXlsxTables, <String, dynamic>{
-          'bytes': bytes.toList(),
-          'maxRows': maxRow,
-          'maxColumns': maxCol,
-        });
-        if (_sheet >= tables.length) return;
-        final rows = (tables[_sheet]['rows'] as List).cast<List<String>>();
-        formulas =
-            ((tables[_sheet]['formulas'] as Map?) ?? const {})
-                .cast<String, String>();
-        final nextValues = <String, String>{};
-        for (final ref in refs) {
-          final m = RegExp(r'^([A-Z]+)(\d+)$').firstMatch(ref);
-          if (m == null) continue;
-          var col = 0;
-          for (final code in m.group(1)!.codeUnits) {
-            col = col * 26 + (code - 64);
-          }
-          final row = int.tryParse(m.group(2)!) ?? 1;
-          final r = row - 1;
-          final c = col - 1;
-          nextValues[ref] =
-              (r < rows.length && c < rows[r].length) ? rows[r][c] : '';
-        }
-        values = nextValues;
-      } catch (_) {}
-    }
-
-    await load();
-    if (!mounted) return;
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, setDialogState) => AlertDialog(
-          title: const Text('Watch Window'),
-          content: SizedBox(
-            width: double.maxFinite,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  for (final ref in refs)
-                    ListTile(
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      title: Text(
-                        ref,
-                        style: const TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      subtitle: Text(
-                        formulas[ref] == null
-                            ? 'Value: ${values[ref] ?? ''}'
-                            : '${formulas[ref]}\nValue: ${values[ref] ?? ''}',
-                        style: const TextStyle(fontSize: 11.5),
-                      ),
-                      trailing: IconButton(
-                        icon: const Icon(Icons.close, size: 18),
-                        onPressed: () {
-                          setState(() => _watchRefs = [..._watchRefs]..remove(ref));
-                          setDialogState(() => refs = [...refs]..remove(ref));
-                        },
-                      ),
-                    ),
-                  if (refs.isEmpty)
-                    const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 12),
-                      child: Text(
-                        'No cells added to the Watch Window',
-                        style: TextStyle(fontSize: 12),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () async {
-                if (refs.contains(currentRef)) return;
-                setState(() => _watchRefs = [..._watchRefs, currentRef]);
-                setDialogState(() => refs = [...refs, currentRef]);
-                await load();
-                setDialogState(() {});
-              },
-              child: const Text('Add Watch'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: const Text('Close'),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Future<void> _openDefineNameDialog() async {
-    final nameController = TextEditingController();
-    final rangeController = TextEditingController(text: _range.name);
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Define Name'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: nameController,
-              autofocus: true,
-              textDirection: TextDirection.ltr,
-              decoration: const InputDecoration(
-                labelText: 'Name',
-                helperText: 'Letters, digits and underscore; not like A1',
-              ),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: rangeController,
-              textDirection: TextDirection.ltr,
-              decoration: const InputDecoration(
-                labelText: 'Refers to',
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('OK'),
-          ),
-        ],
-      ),
-    );
-    final name = nameController.text.trim();
-    final range =
-        _latinDigits(rangeController.text.trim()).toUpperCase();
-    nameController.dispose();
-    rangeController.dispose();
-    if (confirmed != true || name.isEmpty || range.isEmpty) return;
-    try {
-      await _settle();
-      final file = await Services.store.absolute(_record.storedPath);
-      final bytes = await file.readAsBytes();
-      final result = await compute(setXlsxDefinedName, <String, dynamic>{
-        'bytes': bytes.toList(),
-        'sheet': _sheet,
-        'name': name,
-        'range': range,
-      });
-      if (!mounted) return;
-      if (result['ok'] != true) {
-        final message = result['reason'] == 'range'
-            ? 'Enter a valid range (e.g. A1:B10)'
-            : 'The name is not valid';
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(message)));
-        return;
-      }
-      await _applyPatched(
-        (result['bytes'] as List).cast<int>(),
-        '',
-      );
-    } catch (_) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Couldn\'t save changes')));
-    }
-  }
-
-  Future<List<Map<String, dynamic>>> _readDefinedNames() async {
-    try {
-      await _settle();
-      final file = await Services.store.absolute(_record.storedPath);
-      final bytes = await file.readAsBytes();
-      final result = await compute(listXlsxDefinedNames, <String, dynamic>{
-        'bytes': bytes.toList(),
-      });
-      return ((result['names'] as List?) ?? const [])
-          .cast<Map<String, dynamic>>();
-    } catch (_) {
-      return const [];
-    }
-  }
-
-  Future<void> _openNameManagerDialog() async {
-    var names = await _readDefinedNames();
-    if (!mounted) return;
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, setDialogState) {
-          Future<void> removeName(Map<String, dynamic> item) async {
-            try {
-              await _settle();
-      final file = await Services.store.absolute(_record.storedPath);
-              final bytes = await file.readAsBytes();
-              final result = await compute(
-                deleteXlsxDefinedName,
-                <String, dynamic>{
-                  'bytes': bytes.toList(),
-                  'sheet': item['sheet'] ?? -1,
-                  'name': item['name'],
-                },
-              );
-              if (!mounted) return;
-              if (result['ok'] != true) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Couldn\'t delete')),
-                );
-                return;
-              }
-              await _applyPatched(
-                (result['bytes'] as List).cast<int>(),
-                '',
-              );
-              names = await _readDefinedNames();
-              if (dialogContext.mounted) setDialogState(() {});
-            } catch (_) {
-              if (!mounted) return;
-              ScaffoldMessenger.of(
-                context,
-              ).showSnackBar(const SnackBar(content: Text('Couldn\'t delete')));
-            }
-          }
-
-          return AlertDialog(
-            title: const Text('Name Manager'),
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setState) => AlertDialog(
+            title: const Text('Remove Duplicates'),
             content: SizedBox(
-              width: double.maxFinite,
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    for (final item in names)
-                      ListTile(
+              width: 320,
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                CheckboxListTile(contentPadding: EdgeInsets.zero, value: hasHeader, title: const Text('My data has headers'), onChanged: (v) => setState(() => hasHeader = v == true)),
+                SizedBox(
+                  height: 220,
+                  child: ListView(children: [
+                    for (var c = region.left; c <= region.right; c++)
+                      CheckboxListTile(
                         dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        title: Text(
-                          '${item['name']}',
-                          style: const TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                        subtitle: Text(
-                          '${item['range']}',
-                          style: const TextStyle(fontSize: 11.5),
-                        ),
-                        trailing: IconButton(
-                          icon: const Icon(Icons.delete_outline, size: 18),
-                          onPressed: () => removeName(item),
-                        ),
+                        value: selected.contains(c),
+                        title: Text(hasHeader && m.value(region.top, c).isNotEmpty ? m.value(region.top, c) : 'Column ${columnName(c)}'),
+                        onChanged: (v) => setState(() => v == true ? selected.add(c) : selected.remove(c)),
                       ),
-                    if (names.isEmpty)
-                      const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 12),
-                        child: Text(
-                          'No names defined',
-                          style: TextStyle(fontSize: 12),
-                        ),
-                      ),
-                  ],
+                  ]),
                 ),
-              ),
+              ]),
             ),
-            actions: [
-              FilledButton(
-                onPressed: () => Navigator.pop(dialogContext),
-                child: const Text('Close'),
-              ),
-            ],
-          );
-        },
-      ),
+            actions: okCancel(ctx, () => Navigator.pop(ctx, true)),
+          )),
     );
+    if (ok != true || selected.isEmpty) return;
+    var removed = 0;
+    _change((book, sheet) => removed = removeDuplicates(book, _sheet, region, selected.toList()..sort(), hasHeader: hasHeader), structure: true);
+    if (mounted) inform(context, 'Microsoft Excel', removed == 0 ? 'No duplicate values found.' : '$removed duplicate values found and removed.');
   }
 
-  Future<void> _calculateSheet() async {
-    final book = _grid.workbook;
-    if (book != null) {
-      // Recalculate in memory, then store the new cached results.
-      final changes = book.recalculateAll();
-      _queueChanges(changes);
-      setState(() {});
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(changes.isEmpty
-            ? 'All formulas are up to date'
-            : '${changes.length} formulas recalculated'),
-      ));
-      return;
-    }
-    if (_busy) return;
-    setState(() => _busy = true);
-    try {
-      await _settle();
-      final file = await Services.store.absolute(_record.storedPath);
-      final bytes = await file.readAsBytes();
-      final result = await compute(recalculateXlsxSheet, <String, dynamic>{
-        'bytes': bytes.toList(),
-        'sheet': _sheet,
-      });
-      if (!mounted) return;
-      if (result['ok'] != true) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('Couldn\'t complete the operation')));
-        return;
+  Future<void> _workbookStatistics() async {
+    final book = _book;
+    final m = _model;
+    if (book == null || m == null) return;
+    var cells = 0, formulas = 0;
+    for (final s in book.sheets) {
+      for (final row in s.rows) {
+        cells += row.where((v) => v.isNotEmpty).length;
       }
-      final count = (result['count'] as int?) ?? 0;
-      if (count == 0) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('No formulas to calculate')),
-        );
-        return;
-      }
-      await _applyPatched(
-        (result['bytes'] as List).cast<int>(),
-        '$count formulas calculated',
+      formulas += s.formulas.length;
+    }
+    final sheetCells = m.rows.fold<int>(0, (n, r) => n + r.where((v) => v.isNotEmpty).length);
+    inform(
+      context,
+      'Workbook Statistics',
+      'Current sheet: ${m.name}\n'
+          '  End of sheet: ${m.usedRows == 0 ? 'A1' : cellName(m.usedRows - 1, math.max(0, m.usedColumns - 1))}\n'
+          '  Cells with data: $sheetCells\n'
+          '  Formulas: ${m.formulas.length}\n'
+          '  Notes: ${m.notes.length}\n\n'
+          'Workbook\n'
+          '  Sheets: ${book.sheets.length}\n'
+          '  Cells with data: $cells\n'
+          '  Formulas: $formulas\n'
+          '  Charts and objects: ${book.sheets.fold<int>(0, (n, s) => n + s.objects.length)}',
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // View
+  // -------------------------------------------------------------------------
+
+  void _freeze(String kind) {
+    final m = _model;
+    if (m == null) return;
+    _snapshot();
+    switch (kind) {
+      case 'panes':
+        m.freezeRows = _row;
+        m.freezeColumns = _column;
+      case 'top':
+        m.freezeRows = 1;
+        m.freezeColumns = 0;
+      case 'first':
+        m.freezeRows = 0;
+        m.freezeColumns = 1;
+      default:
+        m.freezeRows = 0;
+        m.freezeColumns = 0;
+    }
+    _grid.refresh();
+    _markDirty();
+  }
+
+  void _toggleSheetView(void Function(SheetModel sheet) change) {
+    final m = _model;
+    if (m == null) return;
+    change(m);
+    _grid.refresh();
+    if (_editing) _markDirty();
+    setState(() {});
+  }
+
+  void _setZoom(double z) {
+    _zoom.value = z.clamp(kMinGridZoom, kMaxGridZoom).toDouble();
+    final m = _model;
+    if (m != null) m.zoomScale = (_zoom.value * 100).round();
+  }
+
+  // -------------------------------------------------------------------------
+  // Ribbon
+  // -------------------------------------------------------------------------
+
+  Widget _big(IconData icon, String label, VoidCallback? onPressed, {bool active = false}) => OfficeBigButton(
+        icon: icon,
+        label: label,
+        accent: _green,
+        active: active,
+        onPressed: onPressed,
       );
-    } catch (_) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Couldn\'t complete the operation')));
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
 
-  Future<void> _setSheetView({
-    int? freezeRows,
-    bool? rtl,
-    int? freezeColumns,
-  }) async {
-    final nextRows = freezeRows ?? _freezeRows;
-    final nextRtl = rtl ?? _rtl;
-    final nextColumns = freezeColumns ?? _freezeColumns;
-    final ok = await _runSheetOp(
-      (args) => compute(setXlsxSheetView, args),
-      {
-        'freezeRows': nextRows,
-        'rtl': nextRtl,
-        'freezeColumns': nextColumns,
-      },
-      '',
-    );
-    if (ok && mounted) {
-      setState(() {
-        _freezeRows = nextRows;
-        _rtl = nextRtl;
-        _freezeColumns = nextColumns;
-      });
-    }
-  }
-
-  /// حالت ثابت‌کردن ردیف/ستون و راست‌چین را در تب VIEW تازه می‌کند.
-  Future<void> _refreshViewState() async {
-    if (!_canEdit) return;
-    try {
-      await _settle();
-      final file = await Services.store.absolute(_record.storedPath);
-      final bytes = await file.readAsBytes();
-      final result = await compute(readXlsxSheetView, <String, dynamic>{
-        'bytes': bytes.toList(),
-        'sheet': _sheet,
-      });
-      if (!mounted) return;
-      setState(() {
-        _freezeRows =
-            (result['freezeRows'] as int?) ??
-            (result['freezeTop'] == true ? 1 : 0);
-        _freezeColumns =
-            (result['freezeColumns'] as int?) ??
-            (result['freezeColumn'] == true ? 1 : 0);
-        _rtl = result['rtl'] == true;
-        _viewSheet = _sheet;
-      });
-    } catch (_) {}
-  }
-
-  /// قفل برگه یا فایل کاری را در تب REVIEW تازه می‌کند.
-  Future<void> _refreshProtection() async {
-    if (!_canEdit) return;
-    try {
-      await _settle();
-      final file = await Services.store.absolute(_record.storedPath);
-      final bytes = await file.readAsBytes();
-      final result = await compute(readXlsxProtection, <String, dynamic>{
-        'bytes': bytes.toList(),
-        'sheet': _sheet,
-      });
-      if (!mounted) return;
-      setState(() {
-        _sheetProtected = result['sheet'] == true;
-        _workbookProtected = result['workbook'] == true;
-        _protectionSheet = _sheet;
-      });
-    } catch (_) {}
-  }
-
-  /// قفل کردن برگهٔ جاری یا باز کردن قفل آن (برای Excel).
-  Future<void> _toggleSheetProtection() async {
-    final protect = !_sheetProtected;
-    final ok = await _runSheetOp(
-      (args) => compute(setXlsxSheetProtection, args),
-      {'protect': protect},
-      protect ? 'Sheet protected' : 'Sheet unprotected',
-    );
-    if (ok && mounted) setState(() => _sheetProtected = protect);
-  }
-
-  /// قفل کردن ساختار فایل کاری یا باز کردن قفل آن (برای Excel).
-  Future<void> _toggleWorkbookProtection() async {
-    final protect = !_workbookProtected;
-    final ok = await _runSheetOp(
-      (args) => compute(setXlsxWorkbookProtection, args),
-      {'protect': protect},
-      protect ? 'Workbook protected' : 'Workbook unprotected',
-    );
-    if (ok && mounted) setState(() => _workbookProtected = protect);
-  }
-
-  /// کادر آمار فایل مثل Workbook Statistics در Excel.
-  Future<void> _openWorkbookStatsDialog() async {
-    Map<String, dynamic> stats = const {};
-    try {
-      await _settle();
-      final file = await Services.store.absolute(_record.storedPath);
-      final bytes = await file.readAsBytes();
-      stats = await compute(xlsxWorkbookStats, <String, dynamic>{
-        'bytes': bytes.toList(),
-      });
-    } catch (_) {}
-    if (!mounted) return;
-    String num(String key) => DualDate.persianDigits('${(stats[key] as int?) ?? 0}');
-    Widget statRow(String label, String value) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 4),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text(label, style: const TextStyle(fontSize: 13)),
-            Text(
-              value,
-              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
-            ),
-          ],
-        ),
+  Widget _menu<T>(IconData icon, String label, List<PopupMenuEntry<T>> Function() items, ValueChanged<T> onSelected, {bool active = false}) =>
+      OfficeMenuButton<T>(
+        face: OfficeButtonFace(label: label, icon: icon, hasMenu: true, accent: _green, active: active),
+        itemBuilder: (_) => items(),
+        onSelected: onSelected,
       );
-    }
 
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Workbook Statistics'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            statRow('Sheets', num('sheets')),
-            statRow('Rows with data', num('rows')),
-            statRow('Cells with data', num('cells')),
-            statRow('Formulas', num('formulas')),
-          ],
-        ),
-        actions: [
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('OK'),
+  PopupMenuItem<String> _item(String value, String label, [IconData? icon]) => PopupMenuItem<String>(
+        value: value,
+        height: 38,
+        child: Row(children: [
+          if (icon != null) ...[Icon(icon, size: 18, color: OfficeStyle.soft), const SizedBox(width: 10)],
+          Flexible(child: Text(label, style: const TextStyle(fontSize: 13.5))),
+        ]),
+      );
+
+  PopupMenuItem<String> _header(String label) => PopupMenuItem<String>(
+        enabled: false,
+        height: 28,
+        child: Text(label, style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: kExcelGreen)),
+      );
+
+  Widget _letter(String letter, String tooltip, bool active, VoidCallback onPressed, {bool bold = false, bool italic = false, bool underline = false}) =>
+      OfficeLetterButton(letter: letter, tooltip: tooltip, active: active, onPressed: onPressed, accent: _green, bold: bold, italic: italic, underline: underline);
+
+  Widget _colorButton(IconData icon, String label, String color, VoidCallback onApply, VoidCallback onPick) => Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          OfficeBigButton(
+            leading: Column(mainAxisSize: MainAxisSize.min, children: [
+              Icon(icon, size: 20, color: OfficeStyle.ink),
+              Container(width: 18, height: 4, color: hexToColor(color) ?? Colors.black),
+            ]),
+            label: label,
+            accent: _green,
+            onPressed: onApply,
           ),
+          InkWell(onTap: onPick, child: const Padding(padding: EdgeInsets.symmetric(vertical: 14), child: Icon(Icons.arrow_drop_down, size: 18))),
         ],
-      ),
-    );
-  }
+      );
 
-  /// نوار ابزار به سبک Microsoft Excel با سربرگ‌های انگلیسی.
-  Widget _buildRibbon() {
-    const tabs = [
-      'HOME',
-      'INSERT',
-      'PAGE LAYOUT',
-      'FORMULAS',
-      'DATA',
-      'REVIEW',
-      'VIEW',
-    ];
-    return OfficeRibbon(
-      accent: OfficeStyle.excel,
-      tabs: tabs,
-      selected: _tab,
-      onSelect: (i) {
-        setState(() => _tab = i);
-        if (i == 5) _refreshProtection();
-        if (i == 6) _refreshViewState();
-      },
-      groups: _ribbonTools(),
-    );
-  }
-
-  List<OfficeGroup> _ribbonTools() {
-    final off = _busy;
+  List<OfficeGroup> _groups() {
+    final m = _model;
+    final s = _activeStyle;
+    final protected = m?.protection.on ?? false;
     switch (_tab) {
       case 0:
         return [
-          OfficeGroup(
-            caption: 'Clipboard',
-            children: [
-              OfficeBigButton(
-                icon: Icons.copy_outlined,
-                label: 'Copy',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : _copySelected,
-              ),
-              OfficeBigButton(
-                icon: Icons.cut_outlined,
-                label: 'Cut',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : () => _copySelected(cut: true),
-              ),
-              OfficeBigButton(
-                icon: Icons.paste_outlined,
-                label: 'Paste',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : _pasteClipboard,
-              ),
-              OfficeBigButton(
-                icon: Icons.format_paint_outlined,
-                label: 'Format Painter',
-                accent: OfficeStyle.excel,
-                active: _formatPainter,
-                onPressed: off ? null : _startFormatPainter,
-              ),
-            ],
-          ),
-          OfficeGroup(
-            caption: 'Styles',
-            children: [
-              OfficeBigButton(
-                icon: Icons.palette_outlined,
-                label: 'Cell Styles',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : _openStyleDialog,
-              ),
-            ],
-          ),
-          OfficeGroup(
-            caption: 'Alignment',
-            children: [
-              OfficeBigButton(
-                icon: Icons.merge_type,
-                label: 'Merge & Center',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : _openMergeDialog,
-              ),
-            ],
-          ),
-          OfficeGroup(
-            caption: 'Cells',
-            children: [
-              OfficeBigButton(
-                icon: Icons.add,
-                label: 'Insert Row',
-                accent: OfficeStyle.excel,
-                onPressed: off
-                    ? null
-                    : () => _runSheetOp(
-                        (args) => compute(insertXlsxRow, args),
-                        {'row': _row},
-                        '',
-                      ),
-              ),
-              OfficeBigButton(
-                icon: Icons.delete_outline,
-                label: 'Delete Row',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : _deleteSelectedRow,
-              ),
-              OfficeBigButton(
-                icon: Icons.add_box_outlined,
-                label: 'Insert Column',
-                accent: OfficeStyle.excel,
-                onPressed: off
-                    ? null
-                    : () => _runSheetOp(
-                        (args) => compute(insertXlsxColumn, args),
-                        {'column': _column},
-                        '',
-                      ),
-              ),
-              OfficeBigButton(
-                icon: Icons.delete_sweep_outlined,
-                label: 'Delete Column',
-                accent: OfficeStyle.excel,
-                onPressed: off
-                    ? null
-                    : () => _runSheetOp(
-                        (args) => compute(deleteXlsxColumn, args),
-                        {'column': _column},
-                        '',
-                      ),
-              ),
-              OfficeBigButton(
-                icon: Icons.swap_horiz,
-                label: 'Column Width',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : _changeColumnWidth,
-              ),
-              OfficeBigButton(
-                icon: Icons.height,
-                label: 'Row Height',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : _changeRowHeight,
-              ),
-            ],
-          ),
-          OfficeGroup(
-            caption: 'Sort & Filter',
-            children: [
-              OfficeBigButton(
-                icon: Icons.sort_by_alpha,
-                label: 'Sort A to Z',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : () => _openSortDialog(ascending: true),
-              ),
-              OfficeBigButton(
-                icon: Icons.sort,
-                label: 'Sort Z to A',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : () => _openSortDialog(ascending: false),
-              ),
-              OfficeBigButton(
-                icon: Icons.filter_alt_outlined,
-                label: 'Filter',
-                accent: OfficeStyle.excel,
-                active: _filterText.isNotEmpty,
-                onPressed: off ? null : _openFilterDialog,
-              ),
-            ],
-          ),
-          OfficeGroup(
-            caption: 'Editing',
-            children: [
-              OfficeMenuButton<String>(
-                tooltip: 'AutoSum',
-                enabled: !off,
-                face: OfficeButtonFace(
-                  label: 'AutoSum',
-                  icon: Icons.functions,
-                  hasMenu: true,
-                  accent: OfficeStyle.excel,
-                  enabled: !off,
-                ),
-                onSelected: (fn) {
-                  if (off) return;
-                  if (fn == 'MORE') {
-                    _openInsertFunctionDialog();
-                  } else {
-                    _autoSum(fn);
-                  }
-                },
-                itemBuilder: (context) => const [
-                  PopupMenuItem(value: 'SUM', child: Text('Sum')),
-                  PopupMenuItem(value: 'AVERAGE', child: Text('Average')),
-                  PopupMenuItem(value: 'COUNT', child: Text('Count Numbers')),
-                  PopupMenuItem(value: 'MAX', child: Text('Max')),
-                  PopupMenuItem(value: 'MIN', child: Text('Min')),
-                  PopupMenuDivider(),
-                  PopupMenuItem(value: 'MORE', child: Text('More Functions…')),
-                ],
-              ),
-              OfficeBigButton(
-                icon: Icons.backspace_outlined,
-                label: 'Clear',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : _clearSelectedCell,
-              ),
-              OfficeBigButton(
-                icon: Icons.find_replace,
-                label: 'Replace',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : _openReplaceDialog,
-              ),
-              OfficeBigButton(
-                icon: Icons.search,
-                label: 'Find',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : _openFindDialog,
-              ),
-            ],
-          ),
+          OfficeGroup(caption: 'Undo', children: [
+            _big(Icons.undo, 'Undo', _undo.isEmpty ? null : _undoStep),
+            _big(Icons.redo, 'Redo', _redo.isEmpty ? null : _redoStep),
+          ]),
+          OfficeGroup(caption: 'Clipboard', children: [
+            _menu<String>(Icons.content_paste, 'Paste', () => [
+                  _item('all', 'Paste', Icons.content_paste),
+                  _item('formulas', 'Formulas', Icons.functions),
+                  _item('values', 'Values', Icons.looks_one_outlined),
+                  _item('formats', 'Formatting', Icons.format_paint_outlined),
+                  _item('transpose', 'Transpose', Icons.swap_horiz),
+                  _item('special', 'Paste Special…', Icons.more_horiz),
+                ], (v) async {
+              if (v == 'special') {
+                final r = await showPasteSpecialDialog(context);
+                if (r != null) _paste(what: r.$1, transpose: r.$2, skipBlanks: r.$3);
+              } else if (v == 'transpose') {
+                _paste(transpose: true);
+              } else {
+                _paste(what: v);
+              }
+            }),
+            _big(Icons.content_cut, 'Cut', () => _copy(cut: true)),
+            _big(Icons.content_copy, 'Copy', _copy),
+            _PainterButton(mode: _painterMode, onTap: _formatPainterTap, onDoubleTap: _formatPainterDouble),
+          ]),
+          OfficeGroup(caption: 'Font', children: [
+            _menu<String>(Icons.font_download_outlined, (s['fontFamily'] as String?) ?? 'Calibri',
+                () => [for (final f in kFontNames) _item(f, f)], (v) => _style({'fontName': v})),
+            _menu<String>(Icons.format_size, formatNumber((s['fontSize'] as num?)?.toDouble() ?? 11),
+                () => [for (final z in kFontSizes) _item(formatNumber(z), formatNumber(z))], (v) => _style({'fontSize': double.parse(v)})),
+            _big(Icons.text_increase, 'Increase Font Size', () => _fontSizeStep(1)),
+            _big(Icons.text_decrease, 'Decrease Font Size', () => _fontSizeStep(-1)),
+            _letter('B', 'Bold', s['bold'] == true, () => _toggle('bold'), bold: true),
+            _letter('I', 'Italic', s['italic'] == true, () => _toggle('italic'), italic: true),
+            _letter('U', 'Underline', s['underline'] == true, () => _toggle('underline'), underline: true),
+            _big(Icons.strikethrough_s, 'Strikethrough', () => _toggle('strike'), active: s['strike'] == true),
+            _menu<String>(Icons.border_all, 'Borders', () => [
+                  _item('bottom', 'Bottom Border', Icons.border_bottom),
+                  _item('top', 'Top Border', Icons.border_top),
+                  _item('left', 'Left Border', Icons.border_left),
+                  _item('right', 'Right Border', Icons.border_right),
+                  const PopupMenuDivider(),
+                  _item('none', 'No Border', Icons.border_clear),
+                  _item('all', 'All Borders', Icons.border_all),
+                  _item('outside', 'Outside Borders', Icons.border_outer),
+                  _item('thickBox', 'Thick Outside Borders', Icons.check_box_outline_blank),
+                  const PopupMenuDivider(),
+                  _item('bottomDouble', 'Bottom Double Border', Icons.border_bottom),
+                  _item('thickBottom', 'Thick Bottom Border', Icons.border_bottom),
+                  _item('topBottom', 'Top and Bottom Border', Icons.border_horizontal),
+                  _item('topDoubleBottom', 'Top and Double Bottom Border', Icons.border_horizontal),
+                  const PopupMenuDivider(),
+                  _item('color', 'Line Color…', Icons.color_lens_outlined),
+                  _item('style', 'Line Style…', Icons.line_style),
+                  _item('more', 'More Borders…', Icons.more_horiz),
+                ], (v) async {
+              if (v == 'color') {
+                final c = await pickColor(context, 'Line Color', noneLabel: 'Automatic');
+                if (c != null) setState(() => _borderColor = c.isEmpty ? null : c);
+              } else if (v == 'style') {
+                const styles = ['thin', 'medium', 'thick', 'double', 'dashed', 'dotted', 'hair', 'mediumDashed', 'dashDot'];
+                final i = await pickOne(context, 'Line Style', styles, selected: styles.indexOf(_borderStyle));
+                if (i != null) setState(() => _borderStyle = styles[i]);
+              } else if (v == 'more') {
+                _formatCells();
+              } else {
+                _borders(v);
+              }
+            }),
+            _colorButton(Icons.format_color_fill, 'Fill Color', _fillColor, () => _style({'fill': _fillColor}), () async {
+              final c = await pickColor(context, 'Fill Color');
+              if (c == null) return;
+              if (c.isNotEmpty) setState(() => _fillColor = c);
+              _style({'fill': c});
+            }),
+            _colorButton(Icons.format_color_text, 'Font Color', _fontColor, () => _style({'color': _fontColor}), () async {
+              final c = await pickColor(context, 'Font Color', noneLabel: 'Automatic');
+              if (c == null) return;
+              if (c.isNotEmpty) setState(() => _fontColor = c);
+              _style({'color': c});
+            }),
+          ]),
+          OfficeGroup(caption: 'Alignment', children: [
+            _big(Icons.vertical_align_top, 'Top Align', () => _style({'valign': 'top'}), active: s['valign'] == 'top'),
+            _big(Icons.vertical_align_center, 'Middle Align', () => _style({'valign': 'center'}), active: s['valign'] == 'center'),
+            _big(Icons.vertical_align_bottom, 'Bottom Align', () => _style({'valign': 'bottom'}), active: s['valign'] == null),
+            _big(Icons.format_align_left, 'Align Left', () => _style({'align': 'left'}), active: s['align'] == 'left'),
+            _big(Icons.format_align_center, 'Center', () => _style({'align': 'center'}), active: s['align'] == 'center'),
+            _big(Icons.format_align_right, 'Align Right', () => _style({'align': 'right'}), active: s['align'] == 'right'),
+            _menu<String>(Icons.text_rotate_up, 'Orientation', () => [
+                  _item('45', 'Angle Counterclockwise', Icons.text_rotation_angleup),
+                  _item('135', 'Angle Clockwise', Icons.text_rotation_angledown),
+                  _item('255', 'Vertical Text', Icons.text_rotate_vertical),
+                  _item('90', 'Rotate Text Up', Icons.text_rotate_up),
+                  _item('180', 'Rotate Text Down', Icons.text_rotation_down),
+                  _item('0', 'No Rotation', Icons.text_rotation_none),
+                  _item('format', 'Format Cell Alignment…', Icons.more_horiz),
+                ], (v) => v == 'format' ? _formatCells(tab: 1) : _style({'rotation': int.parse(v)})),
+            _big(Icons.wrap_text, 'Wrap Text', () => _toggle('wrap'), active: s['wrap'] == true),
+            _big(Icons.format_indent_decrease, 'Decrease Indent', () => _style({'indent': math.max(0, ((s['indent'] as num?)?.toInt() ?? 0) - 1), if (s['align'] == null) 'align': 'left'})),
+            _big(Icons.format_indent_increase, 'Increase Indent', () => _style({'indent': ((s['indent'] as num?)?.toInt() ?? 0) + 1, if (s['align'] == null) 'align': 'left'})),
+            _menu<String>(Icons.merge_type, 'Merge & Center', () => [
+                  _item('center', 'Merge & Center', Icons.merge_type),
+                  _item('across', 'Merge Across', Icons.table_rows_outlined),
+                  _item('cells', 'Merge Cells', Icons.crop_square),
+                  _item('unmerge', 'Unmerge Cells', Icons.call_split),
+                ], _merge),
+          ]),
+          OfficeGroup(caption: 'Number', children: [
+            _menu<String>(Icons.tag, _numberCategoryOf(_activeFormat), () => [
+                  for (final c in kNumberCategories.where((c) => c != 'Custom')) _item(c, '$c   ${_preview(c)}'),
+                  _item('more', 'More Number Formats…'),
+                ], (v) => v == 'more' ? _formatCells() : _style({'formatCode': formatForCategory(v)})),
+            _menu<String>(Icons.attach_money, 'Accounting', () => [
+                  _header('Accounting'),
+                  for (final c in kCurrencies) _item('acc:${c.$1}', '${c.$1}  Accounting'),
+                  _header('Currency'),
+                  for (final c in kCurrencies) _item('cur:${c.$1}', '${c.$1}  Currency'),
+                ], (v) {
+              final symbol = v.substring(4);
+              _style({'formatCode': v.startsWith('acc') ? accountingFormat(symbol) : currencyFormat(symbol)});
+            }),
+            _big(Icons.percent, 'Percent Style', () => _style({'formatCode': '0%'})),
+            _big(Icons.more_horiz, 'Comma Style', () => _style({'formatCode': '_(* #,##0.00_);_(* \\(#,##0.00\\);_(* "-"??_);_(@_)'})),
+            _big(Icons.exposure_plus_1, 'Increase Decimal', () => _decimals(1)),
+            _big(Icons.exposure_neg_1, 'Decrease Decimal', () => _decimals(-1)),
+          ]),
+          OfficeGroup(caption: 'Styles', children: [
+            _cfMenu(),
+            _menu<String>(Icons.palette_outlined, 'Cell Styles', () => [
+                  _header('Good, Bad and Neutral'),
+                  for (final n in ['Normal', 'Bad', 'Good', 'Neutral']) _item(n, n),
+                  _header('Data and Model'),
+                  for (final n in ['Calculation', 'Input', 'Output', 'Note', 'Warning Text']) _item(n, n),
+                  _header('Titles and Headings'),
+                  for (final n in ['Title', 'Heading 1', 'Heading 2', 'Total']) _item(n, n),
+                  _header('Number Format'),
+                  for (final n in ['Comma', 'Currency', 'Percent']) _item(n, n),
+                ], _cellStyle),
+            _big(Icons.tune, 'Format Cells', () => _formatCells()),
+          ]),
+          OfficeGroup(caption: 'Cells', children: [
+            _menu<String>(Icons.add_box_outlined, 'Insert', () => [
+                  _item('cells', 'Insert Cells…'),
+                  _item('rows', 'Insert Sheet Rows'),
+                  _item('columns', 'Insert Sheet Columns'),
+                  _item('sheet', 'Insert Sheet'),
+                ], (v) => switch (v) {
+                  'cells' => _insertCellsDialog(delete: false),
+                  'rows' => _insertRows(),
+                  'columns' => _insertColumns(),
+                  _ => _addSheet(),
+                }),
+            _menu<String>(Icons.indeterminate_check_box_outlined, 'Delete', () => [
+                  _item('cells', 'Delete Cells…'),
+                  _item('rows', 'Delete Sheet Rows'),
+                  _item('columns', 'Delete Sheet Columns'),
+                  _item('sheet', 'Delete Sheet'),
+                ], (v) => switch (v) {
+                  'cells' => _insertCellsDialog(delete: true),
+                  'rows' => _deleteRows(),
+                  'columns' => _deleteColumns(),
+                  _ => _sheetAction('delete', _sheet),
+                }),
+            _menu<String>(Icons.view_column_outlined, 'Format', () => [
+                  _header('Cell Size'),
+                  _item('rowHeight', 'Row Height…'),
+                  _item('autoRow', 'AutoFit Row Height'),
+                  _item('colWidth', 'Column Width…'),
+                  _item('autoCol', 'AutoFit Column Width'),
+                  _header('Visibility'),
+                  _item('hideRows', 'Hide Rows'),
+                  _item('hideCols', 'Hide Columns'),
+                  _item('unhideRows', 'Unhide Rows'),
+                  _item('unhideCols', 'Unhide Columns'),
+                  _item('hideSheet', 'Hide Sheet'),
+                  _item('unhideSheet', 'Unhide Sheet…'),
+                  _header('Organize Sheets'),
+                  _item('rename', 'Rename Sheet'),
+                  _item('move', 'Move or Copy Sheet…'),
+                  _item('tab', 'Tab Color'),
+                  _header('Protection'),
+                  _item('protect', protected ? 'Unprotect Sheet…' : 'Protect Sheet…'),
+                  _item('lock', s['locked'] == false ? 'Lock Cell' : 'Unlock Cell'),
+                  _item('format', 'Format Cells…'),
+                ], (v) => switch (v) {
+                  'rowHeight' => _rowHeight(),
+                  'autoRow' => _autoFitRows(),
+                  'colWidth' => _columnWidth(),
+                  'autoCol' => _autoFitColumns(),
+                  'hideRows' => _hide(rows: true, hide: true),
+                  'hideCols' => _hide(rows: false, hide: true),
+                  'unhideRows' => _hide(rows: true, hide: false),
+                  'unhideCols' => _hide(rows: false, hide: false),
+                  'hideSheet' => _sheetAction('hide', _sheet),
+                  'unhideSheet' => _sheetAction('unhide', _sheet),
+                  'rename' => _sheetAction('rename', _sheet),
+                  'move' => _sheetAction('move', _sheet),
+                  'tab' => _sheetAction('color', _sheet),
+                  'protect' => _toggleSheetProtection(),
+                  'lock' => _lockCells(s['locked'] == false),
+                  _ => _formatCells(),
+                }),
+          ]),
+          OfficeGroup(caption: 'Editing', children: [
+            _autoSumMenu(),
+            _menu<String>(Icons.south, 'Fill', () => [
+                  _item('down', 'Down', Icons.south),
+                  _item('right', 'Right', Icons.east),
+                  _item('up', 'Up', Icons.north),
+                  _item('left', 'Left', Icons.west),
+                  _item('series', 'Series…', Icons.linear_scale),
+                ], (v) => v == 'series' ? _fillSeriesDialog() : _fill(v)),
+            _menu<String>(Icons.cleaning_services_outlined, 'Clear', () => [
+                  _item('all', 'Clear All'),
+                  _item('formats', 'Clear Formats'),
+                  _item('contents', 'Clear Contents'),
+                  _item('notes', 'Clear Comments and Notes'),
+                  _item('links', 'Clear Hyperlinks'),
+                ], _clear),
+            _menu<String>(Icons.sort_by_alpha, 'Sort & Filter', () => [
+                  _item('asc', 'Sort A to Z', Icons.arrow_upward),
+                  _item('desc', 'Sort Z to A', Icons.arrow_downward),
+                  _item('custom', 'Custom Sort…', Icons.sort),
+                  const PopupMenuDivider(),
+                  _item('filter', m?.autoFilter == null ? 'Filter' : 'Filter (turn off)', Icons.filter_alt_outlined),
+                  _item('clear', 'Clear', Icons.filter_alt_off_outlined),
+                  _item('reapply', 'Reapply', Icons.refresh),
+                ], (v) => switch (v) {
+                  'asc' => _quickSort(true),
+                  'desc' => _quickSort(false),
+                  'custom' => _customSort(),
+                  'filter' => _toggleFilter(),
+                  'clear' => _clearFilter(),
+                  _ => _reapplyFilter(),
+                }),
+            _menu<String>(Icons.search, 'Find & Select', () => [
+                  _item('find', 'Find…', Icons.search),
+                  _item('replace', 'Replace…', Icons.find_replace),
+                  _item('goto', 'Go To…', Icons.near_me_outlined),
+                ], (v) => v == 'goto' ? _goToDialog() : showFindReplaceDialog(context, this, replace: v == 'replace')),
+          ]),
         ];
       case 1:
         return [
-          OfficeGroup(
-            caption: 'Sheets',
-            children: [
-              OfficeBigButton(
-                icon: Icons.add_box_outlined,
-                label: 'New Sheet',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : _openAddSheetDialog,
-              ),
-            ],
-          ),
-          OfficeGroup(
-            caption: 'Charts',
-            children: [
-              OfficeMenuButton<String>(
-                tooltip: 'Chart',
-                enabled: !off,
-                face: OfficeButtonFace(
-                  label: 'Chart',
-                  icon: Icons.insert_chart_outlined,
-                  hasMenu: true,
-                  accent: OfficeStyle.excel,
-                  enabled: !off,
-                ),
-                onSelected: (kind) {
-                  if (off) return;
-                  _openChartDialog(initialKind: kind);
-                },
-                itemBuilder: (context) => const [
-                  PopupMenuItem(value: 'bar', child: Text('Column')),
-                  PopupMenuItem(value: 'line', child: Text('Line')),
-                  PopupMenuItem(value: 'pie', child: Text('Pie')),
-                ],
-              ),
-            ],
-          ),
-          OfficeGroup(
-            caption: 'Links',
-            children: [
-              OfficeBigButton(
-                icon: Icons.link,
-                label: 'Link',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : _openLinkDialog,
-              ),
-            ],
-          ),
-          OfficeGroup(
-            caption: 'Text',
-            children: [
-              OfficeBigButton(
-                icon: Icons.text_fields,
-                label: 'Text Box',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : _openTextBoxDialog,
-              ),
-            ],
-          ),
-          OfficeGroup(
-            caption: 'Symbols',
-            children: [
-              OfficeBigButton(
-                icon: Icons.emoji_symbols,
-                label: 'Symbol',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : _openSymbolDialog,
-              ),
-            ],
-          ),
+          OfficeGroup(caption: 'Illustrations', children: [_big(Icons.image_outlined, 'Pictures', _insertPicture)]),
+          OfficeGroup(caption: 'Charts', children: [
+            for (final t in kChartTypes) _big(t.$3, t.$2, () => _insertChart(t.$1)),
+          ]),
+          OfficeGroup(caption: 'Text', children: [
+            _big(Icons.text_fields, 'Text Box', _insertTextBox),
+            _big(Icons.emoji_symbols, 'Symbol', _insertSymbol),
+          ]),
+          OfficeGroup(caption: 'Links', children: [_big(Icons.link, 'Link', _insertLink)]),
+          OfficeGroup(caption: 'Notes', children: [_big(Icons.sticky_note_2_outlined, 'Note', _editNote)]),
         ];
       case 2:
+        final setup = m?.raw['pageSetup'] ?? '';
+        final printOpts = m?.raw['printOptions'] ?? '';
         return [
-          OfficeGroup(
-            caption: 'Page Setup',
-            children: [
-              OfficeBigButton(
-                icon: Icons.print_outlined,
-                label: 'Page Setup',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : _openPageSetupDialog,
-              ),
-              OfficeBigButton(
-                icon: Icons.crop_free,
-                label: 'Print Area',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : _openPrintAreaDialog,
-              ),
-            ],
-          ),
-          OfficeGroup(
-            caption: 'Right-to-Left',
-            children: [
-              OfficeBigButton(
-                icon: Icons.format_textdirection_r_to_l,
-                label: 'Sheet Right-to-Left',
-                accent: OfficeStyle.excel,
-                active: _rtl,
-                onPressed: off ? null : () => _setSheetView(rtl: !_rtl),
-              ),
-            ],
-          ),
+          OfficeGroup(caption: 'Page Setup', children: [
+            _menu<String>(Icons.margin, 'Margins', () => [_item('Normal', 'Normal'), _item('Wide', 'Wide'), _item('Narrow', 'Narrow')], (v) => _pageSetup(margins: v)),
+            _menu<String>(Icons.crop_portrait, 'Orientation', () => [_item('portrait', 'Portrait', Icons.crop_portrait), _item('landscape', 'Landscape', Icons.crop_landscape)],
+                (v) => _pageSetup(orientation: v), active: setup.contains('landscape')),
+            _menu<String>(Icons.description_outlined, 'Size', () => [_item('1', 'Letter'), _item('5', 'Legal'), _item('9', 'A4'), _item('8', 'A3'), _item('11', 'A5')],
+                (v) => _pageSetup(paper: int.parse(v))),
+            _menu<String>(Icons.print_outlined, 'Print Area', () => [_item('set', 'Set Print Area'), _item('clear', 'Clear Print Area')],
+                (v) => _setPrintArea(clear: v == 'clear')),
+            _big(Icons.title, 'Print Titles', _printTitles),
+          ]),
+          OfficeGroup(caption: 'Scale to Fit', children: [
+            _big(Icons.fit_screen_outlined, 'Fit to 1 Page Wide', () => _pageSetup(fitWidth: !setup.contains('fitToWidth')), active: setup.contains('fitToWidth')),
+          ]),
+          OfficeGroup(caption: 'Sheet Options', children: [
+            _big(Icons.grid_on, 'Gridlines View', () => _toggleSheetView((s) => s.showGridLines = !s.showGridLines), active: m?.showGridLines ?? true),
+            _big(Icons.grid_4x4, 'Gridlines Print', () => _pageSetup(printGrid: !printOpts.contains('gridLines="1"')), active: printOpts.contains('gridLines="1"')),
+            _big(Icons.view_headline, 'Headings View', () => _toggleSheetView((s) => s.showHeadings = !s.showHeadings), active: m?.showHeadings ?? true),
+            _big(Icons.print, 'Headings Print', () => _pageSetup(printHeadings: !printOpts.contains('headings="1"')), active: printOpts.contains('headings="1"')),
+            _big(Icons.format_textdirection_r_to_l, 'Sheet Right-to-Left', () => _toggleSheetView((s) => s.rtl = !s.rtl), active: m?.rtl ?? false),
+          ]),
         ];
       case 3:
         return [
-          OfficeGroup(
-            caption: 'Function Library',
-            children: [
-              OfficeBigButton(
-                leading: const Text(
-                  'fx',
-                  style: TextStyle(
-                    fontSize: 19,
-                    fontWeight: FontWeight.w700,
-                    fontStyle: FontStyle.italic,
-                    color: OfficeStyle.ink,
-                  ),
-                ),
-                label: 'Insert Function',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : _openInsertFunctionDialog,
-              ),
-            ],
-          ),
-          OfficeGroup(
-            caption: 'Defined Names',
-            children: [
-              OfficeBigButton(
-                icon: Icons.bookmark_add_outlined,
-                label: 'Define Name',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : _openDefineNameDialog,
-              ),
-              OfficeBigButton(
-                icon: Icons.bookmarks_outlined,
-                label: 'Name Manager',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : _openNameManagerDialog,
-              ),
-            ],
-          ),
-          OfficeGroup(
-            caption: 'Formula Auditing',
-            children: [
-              OfficeBigButton(
-                icon: Icons.visibility_outlined,
-                label: 'Show Formulas',
-                accent: OfficeStyle.excel,
-                active: _showFormulas,
-                onPressed: off
-                    ? null
-                    : () => setState(() => _showFormulas = !_showFormulas),
-              ),
-              OfficeBigButton(
-                icon: Icons.remove_red_eye_outlined,
-                label: 'Watch Window',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : _openWatchDialog,
-              ),
-              OfficeBigButton(
-                icon: Icons.calculate_outlined,
-                label: 'Calculate Sheet',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : _calculateSheet,
-              ),
-            ],
-          ),
+          OfficeGroup(caption: 'Function Library', children: [
+            _big(Icons.functions, 'Insert Function', () => _insertFunction()),
+            _autoSumMenu(),
+            for (final c in const [('Financial', Icons.account_balance_outlined), ('Logical', Icons.rule), ('Text', Icons.text_snippet_outlined), ('Date & Time', Icons.event_outlined), ('Lookup & Reference', Icons.manage_search), ('Math & Trig', Icons.calculate_outlined)])
+              _big(c.$2, c.$1, () => _insertFunction(category: c.$1)),
+            _menu<String>(Icons.more_horiz, 'More Functions', () => [_item('Statistical', 'Statistical'), _item('Information', 'Information')], (v) => _insertFunction(category: v)),
+          ]),
+          OfficeGroup(caption: 'Defined Names', children: [
+            _big(Icons.label_outline, 'Define Name', () => _defineName()),
+            _big(Icons.list_alt, 'Name Manager', _nameManager),
+            _menu<String>(Icons.input, 'Use in Formula', () => [
+                  for (final d in (_book?.definedNames ?? const <DefinedNameModel>[]).where((d) => !d.hidden && !d.name.startsWith('_xlnm.'))) _item(d.name, d.name),
+                ], (v) {
+              final current = m?.input(_row, _column) ?? '';
+              _grid.beginEdit(current.startsWith('=') ? '$current$v' : '=$v');
+            }),
+          ]),
+          OfficeGroup(caption: 'Formula Auditing', children: [
+            _big(Icons.call_received, 'Trace Precedents', () => _trace(precedents: true)),
+            _big(Icons.call_made, 'Trace Dependents', () => _trace(precedents: false)),
+            _big(Icons.highlight_off, 'Remove Arrows', _arrows.isEmpty ? null : () => setState(() => _arrows = const [])),
+            _big(Icons.code, 'Show Formulas', () => setState(() => _showFormulas = !_showFormulas), active: _showFormulas),
+            _big(Icons.error_outline, 'Error Checking', _errorChecking),
+            _big(Icons.visibility_outlined, 'Watch Window', _watchWindow),
+          ]),
+          OfficeGroup(caption: 'Calculation', children: [
+            _menu<String>(Icons.settings_outlined, 'Calculation Options', () => [
+                  CheckedPopupMenuItem(value: 'auto', checked: !(_book?.manualCalc ?? false), child: const Text('Automatic')),
+                  CheckedPopupMenuItem(value: 'manual', checked: _book?.manualCalc ?? false, child: const Text('Manual')),
+                ], (v) {
+              _change((book, sheet) {
+                book.manualCalc = v == 'manual';
+                if (!book.manualCalc) book.recalculateAll();
+              });
+            }),
+            _big(Icons.calculate, 'Calculate Now', () => _calculate()),
+            _big(Icons.table_view, 'Calculate Sheet', () => _calculate(sheetOnly: true)),
+          ]),
         ];
       case 4:
         return [
-          OfficeGroup(
-            caption: 'Sort & Filter',
-            children: [
-              OfficeMenuButton<String>(
-                tooltip: 'Sort',
-                enabled: !off,
-                face: OfficeButtonFace(
-                  label: 'Sort',
-                  icon: Icons.sort,
-                  hasMenu: true,
-                  accent: OfficeStyle.excel,
-                  enabled: !off,
-                ),
-                onSelected: (value) {
-                  if (off) return;
-                  _openSortDialog(ascending: value != 'desc');
-                },
-                itemBuilder: (context) => const [
-                  PopupMenuItem(
-                    value: 'asc',
-                    child: Text('Sort A to Z'),
-                  ),
-                  PopupMenuItem(
-                    value: 'desc',
-                    child: Text('Sort Z to A'),
-                  ),
-                ],
-              ),
-              OfficeBigButton(
-                icon: Icons.filter_alt_outlined,
-                label: 'Filter',
-                accent: OfficeStyle.excel,
-                active: _filterText.isNotEmpty,
-                onPressed: off ? null : _openFilterDialog,
-              ),
-            ],
-          ),
-          OfficeGroup(
-            caption: 'Data Tools',
-            children: [
-              OfficeBigButton(
-                icon: Icons.call_split,
-                label: 'Text to Columns',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : _openTextToColumnsDialog,
-              ),
-              OfficeBigButton(
-                icon: Icons.cleaning_services_outlined,
-                label: 'Remove Duplicates',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : _openRemoveDuplicatesDialog,
-              ),
-            ],
-          ),
+          OfficeGroup(caption: 'Sort & Filter', children: [
+            _big(Icons.arrow_upward, 'Sort A to Z', () => _quickSort(true)),
+            _big(Icons.arrow_downward, 'Sort Z to A', () => _quickSort(false)),
+            _big(Icons.sort, 'Sort', _customSort),
+            _big(Icons.filter_alt_outlined, 'Filter', _toggleFilter, active: m?.autoFilter != null),
+            _big(Icons.filter_alt_off_outlined, 'Clear', m?.autoFilter?.hasConditions == true ? _clearFilter : null),
+            _big(Icons.refresh, 'Reapply', m?.autoFilter == null ? null : _reapplyFilter),
+          ]),
+          OfficeGroup(caption: 'Data Tools', children: [
+            _big(Icons.view_week_outlined, 'Text to Columns', _textToColumns),
+            _big(Icons.playlist_remove, 'Remove Duplicates', _removeDuplicates),
+            _menu<String>(Icons.fact_check_outlined, 'Data Validation', () => [
+                  _item('dv', 'Data Validation…'),
+                  _item('clear', 'Clear Validation'),
+                ], (v) {
+              if (v == 'dv') {
+                _validation();
+              } else {
+                final target = _sel;
+                _change((book, sheet) => sheet.validations.removeWhere((r) => r.ranges.any((x) => x.intersects(target))));
+              }
+            }),
+          ]),
         ];
       case 5:
         return [
-          OfficeGroup(
-            caption: 'Proofing',
-            children: [
-              OfficeBigButton(
-                icon: Icons.query_stats,
-                label: 'Workbook Statistics',
-                accent: OfficeStyle.excel,
-                onPressed: off ? null : _openWorkbookStatsDialog,
-              ),
-            ],
-          ),
-          OfficeGroup(
-            caption: 'Protect',
-            children: [
-              OfficeBigButton(
-                icon: _sheetProtected ? Icons.lock : Icons.lock_open,
-                label: _sheetProtected ? 'Unprotect Sheet' : 'Protect Sheet',
-                accent: OfficeStyle.excel,
-                active: _sheetProtected,
-                onPressed: off || !_canEdit ? null : _toggleSheetProtection,
-              ),
-              OfficeBigButton(
-                icon: _workbookProtected ? Icons.lock : Icons.lock_open,
-                label: _workbookProtected
-                    ? 'Unprotect Workbook'
-                    : 'Protect Workbook',
-                accent: OfficeStyle.excel,
-                active: _workbookProtected,
-                onPressed: off || !_canEdit
-                    ? null
-                    : _toggleWorkbookProtection,
-              ),
-            ],
-          ),
+          OfficeGroup(caption: 'Proofing', children: [_big(Icons.analytics_outlined, 'Workbook Statistics', _workbookStatistics)]),
+          OfficeGroup(caption: 'Notes', children: [
+            _big(Icons.sticky_note_2_outlined, m?.note(_row, _column) == null ? 'New Note' : 'Edit Note', _editNote),
+            _big(Icons.delete_outline, 'Delete Note', m?.note(_row, _column) == null ? null : _deleteNote),
+            _big(Icons.skip_previous_outlined, 'Previous Note', () => _nextNote(-1)),
+            _big(Icons.skip_next_outlined, 'Next Note', () => _nextNote(1)),
+          ]),
+          OfficeGroup(caption: 'Protect', children: [
+            _big(protected ? Icons.lock_open : Icons.lock_outline, protected ? 'Unprotect Sheet' : 'Protect Sheet', _toggleSheetProtection, active: protected),
+            _big(Icons.shield_outlined, 'Protect Workbook', _toggleWorkbookProtection, active: _book?.lockStructure ?? false),
+          ]),
         ];
       default:
         return [
-          OfficeGroup(
-            caption: 'Window',
-            children: [
-              OfficeMenuButton<String>(
-                tooltip: 'Freeze Panes',
-                enabled: !off,
-                face: OfficeButtonFace(
-                  label: 'Freeze Panes',
-                  icon: Icons.push_pin_outlined,
-                  hasMenu: true,
-                  accent: OfficeStyle.excel,
-                  enabled: !off,
-                  active: _freezeRows > 0 || _freezeColumns > 0,
-                ),
-                onSelected: (value) {
-                  if (off) return;
-                  switch (value) {
-                    case 'selection':
-                      _setSheetView(freezeRows: _row, freezeColumns: _column);
-                    case 'row':
-                      _setSheetView(freezeRows: 1, freezeColumns: 0);
-                    case 'column':
-                      _setSheetView(freezeRows: 0, freezeColumns: 1);
-                    case 'none':
-                      _setSheetView(freezeRows: 0, freezeColumns: 0);
-                  }
-                },
-                itemBuilder: (context) => [
-                  PopupMenuItem(
-                    value: 'selection',
-                    enabled: _row > 0 || _column > 0,
-                    child: Text(
-                      _row == 0 && _column == 0
-                          ? 'Freeze Panes (select a cell below or right of A1 first)'
-                          : 'Freeze Panes ($_row rows, $_column columns)',
-                    ),
-                  ),
-                  CheckedPopupMenuItem(
-                    value: 'row',
-                    checked: _freezeRows == 1 && _freezeColumns == 0,
-                    child: const Text('Freeze Top Row'),
-                  ),
-                  CheckedPopupMenuItem(
-                    value: 'column',
-                    checked: _freezeRows == 0 && _freezeColumns == 1,
-                    child: const Text('Freeze First Column'),
-                  ),
-                  const PopupMenuDivider(),
-                  PopupMenuItem(
-                    value: 'none',
-                    enabled: _freezeRows > 0 || _freezeColumns > 0,
-                    child: const Text('Unfreeze Panes'),
-                  ),
-                ],
-              ),
-            ],
-          ),
-          OfficeGroup(
-            caption: 'Show',
-            children: [
-              OfficeBigButton(
-                icon: Icons.grid_on,
-                label: 'Gridlines',
-                accent: OfficeStyle.excel,
-                active: _showGrid,
-                onPressed:
-                    off ? null : () => setState(() => _showGrid = !_showGrid),
-              ),
-              OfficeBigButton(
-                icon: Icons.view_column_outlined,
-                label: 'Headings',
-                accent: OfficeStyle.excel,
-                active: _showHeadings,
-                onPressed: off
-                    ? null
-                    : () => setState(() => _showHeadings = !_showHeadings),
-              ),
-              OfficeBigButton(
-                icon: Icons.text_snippet_outlined,
-                label: 'Formula Bar',
-                accent: OfficeStyle.excel,
-                active: _showFormulaBar,
-                onPressed: off
-                    ? null
-                    : () => setState(() => _showFormulaBar = !_showFormulaBar),
-              ),
-            ],
-          ),
-          OfficeGroup(
-            caption: 'Zoom',
-            children: [
-              ValueListenableBuilder<double>(
-                valueListenable: _zoom,
-                builder: (context, zoom, _) => Row(
-                  mainAxisSize: MainAxisSize.min,
-            children: [
-              OfficeBigButton(
-                icon: Icons.fit_screen_outlined,
-                label: '100%',
-                accent: OfficeStyle.excel,
-                onPressed: zoom == 1.0 ? null : () => _zoom.value = 1.0,
-              ),
-              OfficeBigButton(
-                icon: Icons.zoom_out,
-                label: 'Zoom Out',
-                accent: OfficeStyle.excel,
-                      onPressed: zoom <= _minGridZoom
-                    ? null
-                          : () => _zoom.value = (zoom - 0.1)
-                              .clamp(_minGridZoom, _maxGridZoom)
-                              .toDouble(),
-              ),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 2),
-                child: Text(
-                        '${(zoom * 100).round()}%',
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                    color: OfficeStyle.ink,
-                  ),
-                ),
-              ),
-              OfficeBigButton(
-                icon: Icons.zoom_in,
-                label: 'Zoom In',
-                accent: OfficeStyle.excel,
-                      onPressed: zoom >= _maxGridZoom
-                    ? null
-                          : () => _zoom.value = (zoom + 0.1)
-                              .clamp(_minGridZoom, _maxGridZoom)
-                              .toDouble(),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
+          OfficeGroup(caption: 'Show', children: [
+            _big(Icons.short_text, 'Formula Bar', () => setState(() => _showFormulaBar = !_showFormulaBar), active: _showFormulaBar),
+            _big(Icons.grid_on, 'Gridlines', () => _toggleSheetView((s) => s.showGridLines = !s.showGridLines), active: m?.showGridLines ?? true),
+            _big(Icons.view_headline, 'Headings', () => setState(() => _showHeadings = !_showHeadings), active: _showHeadings),
+          ]),
+          OfficeGroup(caption: 'Zoom', children: [
+            _menu<String>(Icons.zoom_in, 'Zoom', () => [for (final z in const [50, 75, 100, 125, 150, 200]) _item('$z', '$z%')], (v) => _setZoom(int.parse(v) / 100)),
+            _big(Icons.crop_free, '100%', () => _setZoom(1)),
+            _big(Icons.center_focus_strong_outlined, 'Zoom to Selection', _grid.zoomToSelection),
+            _big(Icons.zoom_out, 'Zoom Out', () => _setZoom(_zoom.value - 0.1)),
+            _big(Icons.zoom_in, 'Zoom In', () => _setZoom(_zoom.value + 0.1)),
+          ]),
+          OfficeGroup(caption: 'Window', children: [
+            _menu<String>(Icons.ac_unit, 'Freeze Panes', () => [
+                  _item('panes', 'Freeze Panes'),
+                  _item('top', 'Freeze Top Row'),
+                  _item('first', 'Freeze First Column'),
+                  _item('none', 'Unfreeze Panes'),
+                ], _freeze, active: (m?.freezeRows ?? 0) > 0 || (m?.freezeColumns ?? 0) > 0),
+          ]),
         ];
     }
   }
 
+  void _lockCells(bool lock) => _change((book, sheet) => book.applyStyle(_sheet, _cells(_sel), {'locked': lock}));
+
+  Widget _autoSumMenu() => _menu<String>(Icons.functions, 'AutoSum', () => [
+        _item('SUM', 'Sum'),
+        _item('AVERAGE', 'Average'),
+        _item('COUNT', 'Count Numbers'),
+        _item('MAX', 'Max'),
+        _item('MIN', 'Min'),
+        _item('more', 'More Functions…'),
+      ], (v) => v == 'more' ? _insertFunction() : _autoSum(v));
+
+  Widget _cfMenu() => _menu<String>(Icons.format_color_fill_outlined, 'Conditional Formatting', () => [
+        _header('Highlight Cells Rules'),
+        _item('greaterThan', 'Greater Than…'),
+        _item('lessThan', 'Less Than…'),
+        _item('between', 'Between…'),
+        _item('equal', 'Equal To…'),
+        _item('text', 'Text that Contains…'),
+        _item('duplicate', 'Duplicate Values…'),
+        _item('unique', 'Unique Values…'),
+        _header('Top/Bottom Rules'),
+        _item('top10', 'Top 10 Items…'),
+        _item('top10p', 'Top 10%…'),
+        _item('bottom10', 'Bottom 10 Items…'),
+        _item('bottom10p', 'Bottom 10%…'),
+        _item('above', 'Above Average…'),
+        _item('below', 'Below Average…'),
+        _header('Data Bars'),
+        _item('bar:638EC6', 'Blue Data Bar'),
+        _item('bar:63BE7B', 'Green Data Bar'),
+        _item('bar:FF555A', 'Red Data Bar'),
+        _item('bar:FFB628', 'Orange Data Bar'),
+        _item('bar:008AEF', 'Light Blue Data Bar'),
+        _item('bar:D6007B', 'Purple Data Bar'),
+        _header('Color Scales'),
+        _item('scale:63BE7B-FFEB84-F8696B', 'Green - Yellow - Red'),
+        _item('scale:F8696B-FFEB84-63BE7B', 'Red - Yellow - Green'),
+        _item('scale:5A8AC6-FCFCFF-F8696B', 'Blue - White - Red'),
+        _item('scale:FCFCFF-63BE7B', 'White - Green'),
+        _item('scale:F8696B-FCFCFF', 'Red - White'),
+        _header('Clear Rules'),
+        _item('clearSelection', 'Clear Rules from Selected Cells'),
+        _item('clearSheet', 'Clear Rules from Entire Sheet'),
+      ], _cf);
+
+  String _numberCategoryOf(String code) {
+    if (code == 'General') return 'General';
+    if (code == '@') return 'Text';
+    if (code.contains('%')) return 'Percentage';
+    if (code.contains('E+')) return 'Scientific';
+    if (code.contains('?/?')) return 'Fraction';
+    if (code.startsWith('_(') || code.startsWith('_-')) return 'Accounting';
+    if (RegExp(r'[\$€£¥]|ریال|تومان').hasMatch(code)) return 'Currency';
+    final plain = code.replaceAll(RegExp(r'"[^"]*"|\[[^\]]*\]'), '').toLowerCase();
+    if (plain.contains('h') || plain.contains('s')) return 'Time';
+    if (plain.contains('d') || plain.contains('y')) return plain.contains('dddd') || plain.contains('mmmm') ? 'Long Date' : 'Short Date';
+    return 'Number';
+  }
+
+  String _preview(String category) {
+    final raw = _model?.value(_row, _column) ?? '';
+    final n = parseNumber(raw);
+    if (n == null) return raw.length > 12 ? '${raw.substring(0, 12)}…' : raw;
+    try {
+      return formatWithPattern(n, formatForCategory(category));
+    } catch (_) {
+      return raw;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Build
+  // -------------------------------------------------------------------------
+
   Future<void> _openExternal() async {
-    await _settle();
-      final file = await Services.store.absolute(_record.storedPath);
+    await _save();
+    final file = await Services.store.absolute(_record.storedPath);
     if (await file.exists()) await OpenFilex.open(file.path);
-  }
-
-  Future<void> _saveQueue = Future<void>.value();
-
-  String _cellName(int column, int row) {
-    var name = '';
-    var value = column;
-    do {
-      name = String.fromCharCode(65 + (value % 26)) + name;
-      value = value ~/ 26 - 1;
-    } while (value >= 0);
-    return '$name${row + 1}';
-  }
-
-  Future<void> _saveCell(
-    int sheet,
-    int row,
-    int column,
-    String value,
-  ) async {
-    if (_grid.isReady) {
-      // Through the in-memory workbook: shows at once and recalculates.
-      _grid.setCells({(row, column): value}, sheet: sheet);
-      return;
-    }
-    try {
-      await _settle();
-      final file = await Services.store.absolute(_record.storedPath);
-      final bytes = await file.readAsBytes();
-      final patched = await compute(patchXlsxCell, <String, dynamic>{
-        'bytes': bytes.toList(),
-        'sheet': sheet,
-        'row': row,
-        'column': column,
-        'value': value,
-      });
-      await _applyPatched(patched, '');
-    } catch (_) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Couldn\'t save changes')));
-    }
-  }
-
-  /// بایت‌های تازه را در فایل موقت می‌نویسد و جای فایل اصلی می‌گذارد.
-  Future<void> _applyPatched(
-    List<int> patched,
-    String message, {
-    bool reload = true,
-  }) async {
-    final temp = File(
-      '${Directory.systemTemp.path}/myarchive_edit_'
-      '${DateTime.now().microsecondsSinceEpoch}.${_record.ext}',
-    );
-    await temp.writeAsBytes(patched, flush: true);
-    final updated = await Services.files.replaceContent(
-      fileId: _record.id,
-      sourcePath: temp.path,
-      originalName: _record.originalName,
-    );
-    try {
-      await temp.delete();
-    } catch (_) {}
-    if (!mounted) return;
-    setState(() {
-      _record = updated;
-      if (reload) _dataVersion++;
-    });
-    // Like Excel, successful edits are silent; only real messages are shown.
-    if (message.isEmpty) return;
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text(message)));
-  }
-
-  /// Clears the contents of the selected cells (formats stay, like Excel).
-  Future<void> _clearSelectedCell() async {
-    final model = _grid.sheetModel;
-    if (model == null) return;
-    final r = _limitedRange();
-    final inputs = <(int, int), String>{};
-    for (var row = r.top; row <= r.bottom; row++) {
-      for (var column = r.left; column <= r.right; column++) {
-        if (model.input(row, column).isNotEmpty) inputs[(row, column)] = '';
-      }
-    }
-    if (inputs.isNotEmpty) _grid.setCells(inputs);
-  }
-
-  /// حذف ردیف انتخاب‌شده و بالا آمدن ردیف‌های پایین‌تر.
-  Future<void> _deleteSelectedRow() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Delete Row'),
-        content: Text(
-          'Delete row ${_row + 1}? Rows below will shift up.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('Delete'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true) return;
-    try {
-      await _settle();
-      final file = await Services.store.absolute(_record.storedPath);
-      final bytes = await file.readAsBytes();
-      final result = await compute(deleteXlsxRow, <String, dynamic>{
-        'bytes': bytes.toList(),
-        'sheet': _sheet,
-        'row': _row,
-      });
-      if (!mounted) return;
-      if (result['ok'] != true) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'This sheet has formulas, merged cells or tables; '
-              'deleting rows is not supported on it.',
-            ),
-          ),
-        );
-        return;
-      }
-      await _applyPatched(
-        (result['bytes'] as List).cast<int>(),
-        '',
-      );
-    } catch (_) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Couldn\'t save changes')));
-    }
   }
 
   Future<void> _replaceVersion() async {
@@ -3339,81 +2392,63 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     if (picked.isEmpty) return;
     final pickedFile = picked.first;
     if (pickedFile.path == null) return;
-    final updated = await Services.files.replaceContent(
-      fileId: _record.id,
-      sourcePath: pickedFile.path!,
-      originalName: pickedFile.name,
-    );
+    await _save();
+    final updated = await Services.files.replaceContent(fileId: _record.id, sourcePath: pickedFile.path!, originalName: pickedFile.name);
     if (!mounted) return;
     setState(() {
       _record = updated;
       _dataVersion++;
+      _undo.clear();
+      _redo.clear();
     });
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('File replaced')),
-    );
+    _snack('File replaced');
   }
 
   @override
   Widget build(BuildContext context) {
+    final objectSelected = _editing && _selectedObject != null;
     return Scaffold(
       appBar: AppBar(
-        backgroundColor: _editing ? OfficeStyle.excel : null,
+        backgroundColor: _editing ? _green : null,
         foregroundColor: _editing ? Colors.white : null,
-        title: Text(
-          _record.originalName,
-          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
-        ),
+        title: Text(_record.originalName, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
         actions: [
+          if (_editing) ...[
+            IconButton(tooltip: 'Undo', onPressed: _undo.isEmpty ? null : _undoStep, icon: const Icon(Icons.undo, size: 20)),
+            IconButton(tooltip: 'Redo', onPressed: _redo.isEmpty ? null : _redoStep, icon: const Icon(Icons.redo, size: 20)),
+          ],
           if (_canEdit && !_editing)
-            IconButton(
-              tooltip: 'Edit',
-              onPressed: () => setState(() => _editing = true),
-              icon: const Icon(Icons.edit_outlined, size: 20),
-            ),
+            IconButton(tooltip: 'Edit', onPressed: () => setState(() => _editing = true), icon: const Icon(Icons.edit_outlined, size: 20)),
           if (_editing)
             IconButton(
               tooltip: 'Done',
               onPressed: () {
                 _grid.commitEditing();
-                _flushEdits();
-                setState(() => _editing = false);
+                _save();
+                setState(() {
+                  _editing = false;
+                  _painterMode = 0;
+                });
               },
-              icon: const Icon(
-                Icons.check_circle,
-                size: 20,
-                color: Colors.white,
-              ),
+              icon: const Icon(Icons.check_circle, size: 20, color: Colors.white),
             ),
-          IconButton(
-            tooltip: 'Replace File…',
-            onPressed: _replaceVersion,
-            icon: const Icon(Icons.sync, size: 20),
-          ),
-          IconButton(
-            tooltip: 'Open in Another App',
-            onPressed: _openExternal,
-            icon: const Icon(Icons.open_in_new, size: 20),
-          ),
           PopupMenuButton<String>(
             tooltip: 'More Options',
             icon: const Icon(Icons.more_vert, size: 20),
             onSelected: (value) async {
-              if (value == 'project') {
-                await assignProjectToFile(context, _record);
+              switch (value) {
+                case 'replace':
+                  await _replaceVersion();
+                case 'open':
+                  await _openExternal();
+                case 'project':
+                  await assignProjectToFile(context, _record);
               }
             },
             itemBuilder: (menuContext) => const [
-              PopupMenuItem<String>(
-                value: 'project',
-                child: Row(
-                  children: [
-                    Icon(Icons.drive_file_move_outline, size: 18),
-                    SizedBox(width: 8),
-                    Text('Move to Project…'),
-                  ],
-                ),
-              ),
+              PopupMenuItem<String>(value: 'replace', child: Text('Replace File…')),
+              PopupMenuItem<String>(value: 'open', child: Text('Open in Another App')),
+              PopupMenuItem<String>(value: 'project', child: Text('Move to Project…')),
             ],
           ),
           const SizedBox(width: 4),
@@ -3423,239 +2458,128 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
         top: false,
         child: Column(
           children: [
-            if (_editing) _buildRibbon(),
-            if (_filterText.isNotEmpty)
-              Container(
-                margin: const EdgeInsets.fromLTRB(10, 0, 10, 6),
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                decoration: BoxDecoration(
-                  color: const Color(0xFFE6F2EC),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: const Color(0xFFC7E0D2)),
-                ),
-                child: Row(
-                  children: [
-                    const Icon(Icons.filter_alt, size: 16, color: _excelGreen),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        'Filter: column ${_columnLabel(_filterColumn ?? _column)} contains "$_filterText"',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 12),
-                      ),
-                    ),
-                    TextButton(
-                      onPressed: () => setState(() {
-                        _filterColumn = null;
-                        _filterText = '';
-                      }),
-                      child: const Text('Clear'),
-                    ),
-                  ],
-                ),
+            if (_editing)
+              OfficeRibbon(
+                accent: _green,
+                tabs: const ['HOME', 'INSERT', 'PAGE LAYOUT', 'FORMULAS', 'DATA', 'REVIEW', 'VIEW'],
+                selected: _tab,
+                onSelect: (i) => setState(() => _tab = i),
+                groups: _groups(),
               ),
-            if (_textBox != null)
+            if (_painterMode != 0)
+              _banner(Icons.format_paint, _painterMode == 2 ? 'Format Painter is on: tap cells to paste formats. Tap the button to stop.' : 'Select the cells to paste the formats to.',
+                  () => setState(() => _painterMode = 0)),
+            if (objectSelected)
               Container(
-                margin: const EdgeInsets.fromLTRB(10, 0, 10, 6),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 6,
-                ),
-                decoration: BoxDecoration(
-                  color: const Color(0xFFFFF8E1),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: const Color(0xFFE8D9A8)),
-                ),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Icon(
-                      Icons.text_fields,
-                      size: 16,
-                      color: Color(0xFF8A6D1F),
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        _textBox!,
-                        style: const TextStyle(fontSize: 12.5),
-                      ),
-                    ),
-                    InkWell(
-                      onTap: () => setState(() => _textBox = null),
-                      child: const Padding(
-                        padding: EdgeInsets.all(2),
-                        child: Icon(Icons.close, size: 16),
-                      ),
-                    ),
-                  ],
-                ),
+                margin: const EdgeInsets.fromLTRB(10, 0, 10, 4),
+                child: Row(children: [
+                  const Icon(Icons.open_with, size: 16, color: _green),
+                  const SizedBox(width: 6),
+                  const Expanded(child: Text('Drag to move, drag the corner to resize', style: TextStyle(fontSize: 12))),
+                  TextButton(onPressed: _editObject, child: const Text('Edit')),
+                  TextButton(onPressed: _deleteObject, child: const Text('Delete')),
+                ]),
               ),
+            if ((_model?.protection.on ?? false) && _editing)
+              _banner(Icons.lock_outline, 'This sheet is protected. Locked cells can\'t be changed.', null),
             Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
-                  child: XlsxViewer(
-                    // Stable key: saving a cell must not rebuild the grid from
-                    // scratch (that reset the selection, sheet and scroll).
-                    key: ValueKey('xlsx-${_record.id}'),
-                    record: _record,
-                    height: null,
-                  maxRows: 5000,
-                  maxColumns: 100,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+                child: XlsxViewer(
+                  key: ValueKey('xlsx-${_record.id}'),
+                  record: _record,
+                  height: null,
+                  maxRows: 20000,
+                  maxColumns: 300,
                   zoomNotifier: _zoom,
-                  filterColumn: _filterColumn,
-                  filterText: _filterText,
-                                      findNotifier: _findRequest,
-                    showFormulas: _showFormulas,
-                    highlight: widget.highlight,
-                    editing: _editing,
-                    controller: _grid,
-                    dataVersion: _dataVersion,
-                    onCellsChanged: _queueChanges,
-                    onResizeColumn: (sheet, column, width) => _patchQuiet(
-                      setXlsxColumnWidth,
-                      {'sheet': sheet, 'column': column, 'width': width},
-                    ),
-                    onResizeRow: (sheet, row, height) => _patchQuiet(
-                      setXlsxRowHeight,
-                      {'sheet': sheet, 'row': row, 'height': height},
-                    ),
-                    onSelect: (sheet, row, column) {
-                      _sheet = sheet;
-                      _row = row;
-                      _column = column;
-                      if (_tab == 5 && sheet != _protectionSheet) {
-                        _refreshProtection();
-                      }
-                      if (_tab == 6 && sheet != _viewSheet) {
-                        _refreshViewState();
-                      }
-                    },
-                    onSelectRange: (sheet, range) {
-                      _range = range;
-                      _sheet = sheet;
-                      _row = _grid.activeRow;
-                      _column = _grid.activeColumn;
-                      if (_formatPainter && _clipStyle != null) {
-                        final style = Map<String, dynamic>.from(_clipStyle!);
-                        _formatPainter = false;
-                        _saveCellStyle(style);
-                      }
-                    },
-                    showGrid: _showGrid,
-                    showHeadings: _showHeadings,
-                    showFormulaBar: _showFormulaBar,
-                    initialSheet: _sheet,
-                    onAddSheet: _canEdit ? _addSheet : null,
-                  ),
+                  showFormulas: _showFormulas,
+                  highlight: widget.highlight,
+                  editing: _editing,
+                  controller: _grid,
+                  dataVersion: _dataVersion,
+                  onCellsChanged: (_) => _markDirty(),
+                  onBeforeChange: _snapshot,
+                  onResizeColumn: (sheet, column, width) => _markDirty(),
+                  onResizeRow: (sheet, row, height) => _markDirty(),
+                  onFill: (sheet, source, target) => _change((book, s) => fillRange(book, sheet, source, target)),
+                  onFilterButton: _editing ? _onFilterButton : null,
+                  onValidationList: _onValidationList,
+                  onSheetTabLongPress: _editing ? _sheetMenu : null,
+                  onObjectsChanged: _markDirty,
+                  onObjectSelected: (i) => setState(() => _selectedObject = i),
+                  objectBuilder: _buildObject,
+                  traceArrows: _arrows,
+                  onSelect: (sheet, row, column) {
+                    final changedSheet = sheet != _sheet;
+                    _sheet = sheet;
+                    _row = row;
+                    _column = column;
+                    if (changedSheet) _arrows = const [];
+                    if (mounted) setState(() {});
+                  },
+                  onSelectRange: (sheet, range) {
+                    _range = range;
+                    _sheet = sheet;
+                    _row = _grid.activeRow;
+                    _column = _grid.activeColumn;
+                    if (_painterMode != 0 && _painterSource != null) _applyPainter(range);
+                  },
+                  showGrid: true,
+                  showHeadings: _showHeadings,
+                  showFormulaBar: _showFormulaBar,
+                  initialSheet: 0,
+                  onAddSheet: _canEdit && _editing ? _addSheet : null,
                 ),
               ),
+            ),
           ],
         ),
       ),
     );
   }
+
+  Widget _banner(IconData icon, String text, VoidCallback? onClose) => Container(
+        margin: const EdgeInsets.fromLTRB(10, 0, 10, 6),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: const Color(0xFFE6F2EC),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: const Color(0xFFC7E0D2)),
+        ),
+        child: Row(children: [
+          Icon(icon, size: 16, color: _green),
+          const SizedBox(width: 6),
+          Expanded(child: Text(text, style: const TextStyle(fontSize: 12))),
+          if (onClose != null) InkWell(onTap: onClose, child: const Icon(Icons.close, size: 16)),
+        ]),
+      );
 }
 
-String _plainNumber(double value) {
-  return value
-      .toStringAsFixed(2)
-      .replaceFirst(RegExp(r'\.?0+$'), '');
-}
+/// Format Painter: tap = once, double-tap = stays on (like Excel).
+class _PainterButton extends StatelessWidget {
+  const _PainterButton({required this.mode, required this.onTap, required this.onDoubleTap});
 
-/// نقاش نمودار ساده (ستونی، خطی یا دایره‌ای) برای تب INSERT.
-class _ChartPainter extends CustomPainter {
-  _ChartPainter(this.kind, this.values);
-
-  final String kind;
-  final List<double> values;
-  static const _colors = [
-    Color(0xFF217346),
-    Color(0xFFD4A017),
-    Color(0xFF2F6FCC),
-    Color(0xFFC0392B),
-    Color(0xFF7030A0),
-    Color(0xFF128C7E),
-  ];
+  final int mode;
+  final VoidCallback onTap;
+  final VoidCallback onDoubleTap;
 
   @override
-  void paint(Canvas canvas, Size size) {
-    if (values.isEmpty) return;
-    if (kind == 'pie') {
-      final total = values.fold<double>(0, (a, b) => a + b);
-      if (total <= 0) return;
-      final radius = math.min(size.width, size.height) / 2 - 8;
-      if (radius <= 0) return;
-      final rect = Rect.fromCircle(
-        center: Offset(size.width / 2, size.height / 2),
-        radius: radius,
-      );
-      var start = -math.pi / 2;
-      for (var i = 0; i < values.length; i++) {
-        final sweep = values[i] / total * 2 * math.pi;
-        canvas.drawArc(
-          rect,
-          start,
-          sweep,
-          true,
-          Paint()..color = _colors[i % _colors.length],
-        );
-        start += sweep;
-      }
-      return;
-    }
-    const padding = 14.0;
-    final maxValue = values.reduce(math.max);
-    final chartHeight = size.height - padding * 2;
-    final slot = (size.width - padding * 2) / values.length;
-    final points = <Offset>[];
-    for (var i = 0; i < values.length; i++) {
-      final ratio = maxValue == 0 ? 0.0 : values[i] / maxValue;
-      final x = padding + slot * (i + 0.5);
-      final y = padding + chartHeight * (1 - ratio);
-      points.add(Offset(x, y));
-      if (kind == 'line') continue;
-      final barWidth = slot * 0.55;
-      final rect = Rect.fromLTWH(
-        x - barWidth / 2,
-        y,
-        barWidth,
-        padding + chartHeight - y,
-      );
-      canvas.drawRRect(
-        RRect.fromRectAndRadius(rect, const Radius.circular(3)),
-        Paint()..color = _colors[i % _colors.length],
-      );
-    }
-    if (kind == 'line') {
-      final path = Path()..moveTo(points.first.dx, points.first.dy);
-      for (final point in points.skip(1)) {
-        path.lineTo(point.dx, point.dy);
-      }
-      canvas.drawPath(
-        path,
-        Paint()
-          ..color = _excelGreen
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 2.5,
-      );
-      for (final point in points) {
-        canvas.drawCircle(point, 4, Paint()..color = _excelGreen);
-      }
-    }
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: 'Format Painter (double-tap to keep it on)',
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 1, vertical: 4),
+        child: Material(
+          color: mode != 0 ? _green.withValues(alpha: mode == 2 ? 0.22 : 0.12) : Colors.transparent,
+          borderRadius: BorderRadius.circular(4),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(4),
+            onTap: onTap,
+            onDoubleTap: onDoubleTap,
+            child: OfficeButtonFace(label: 'Format Painter', icon: Icons.format_paint_outlined, active: mode != 0, accent: _green),
+          ),
+        ),
+      ),
+    );
   }
-
-  @override
-  bool shouldRepaint(covariant _ChartPainter oldDelegate) =>
-      oldDelegate.kind != kind ||
-      oldDelegate.values.length != values.length ||
-      oldDelegate.values != values;
-}
-
-Color? _hexColor(dynamic value) {
-  if (value is! String || !RegExp(r'^[0-9A-Fa-f]{6}$').hasMatch(value)) {
-    return null;
-  }
-  return Color(int.parse('FF$value', radix: 16));
 }
