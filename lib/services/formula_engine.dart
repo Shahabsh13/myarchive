@@ -127,6 +127,24 @@ abstract class FormulaContext {
 
   /// The current time for TODAY() and NOW().
   DateTime get now => DateTime.now();
+
+  /// Number of columns that hold data.
+  int usedColumnCount(String? sheet) => 100;
+
+  /// Whether a row is hidden (SUBTOTAL 101-111).
+  bool isRowHidden(String? sheet, int row) => false;
+
+  /// Whether a row is hidden by a filter (SUBTOTAL 1-11).
+  bool isRowFiltered(String? sheet, int row) => false;
+
+  /// Whether a cell holds a SUBTOTAL formula (skipped by SUBTOTAL).
+  bool isFormulaCell(String? sheet, int row, int column) => false;
+
+  /// Whether a cell holds any formula (ISFORMULA).
+  bool isAnyFormula(String? sheet, int row, int column) => false;
+
+  /// The cell being calculated (ROW()/COLUMN() without arguments).
+  (int, int) get currentCell => (0, 0);
 }
 
 /// Turns a stored cell text into an engine value.
@@ -327,9 +345,111 @@ const Map<String, String> formulaFunctions = {
   'ISTEXT': 'TRUE if the value is text',
   'ISERROR': 'TRUE if the value is an error',
   'NA': 'Returns the #N/A error',
+  'PMT': 'Payment for a loan with constant payments and rate',
+  'IPMT': 'Interest part of a loan payment',
+  'PPMT': 'Principal part of a loan payment',
+  'FV': 'Future value of an investment',
+  'PV': 'Present value of an investment',
+  'NPV': 'Net present value of cash flows',
+  'XNPV': 'Net present value of dated cash flows',
+  'IRR': 'Internal rate of return of cash flows',
+  'XIRR': 'Internal rate of return of dated cash flows',
+  'RATE': 'Interest rate per period of an annuity',
+  'NPER': 'Number of periods of an investment',
+  'SLN': 'Straight-line depreciation',
+  'SYD': 'Sum-of-years digits depreciation',
+  'DB': 'Fixed-declining balance depreciation',
+  'DDB': 'Double-declining balance depreciation',
+  'EFFECT': 'Effective annual interest rate',
+  'NOMINAL': 'Nominal annual interest rate',
+  'AVERAGEIFS': 'Averages cells that meet several conditions',
+  'MAXIFS': 'Largest value among cells that meet conditions',
+  'MINIFS': 'Smallest value among cells that meet conditions',
+  'STDEV': 'Standard deviation of a sample',
+  'STDEV.S': 'Standard deviation of a sample',
+  'STDEV.P': 'Standard deviation of a population',
+  'STDEVP': 'Standard deviation of a population',
+  'VAR': 'Variance of a sample',
+  'VAR.S': 'Variance of a sample',
+  'VAR.P': 'Variance of a population',
+  'VARP': 'Variance of a population',
+  'RANK': 'Rank of a number in a list',
+  'RANK.EQ': 'Rank of a number in a list',
+  'RANK.AVG': 'Rank of a number, ties averaged',
+  'LARGE': 'k-th largest value',
+  'SMALL': 'k-th smallest value',
+  'MODE': 'Most frequent value',
+  'AVERAGEA': 'Average counting text as 0',
+  'SUMSQ': 'Sum of squares',
+  'SUBTOTAL': 'Subtotal that can skip hidden rows',
+  'CEILING': 'Rounds up to a multiple',
+  'CEILING.MATH': 'Rounds up to a multiple',
+  'FLOOR': 'Rounds down to a multiple',
+  'FLOOR.MATH': 'Rounds down to a multiple',
+  'MROUND': 'Rounds to the nearest multiple',
+  'TRUNC': 'Truncates a number',
+  'EVEN': 'Rounds up to an even integer',
+  'ODD': 'Rounds up to an odd integer',
+  'SIGN': 'Sign of a number',
+  'LN': 'Natural logarithm',
+  'LOG': 'Logarithm to a base',
+  'LOG10': 'Base-10 logarithm',
+  'EXP': 'e raised to a power',
+  'QUOTIENT': 'Integer part of a division',
+  'FACT': 'Factorial',
+  'RAND': 'Random number between 0 and 1',
+  'RANDBETWEEN': 'Random integer between two numbers',
+  'IFNA': 'Value if the formula returns #N/A',
+  'CHOOSE': 'Picks a value from a list by index',
+  'SWITCH': 'Matches a value against a list',
+  'XOR': 'TRUE if an odd number of arguments are TRUE',
+  'INDIRECT': 'Reference given by a text',
+  'OFFSET': 'Reference offset from a starting cell',
+  'ROW': 'Row number of a reference',
+  'COLUMN': 'Column number of a reference',
+  'ROWS': 'Number of rows in a reference',
+  'COLUMNS': 'Number of columns in a reference',
+  'UNIQUE': 'Unique values of a range',
+  'FIND': 'Position of a text (case-sensitive)',
+  'SEARCH': 'Position of a text (wildcards allowed)',
+  'REPLACE': 'Replaces part of a text by position',
+  'PROPER': 'Capitalizes each word',
+  'REPT': 'Repeats a text',
+  'TEXTJOIN': 'Joins texts with a delimiter',
+  'EXACT': 'TRUE if two texts are identical',
+  'CHAR': 'Character of a code',
+  'CODE': 'Code of the first character',
+  'CLEAN': 'Removes non-printable characters',
+  'FIXED': 'Number as text with fixed decimals',
+  'DOLLAR': 'Number as currency text',
+  'T': 'Text of a value, else empty',
+  'N': 'Number of a value',
+  'ISNA': 'TRUE if the value is #N/A',
+  'ISERR': 'TRUE if an error other than #N/A',
+  'ISLOGICAL': 'TRUE if the value is logical',
+  'ISNONTEXT': 'TRUE if the value is not text',
+  'ISEVEN': 'TRUE if the number is even',
+  'ISODD': 'TRUE if the number is odd',
+  'ISFORMULA': 'TRUE if the cell has a formula',
+  'EOMONTH': 'Last day of a month before or after a date',
+  'EDATE': 'Date a number of months away',
+  'DATEDIF': 'Days, months or years between two dates',
+  'WEEKDAY': 'Day of the week of a date',
+  'WEEKNUM': 'Week number of a date',
+  'ISOWEEKNUM': 'ISO week number of a date',
+  'NETWORKDAYS': 'Working days between two dates',
+  'WORKDAY': 'Date a number of working days away',
+  'DAYS': 'Days between two dates',
+  'DAYS360': 'Days between dates on a 360-day year',
+  'YEARFRAC': 'Fraction of a year between two dates',
+  'HOUR': 'Hour of a time',
+  'MINUTE': 'Minute of a time',
+  'SECOND': 'Second of a time',
+  'TIME': 'Time from hour, minute and second',
+  'DATEVALUE': 'Date serial of a date text',
 };
 
-const Set<String> _volatileFunctions = {'TODAY', 'NOW'};
+const Set<String> _volatileFunctions = {'TODAY', 'NOW', 'INDIRECT', 'OFFSET', 'RAND', 'RANDBETWEEN'};
 
 // ---------------------------------------------------------------------------
 // Tokenizer
@@ -809,6 +929,178 @@ String _shiftColumns(String text, int columns) {
   }
   return shifted.join(':');
 }
+
+/// Adjusts references after rows or columns were inserted or deleted, as
+/// Excel does: references at or after [at] move by [count] (negative =
+/// deleted), ranges grow or shrink, and references to deleted cells become
+/// `#REF!`. Only references to [sheet] are changed; references without a
+/// sheet prefix count as [sheet] when [onSheet] is true. Absolute and
+/// relative references both move. Works with or without a leading `=`.
+String adjustReferences(
+  String formula, {
+  required String sheet,
+  required bool onSheet,
+  required bool rows,
+  required int at,
+  required int count,
+}) {
+  if (count == 0) return formula;
+  final hasEq = formula.trimLeft().startsWith('=');
+  final body = hasEq ? formula.trimLeft().substring(1) : formula;
+  List<_Token> tokens;
+  try {
+    tokens = _tokenize(body);
+  } catch (_) {
+    return formula;
+  }
+  bool applies(String? tokenSheet) =>
+      tokenSheet == null ? onSheet : tokenSheet.toLowerCase() == sheet.toLowerCase();
+
+  // Moves one index; returns null when it was deleted.
+  int? move(int index) {
+    if (count > 0) return index >= at ? index + count : index;
+    final end = at - count; // first index after the deleted block
+    if (index < at) return index;
+    if (index < end) return null;
+    return index + count;
+  }
+
+  // Moves an inclusive span; returns null when fully deleted.
+  (int, int)? moveSpan(int a, int b) {
+    if (count > 0) {
+      if (a >= at) return (a + count, b + count);
+      if (b >= at) return (a, b + count);
+      return (a, b);
+    }
+    final end = at - count;
+    if (a >= at && b < end) return null;
+    final na = a < at ? a : (a < end ? at : a + count);
+    final nb = b < at ? b : (b < end ? at - 1 : b + count);
+    return (na, nb);
+  }
+
+  String cellText(String dollarCol, int column, String dollarRow, int row) =>
+      '$dollarCol${columnName(column)}$dollarRow${row + 1}';
+
+  final out = StringBuffer();
+  var cursor = 0;
+  var i = 0;
+  while (i < tokens.length) {
+    final t = tokens[i];
+    if (t.type == _T.ref && applies(t.sheet)) {
+      final addressStart = t.end - t.text.length;
+      // A range: ref ':' ref
+      _Token? second;
+      if (i + 2 < tokens.length &&
+          tokens[i + 1].type == _T.op &&
+          tokens[i + 1].text == ':' &&
+          tokens[i + 2].type == _T.ref &&
+          tokens[i + 2].sheet == null) {
+        second = tokens[i + 2];
+      }
+      final m1 = RegExp(r'^(\$?)([A-Za-z]{1,3})(\$?)(\d+)$').firstMatch(t.text)!;
+      final c1 = columnIndex(m1.group(2)!), r1 = int.parse(m1.group(4)!) - 1;
+      if (second == null) {
+        final moved = move(rows ? r1 : c1);
+        out.write(body.substring(cursor, moved == null ? t.start : addressStart));
+        if (moved == null) {
+          out.write('#REF!');
+        } else {
+          out.write(rows
+              ? cellText(m1.group(1)!, c1, m1.group(3)!, moved)
+              : cellText(m1.group(1)!, moved, m1.group(3)!, r1));
+        }
+        cursor = t.end;
+        i++;
+        continue;
+      }
+      final m2 = RegExp(r'^(\$?)([A-Za-z]{1,3})(\$?)(\d+)$').firstMatch(second.text)!;
+      final c2 = columnIndex(m2.group(2)!), r2 = int.parse(m2.group(4)!) - 1;
+      final span = rows ? moveSpan(math.min(r1, r2), math.max(r1, r2)) : moveSpan(math.min(c1, c2), math.max(c1, c2));
+      if (span == null) {
+        out.write(body.substring(cursor, t.start));
+        out.write('#REF!');
+      } else {
+        out.write(body.substring(cursor, addressStart));
+        if (rows) {
+          out.write('${cellText(m1.group(1)!, c1, m1.group(3)!, span.$1)}:${cellText(m2.group(1)!, c2, m2.group(3)!, span.$2)}');
+        } else {
+          out.write('${cellText(m1.group(1)!, span.$1, m1.group(3)!, r1)}:${cellText(m2.group(1)!, span.$2, m2.group(3)!, r2)}');
+        }
+      }
+      cursor = second.end;
+      i += 3;
+      continue;
+    }
+    if (t.type == _T.colRange && !rows && applies(t.sheet)) {
+      final addressStart = t.end - t.text.length;
+      final parts = t.text.split(':');
+      final a = columnIndex(parts[0].replaceAll(r'$', ''));
+      final b = columnIndex(parts[1].replaceAll(r'$', ''));
+      final span = moveSpan(math.min(a, b), math.max(a, b));
+      if (span == null) {
+        out.write(body.substring(cursor, t.start));
+        out.write('#REF!');
+      } else {
+        out.write(body.substring(cursor, addressStart));
+        final d1 = parts[0].startsWith(r'$') ? r'$' : '';
+        final d2 = parts[1].startsWith(r'$') ? r'$' : '';
+        out.write('$d1${columnName(span.$1)}:$d2${columnName(span.$2)}');
+      }
+      cursor = t.end;
+      i++;
+      continue;
+    }
+    i++;
+  }
+  out.write(body.substring(cursor));
+  return '${hasEq ? '=' : ''}$out';
+}
+
+/// Rewrites sheet prefixes after a sheet was renamed ([newName]) or deleted
+/// ([newName] null: references become `#REF!`).
+String renameSheetReferences(String formula, String oldName, String? newName) {
+  final hasEq = formula.trimLeft().startsWith('=');
+  final body = hasEq ? formula.trimLeft().substring(1) : formula;
+  List<_Token> tokens;
+  try {
+    tokens = _tokenize(body);
+  } catch (_) {
+    return formula;
+  }
+  final out = StringBuffer();
+  var cursor = 0;
+  for (var i = 0; i < tokens.length; i++) {
+    final t = tokens[i];
+    if ((t.type != _T.ref && t.type != _T.colRange) || t.sheet == null) continue;
+    if (t.sheet!.toLowerCase() != oldName.toLowerCase()) continue;
+    out.write(body.substring(cursor, t.start));
+    var end = t.end;
+    if (newName == null) {
+      // Swallow a following ':ref' of the same range.
+      if (i + 2 < tokens.length && tokens[i + 1].text == ':' && tokens[i + 2].type == _T.ref && tokens[i + 2].sheet == null) {
+        end = tokens[i + 2].end;
+        i += 2;
+      }
+      out.write('#REF!');
+    } else {
+      out.write('${quoteSheetName(newName)}!${t.text}');
+    }
+    cursor = end;
+  }
+  out.write(body.substring(cursor));
+  return '${hasEq ? '=' : ''}$out';
+}
+
+/// A sheet name as it must appear before `!` in a formula.
+String quoteSheetName(String name) {
+  if (RegExp(r'^[A-Za-z_][A-Za-z0-9_.]*$').hasMatch(name) && parseCellName(name) == null) return name;
+  return "'${name.replaceAll("'", "''")}'";
+}
+
+/// The cells a formula reads, as (sheet or null, range) pairs; for Trace
+/// Precedents.
+List<CellRangeRef> formulaReferences(String formula) => formulaDependencies(formula).ranges;
 
 /// The function-name fragment being typed at the end of [text] (after `=`),
 /// for autocomplete; `null` when the cursor is not on a function name.
@@ -1630,6 +1922,971 @@ class _Evaluator {
     } on _ArgCount {
       return FormulaError.value;
     }
+    return _callMore(call);
+  }
+
+  // ---- more functions (financial, statistics, dates, text, lookup) ----
+
+  List<double> _numList(_Node arg) {
+    final v = eval(arg);
+    if (v is RangeValue) return v.values.whereType<double>().toList();
+    final n = _num(v);
+    return n is double ? [n] : const [];
+  }
+
+  double? _optNum(List<_Node> args, int i, double fallback) {
+    if (i >= args.length) return fallback;
+    final node = args[i];
+    if (node is _Literal && node.value == null) return fallback;
+    final n = _num(eval(node));
+    return n is double ? n : null;
+  }
+
+  /// Every argument as numbers (ranges: numbers only), or the first error.
+  Object _allNumbers(List<_Node> args) {
+    final out = <double>[];
+    final r = _numbers(args, out);
+    if (r is FormulaError) return r;
+    return out;
+  }
+
+  static double _fvOf(double r, double n, double pmt, double pv, double type) {
+    if (r == 0) return -(pv + pmt * n);
+    final f = math.pow(1 + r, n).toDouble();
+    return -(pv * f + pmt * (1 + r * type) * (f - 1) / r);
+  }
+
+  static double _pmtOf(double r, double n, double pv, double fv, double type) {
+    if (r == 0) return -(pv + fv) / n;
+    final f = math.pow(1 + r, n).toDouble();
+    return -(r * (fv + pv * f)) / ((1 + r * type) * (f - 1));
+  }
+
+  static double? _solve(double Function(double) f, double guess) {
+    var x = guess;
+    for (var i = 0; i < 100; i++) {
+      final y = f(x);
+      if (!y.isFinite) return null;
+      if (y.abs() < 1e-10) return x;
+      const h = 1e-7;
+      final d = (f(x + h) - y) / h;
+      if (d == 0 || !d.isFinite) return null;
+      final next = x - y / d;
+      if ((next - x).abs() < 1e-12) return next;
+      x = next;
+    }
+    return f(x).abs() < 1e-6 ? x : null;
+  }
+
+  int _weekdayIndex(DateTime d) => d.weekday; // 1 = Monday .. 7 = Sunday
+
+  Object? _ifsAggregate(String name, List<_Node> args) {
+    // MAXIFS / MINIFS / AVERAGEIFS(target, range1, crit1, ...)
+    if (args.length < 3 || (args.length - 1).isOdd) throw const _ArgCount();
+    final target = _rangeArg(args[0]);
+    final pairs = <(RangeValue, bool Function(Object?))>[];
+    for (var k = 1; k < args.length; k += 2) {
+      pairs.add((_rangeArg(args[k]), _criteria(eval(args[k + 1]))));
+    }
+    for (final p in pairs) {
+      if (p.$1.height != target.height || p.$1.width != target.width) return FormulaError.value;
+    }
+    final hits = <double>[];
+    for (var i = 0; i < target.height; i++) {
+      for (var j = 0; j < target.width; j++) {
+        if (!pairs.every((p) => p.$2(p.$1.rows[i][j]))) continue;
+        final x = target.at(i, j);
+        if (x is FormulaError) return x;
+        if (x is double) hits.add(x);
+      }
+    }
+    if (name == 'AVERAGEIFS') return hits.isEmpty ? FormulaError.div0 : hits.reduce((a, b) => a + b) / hits.length;
+    if (hits.isEmpty) return 0.0;
+    return name == 'MAXIFS' ? hits.reduce(math.max) : hits.reduce(math.min);
+  }
+
+  /// A reference node evaluated as a range reference (OFFSET/INDIRECT/ROW).
+  CellRangeRef? _refOf(_Node node) {
+    if (node is _Ref) return node.range;
+    if (node is _Call && (node.name == 'INDIRECT' || node.name == 'OFFSET')) {
+      final v = _refCall(node);
+      return v is CellRangeRef ? v : null;
+    }
+    return null;
+  }
+
+  Object _refCall(_Call call) {
+    final args = call.args;
+    if (call.name == 'INDIRECT') {
+      if (args.isEmpty) return FormulaError.value;
+      final text = _text(_scalar(eval(args[0]))).trim();
+      try {
+        final tokens = _tokenize(text);
+        if (tokens.isNotEmpty && tokens.first.type == _T.ref) {
+          final node = _Parser(tokens).parse();
+          if (node is _Ref) return node.range;
+        }
+      } catch (_) {}
+      final named = ctx.definedName(text);
+      if (named != null) {
+        try {
+          final node = _parse(named);
+          if (node is _Ref) return node.range;
+        } catch (_) {}
+      }
+      return FormulaError.ref;
+    }
+    // OFFSET(reference, rows, cols, [height], [width])
+    if (args.length < 3) return FormulaError.value;
+    final base = _refOf(args[0]);
+    if (base == null) return FormulaError.value;
+    final rows = _num(eval(args[1]));
+    final cols = _num(eval(args[2]));
+    if (rows is! double || cols is! double) return FormulaError.value;
+    final height = _optNum(args, 3, (base.bottom - base.top + 1).toDouble());
+    final width = _optNum(args, 4, (base.right - base.left + 1).toDouble());
+    if (height == null || width == null || height < 1 || width < 1) return FormulaError.ref;
+    final top = base.top + rows.toInt();
+    final left = base.left + cols.toInt();
+    if (top < 0 || left < 0) return FormulaError.ref;
+    return CellRangeRef(base.sheet, top, left, top + height.toInt() - 1, left + width.toInt() - 1);
+  }
+
+  Object? _readRef(CellRangeRef r) {
+    if (r.top == r.bottom && r.left == r.right) return ctx.cellValue(r.sheet, r.top, r.left);
+    return _readRange(r);
+  }
+
+  Object? _subtotal(int fn, List<_Node> refs) {
+    final ignoreHidden = fn > 100;
+    final code = fn > 100 ? fn - 100 : fn;
+    final values = <Object?>[];
+    for (final node in refs) {
+      final range = _refOf(node);
+      if (range == null) {
+        values.add(eval(node));
+        continue;
+      }
+      var bottom = range.bottom;
+      if (bottom - range.top > 100000) bottom = range.top + ctx.usedRowCount(range.sheet);
+      for (var r = range.top; r <= bottom; r++) {
+        if (ignoreHidden ? ctx.isRowHidden(range.sheet, r) : ctx.isRowFiltered(range.sheet, r)) continue;
+        for (var c = range.left; c <= range.right; c++) {
+          if (ctx.isFormulaCell(range.sheet, r, c)) continue;
+          values.add(ctx.cellValue(range.sheet, r, c));
+        }
+      }
+    }
+    final nums = values.whereType<double>().toList();
+    final err = _firstError(values);
+    if (err != null) return err;
+    switch (code) {
+      case 1:
+        return nums.isEmpty ? FormulaError.div0 : nums.reduce((a, b) => a + b) / nums.length;
+      case 2:
+        return nums.length.toDouble();
+      case 3:
+        return values.where((x) => x != null && x != '').length.toDouble();
+      case 4:
+        return nums.isEmpty ? 0.0 : nums.reduce(math.max);
+      case 5:
+        return nums.isEmpty ? 0.0 : nums.reduce(math.min);
+      case 6:
+        return nums.isEmpty ? 0.0 : nums.reduce((a, b) => a * b);
+      case 7:
+      case 8:
+      case 10:
+      case 11:
+        return _variance(nums, sample: code == 7 || code == 10, sqrt: code == 7 || code == 8);
+      case 9:
+        return nums.fold<double>(0, (a, b) => a + b);
+    }
+    return FormulaError.value;
+  }
+
+  static Object _variance(List<double> nums, {required bool sample, required bool sqrt}) {
+    final n = nums.length;
+    if (n == 0 || (sample && n < 2)) return FormulaError.div0;
+    final mean = nums.reduce((a, b) => a + b) / n;
+    var ss = 0.0;
+    for (final x in nums) {
+      ss += (x - mean) * (x - mean);
+    }
+    final v = ss / (sample ? n - 1 : n);
+    return sqrt ? math.sqrt(v) : v;
+  }
+
+  static double _days360(DateTime a, DateTime b, bool european) {
+    var d1 = a.day, d2 = b.day;
+    if (european) {
+      if (d1 == 31) d1 = 30;
+      if (d2 == 31) d2 = 30;
+    } else {
+      final lastFebA = a.month == 2 && DateTime.utc(a.year, 3, 0).day == a.day;
+      final lastFebB = b.month == 2 && DateTime.utc(b.year, 3, 0).day == b.day;
+      if (lastFebA && lastFebB) d2 = 30;
+      if (lastFebA) d1 = 30;
+      if (d2 == 31 && d1 >= 30) d2 = 30;
+      if (d1 == 31) d1 = 30;
+    }
+    return ((b.year - a.year) * 360 + (b.month - a.month) * 30 + (d2 - d1)).toDouble();
+  }
+
+  Object? _callMore(_Call call) {
+    final name = call.name;
+    final args = call.args;
+    void need(int min, [int? max]) {
+      if (args.length < min || (max != null && args.length > max)) throw const _ArgCount();
+    }
+
+    Object n(int i) => _num(eval(args[i]));
+    try {
+      switch (name) {
+        // ---- financial ----
+        case 'PMT':
+          need(3, 5);
+          final r = n(0), np = n(1), pv = n(2);
+          final fv = _optNum(args, 3, 0), type = _optNum(args, 4, 0);
+          final e = _firstError([r, np, pv]);
+          if (e != null) return e;
+          if (fv == null || type == null) return FormulaError.value;
+          if (np == 0.0) return FormulaError.num;
+          return _pmtOf(r as double, np as double, pv as double, fv, type != 0 ? 1 : 0);
+        case 'FV':
+          need(3, 5);
+          final r = n(0), np = n(1), pmt = n(2);
+          final pv = _optNum(args, 3, 0), type = _optNum(args, 4, 0);
+          final e = _firstError([r, np, pmt]);
+          if (e != null) return e;
+          if (pv == null || type == null) return FormulaError.value;
+          return _fvOf(r as double, np as double, pmt as double, pv, type != 0 ? 1 : 0);
+        case 'PV':
+          need(3, 5);
+          final r = n(0), np = n(1), pmt = n(2);
+          final fv = _optNum(args, 3, 0), type = _optNum(args, 4, 0);
+          final e = _firstError([r, np, pmt]);
+          if (e != null) return e;
+          if (fv == null || type == null) return FormulaError.value;
+          final rate = r as double, nper = np as double, p = pmt as double, t = type != 0 ? 1.0 : 0.0;
+          if (rate == 0) return -(fv + p * nper);
+          final f = math.pow(1 + rate, nper).toDouble();
+          return -(fv + p * (1 + rate * t) * (f - 1) / rate) / f;
+        case 'NPER':
+          need(3, 5);
+          final r = n(0), pmt = n(1), pv = n(2);
+          final fv = _optNum(args, 3, 0), type = _optNum(args, 4, 0);
+          final e = _firstError([r, pmt, pv]);
+          if (e != null) return e;
+          if (fv == null || type == null) return FormulaError.value;
+          final rate = r as double, p = pmt as double, v = pv as double, t = type != 0 ? 1.0 : 0.0;
+          if (rate == 0) return p == 0 ? FormulaError.num : -(v + fv) / p;
+          final num = p * (1 + rate * t) - fv * rate;
+          final den = p * (1 + rate * t) + v * rate;
+          if (num / den <= 0) return FormulaError.num;
+          return math.log(num / den) / math.log(1 + rate);
+        case 'RATE':
+          need(3, 6);
+          final np = n(0), pmt = n(1), pv = n(2);
+          final fv = _optNum(args, 3, 0), type = _optNum(args, 4, 0), guess = _optNum(args, 5, 0.1);
+          final e = _firstError([np, pmt, pv]);
+          if (e != null) return e;
+          if (fv == null || type == null || guess == null) return FormulaError.value;
+          final nper = np as double, p = pmt as double, v = pv as double, t = type != 0 ? 1.0 : 0.0;
+          final rate = _solve((r) {
+            if (r.abs() < 1e-12) return v + p * nper + fv;
+            final f = math.pow(1 + r, nper).toDouble();
+            return v * f + p * (1 + r * t) * (f - 1) / r + fv;
+          }, guess);
+          return rate ?? FormulaError.num;
+        case 'IPMT' || 'PPMT':
+          need(4, 6);
+          final r = n(0), per = n(1), np = n(2), pv = n(3);
+          final fv = _optNum(args, 4, 0), type = _optNum(args, 5, 0);
+          final e = _firstError([r, per, np, pv]);
+          if (e != null) return e;
+          if (fv == null || type == null) return FormulaError.value;
+          final rate = r as double, p = per as double, nper = np as double, v = pv as double, t = type != 0 ? 1.0 : 0.0;
+          if (p < 1 || p > nper) return FormulaError.num;
+          final pmt = _pmtOf(rate, nper, v, fv, t);
+          double ipmt;
+          if (t == 1 && p == 1) {
+            ipmt = 0;
+          } else if (t == 1) {
+            ipmt = (_fvOf(rate, p - 2, pmt, v, 1) - pmt) * rate;
+          } else {
+            ipmt = _fvOf(rate, p - 1, pmt, v, 0) * rate;
+          }
+          return name == 'IPMT' ? ipmt : pmt - ipmt;
+        case 'NPV':
+          need(2);
+          final r = n(0);
+          if (r is FormulaError) return r;
+          final values = _allNumbers(args.sublist(1));
+          if (values is FormulaError) return values;
+          var total = 0.0;
+          var i = 1;
+          for (final v in values as List<double>) {
+            total += v / math.pow(1 + (r as double), i++);
+          }
+          return total;
+        case 'IRR':
+          need(1, 2);
+          final values = _numList(args[0]);
+          final guess = _optNum(args, 1, 0.1);
+          if (guess == null) return FormulaError.value;
+          if (!values.any((v) => v > 0) || !values.any((v) => v < 0)) return FormulaError.num;
+          final irr = _solve((r) {
+            var total = 0.0;
+            for (var i = 0; i < values.length; i++) {
+              total += values[i] / math.pow(1 + r, i);
+            }
+            return total;
+          }, guess);
+          return irr ?? FormulaError.num;
+        case 'XNPV':
+          need(3, 3);
+          final r = n(0);
+          if (r is FormulaError) return r;
+          final values = _numList(args[1]);
+          final dates = _numList(args[2]);
+          if (values.length != dates.length || values.isEmpty) return FormulaError.num;
+          var total = 0.0;
+          for (var i = 0; i < values.length; i++) {
+            total += values[i] / math.pow(1 + (r as double), (dates[i] - dates[0]) / 365);
+          }
+          return total;
+        case 'XIRR':
+          need(2, 3);
+          final values = _numList(args[0]);
+          final dates = _numList(args[1]);
+          final guess = _optNum(args, 2, 0.1);
+          if (values.length != dates.length || values.isEmpty || guess == null) return FormulaError.num;
+          final x = _solve((r) {
+            var total = 0.0;
+            for (var i = 0; i < values.length; i++) {
+              total += values[i] / math.pow(1 + r, (dates[i] - dates[0]) / 365);
+            }
+            return total;
+          }, guess);
+          return x ?? FormulaError.num;
+        case 'SLN':
+          need(3, 3);
+          final c = n(0), s = n(1), l = n(2);
+          final e = _firstError([c, s, l]);
+          if (e != null) return e;
+          if (l == 0.0) return FormulaError.div0;
+          return ((c as double) - (s as double)) / (l as double);
+        case 'SYD':
+          need(4, 4);
+          final c = n(0), s = n(1), l = n(2), p = n(3);
+          final e = _firstError([c, s, l, p]);
+          if (e != null) return e;
+          final life = l as double, per = p as double;
+          if (life <= 0 || per <= 0 || per > life) return FormulaError.num;
+          return ((c as double) - (s as double)) * (life - per + 1) * 2 / (life * (life + 1));
+        case 'DDB':
+          need(4, 5);
+          final c = n(0), s = n(1), l = n(2), p = n(3);
+          final factor = _optNum(args, 4, 2);
+          final e = _firstError([c, s, l, p]);
+          if (e != null) return e;
+          if (factor == null) return FormulaError.value;
+          final cost = c as double, salvage = s as double, life = l as double, per = p as double;
+          if (life <= 0 || per <= 0 || per > life || cost < 0 || salvage < 0) return FormulaError.num;
+          var total = 0.0;
+          var dep = 0.0;
+          for (var i = 1; i <= per.ceil(); i++) {
+            dep = math.min((cost - total) * factor / life, math.max(0.0, cost - salvage - total));
+            total += dep;
+          }
+          return dep;
+        case 'DB':
+          need(4, 5);
+          final c = n(0), s = n(1), l = n(2), p = n(3);
+          final month = _optNum(args, 4, 12);
+          final e = _firstError([c, s, l, p]);
+          if (e != null) return e;
+          if (month == null) return FormulaError.value;
+          final cost = c as double, salvage = s as double, life = l as double, per = (p as double).toInt();
+          if (cost <= 0 || life <= 0 || per < 1 || per > life + 1) return FormulaError.num;
+          final rate = ((1 - math.pow(salvage / cost, 1 / life)) * 1000).round() / 1000;
+          var total = cost * rate * month / 12;
+          if (per == 1) return total;
+          double dep = total;
+          for (var i = 2; i <= per; i++) {
+            dep = i == life + 1 ? (cost - total) * rate * (12 - month) / 12 : (cost - total) * rate;
+            total += dep;
+          }
+          return dep;
+        case 'EFFECT':
+          need(2, 2);
+          final r = n(0), p = n(1);
+          final e = _firstError([r, p]);
+          if (e != null) return e;
+          final np = (p as double).truncateToDouble();
+          if ((r as double) <= 0 || np < 1) return FormulaError.num;
+          return math.pow(1 + r / np, np) - 1;
+        case 'NOMINAL':
+          need(2, 2);
+          final r = n(0), p = n(1);
+          final e = _firstError([r, p]);
+          if (e != null) return e;
+          final np = (p as double).truncateToDouble();
+          if ((r as double) <= 0 || np < 1) return FormulaError.num;
+          return np * (math.pow(1 + r, 1 / np) - 1);
+
+        // ---- statistics ----
+        case 'STDEV' || 'STDEV.S' || 'STDEVP' || 'STDEV.P' || 'VAR' || 'VAR.S' || 'VARP' || 'VAR.P':
+          final nums = _allNumbers(args);
+          if (nums is FormulaError) return nums;
+          final sample = !name.contains('P');
+          return _variance(nums as List<double>, sample: sample, sqrt: name.startsWith('STDEV'));
+        case 'RANK' || 'RANK.EQ' || 'RANK.AVG':
+          need(2, 3);
+          final x = n(0);
+          if (x is FormulaError) return x;
+          final list = _rangeArg(args[1]).values.whereType<double>().toList();
+          final order = _optNum(args, 2, 0) ?? 0;
+          if (!list.contains(x)) return FormulaError.na;
+          final better = list.where((v) => order == 0 ? v > (x as double) : v < (x as double)).length;
+          if (name == 'RANK.AVG') {
+            final ties = list.where((v) => v == x).length;
+            return better + (ties + 1) / 2;
+          }
+          return (better + 1).toDouble();
+        case 'LARGE' || 'SMALL':
+          need(2, 2);
+          final list = _rangeArg(args[0]).values.whereType<double>().toList()..sort();
+          final k = n(1);
+          if (k is FormulaError) return k;
+          final i = (k as double).ceil();
+          if (i < 1 || i > list.length) return FormulaError.num;
+          return name == 'LARGE' ? list[list.length - i] : list[i - 1];
+        case 'MODE' || 'MODE.SNGL':
+          final nums = _allNumbers(args);
+          if (nums is FormulaError) return nums;
+          final counts = <double, int>{};
+          for (final v in nums as List<double>) {
+            counts[v] = (counts[v] ?? 0) + 1;
+          }
+          double? best;
+          var bestCount = 1;
+          for (final v in nums) {
+            if (counts[v]! > bestCount) {
+              best = v;
+              bestCount = counts[v]!;
+            }
+          }
+          return best ?? FormulaError.na;
+        case 'AVERAGEA':
+          var total = 0.0;
+          var count = 0;
+          for (final a in args) {
+            final v = eval(a);
+            for (final x in v is RangeValue ? v.values : [v]) {
+              if (x == null) continue;
+              count++;
+              if (x is double) total += x;
+              if (x == true) total += 1;
+            }
+          }
+          return count == 0 ? FormulaError.div0 : total / count;
+        case 'SUMSQ':
+          final nums = _allNumbers(args);
+          if (nums is FormulaError) return nums;
+          return (nums as List<double>).fold<double>(0, (a, b) => a + b * b);
+        case 'MAXIFS' || 'MINIFS' || 'AVERAGEIFS':
+          return _ifsAggregate(name, args);
+        case 'SUBTOTAL':
+          need(2);
+          final fn = n(0);
+          if (fn is FormulaError) return fn;
+          return _subtotal((fn as double).toInt(), args.sublist(1));
+
+        // ---- math ----
+        case 'CEILING' || 'FLOOR':
+          need(1, 2);
+          final x = n(0);
+          if (x is FormulaError) return x;
+          final sig = _optNum(args, 1, (x as double) < 0 ? -1 : 1);
+          if (sig == null) return FormulaError.value;
+          if (sig == 0) return name == 'FLOOR' ? FormulaError.div0 : 0.0;
+          if (x > 0 && sig < 0) return FormulaError.num;
+          final q = x / sig;
+          final nudged = double.parse(q.toStringAsPrecision(14));
+          return (name == 'CEILING' ? nudged.ceilToDouble() : nudged.floorToDouble()) * sig;
+        case 'CEILING.MATH' || 'FLOOR.MATH':
+          need(1, 3);
+          final x = n(0);
+          if (x is FormulaError) return x;
+          final sig = (_optNum(args, 1, 1) ?? 1).abs();
+          final mode = _optNum(args, 2, 0) ?? 0;
+          if (sig == 0) return 0.0;
+          final q = double.parse(((x as double) / sig).toStringAsPrecision(14));
+          final up = name == 'CEILING.MATH';
+          double r;
+          if (x < 0 && mode != 0) {
+            r = up ? q.floorToDouble() : q.ceilToDouble();
+          } else {
+            r = up ? q.ceilToDouble() : q.floorToDouble();
+          }
+          return r * sig;
+        case 'MROUND':
+          need(2, 2);
+          final x = n(0), m = n(1);
+          final e = _firstError([x, m]);
+          if (e != null) return e;
+          if (m == 0.0) return 0.0;
+          if ((x as double) * (m as double) < 0) return FormulaError.num;
+          return _round(x / m, 0, 'ROUND') * m;
+        case 'TRUNC':
+          need(1, 2);
+          final x = n(0);
+          if (x is FormulaError) return x;
+          final d = (_optNum(args, 1, 0) ?? 0).toInt();
+          return _round(x as double, d, 'ROUNDDOWN');
+        case 'EVEN' || 'ODD':
+          need(1, 1);
+          final x = n(0);
+          if (x is FormulaError) return x;
+          final v = x as double;
+          final sign = v < 0 ? -1.0 : 1.0;
+          var m = v.abs().ceilToDouble();
+          if (name == 'EVEN' && m % 2 != 0) m += 1;
+          if (name == 'ODD' && m % 2 == 0) m += 1;
+          return sign * m;
+        case 'SIGN':
+          need(1, 1);
+          final x = n(0);
+          if (x is FormulaError) return x;
+          return (x as double) > 0 ? 1.0 : (x < 0 ? -1.0 : 0.0);
+        case 'LN' || 'LOG10' || 'EXP':
+          need(1, 1);
+          final x = n(0);
+          if (x is FormulaError) return x;
+          final v = x as double;
+          if (name == 'EXP') return math.exp(v);
+          if (v <= 0) return FormulaError.num;
+          return name == 'LN' ? math.log(v) : math.log(v) / math.ln10;
+        case 'LOG':
+          need(1, 2);
+          final x = n(0);
+          if (x is FormulaError) return x;
+          final base = _optNum(args, 1, 10) ?? 10;
+          if ((x as double) <= 0 || base <= 0 || base == 1) return FormulaError.num;
+          return math.log(x) / math.log(base);
+        case 'QUOTIENT':
+          need(2, 2);
+          final a = n(0), b = n(1);
+          final e = _firstError([a, b]);
+          if (e != null) return e;
+          if (b == 0.0) return FormulaError.div0;
+          return ((a as double) / (b as double)).truncateToDouble();
+        case 'FACT':
+          need(1, 1);
+          final x = n(0);
+          if (x is FormulaError) return x;
+          if ((x as double) < 0) return FormulaError.num;
+          var f = 1.0;
+          for (var i = 2; i <= x.toInt(); i++) {
+            f *= i;
+          }
+          return f;
+        case 'RAND':
+          return math.Random().nextDouble();
+        case 'RANDBETWEEN':
+          need(2, 2);
+          final a = n(0), b = n(1);
+          final e = _firstError([a, b]);
+          if (e != null) return e;
+          final lo = (a as double).ceil(), hi = (b as double).floor();
+          if (hi < lo) return FormulaError.num;
+          return (lo + math.Random().nextInt(hi - lo + 1)).toDouble();
+
+        // ---- logical / lookup ----
+        case 'IFNA':
+          need(2, 2);
+          final v = eval(args[0]);
+          if (_scalar(v) == FormulaError.na) return eval(args[1]) ?? 0.0;
+          return v;
+        case 'CHOOSE':
+          need(2);
+          final i = n(0);
+          if (i is FormulaError) return i;
+          final k = (i as double).toInt();
+          if (k < 1 || k >= args.length) return FormulaError.value;
+          return eval(args[k]);
+        case 'SWITCH':
+          need(3);
+          final v = _scalar(eval(args[0]));
+          var k = 1;
+          for (; k + 1 < args.length; k += 2) {
+            if (_compare(_scalar(eval(args[k])), v) == 0) return eval(args[k + 1]);
+          }
+          return k < args.length ? eval(args[k]) : FormulaError.na;
+        case 'XOR':
+          var count = 0;
+          for (final a in args) {
+            final v = eval(a);
+            for (final x in v is RangeValue ? v.values.where((x) => x is bool || x is double) : [v]) {
+              final b = _bool(x);
+              if (b is FormulaError) return b;
+              if (b == true) count++;
+            }
+          }
+          return count.isOdd;
+        case 'TRUE':
+          return true;
+        case 'FALSE':
+          return false;
+        case 'INDIRECT' || 'OFFSET':
+          final ref = _refCall(call);
+          if (ref is FormulaError) return ref;
+          return _readRef(ref as CellRangeRef);
+        case 'ROW' || 'COLUMN':
+          if (args.isEmpty) {
+            final (r, c) = ctx.currentCell;
+            return (name == 'ROW' ? r + 1 : c + 1).toDouble();
+          }
+          final ref = _refOf(args[0]);
+          if (ref == null) return FormulaError.value;
+          return (name == 'ROW' ? ref.top + 1 : ref.left + 1).toDouble();
+        case 'ROWS' || 'COLUMNS':
+          need(1, 1);
+          final ref = _refOf(args[0]);
+          if (ref != null) {
+            return (name == 'ROWS' ? ref.bottom - ref.top + 1 : ref.right - ref.left + 1).toDouble();
+          }
+          final v = _rangeArg(args[0]);
+          return (name == 'ROWS' ? v.height : v.width).toDouble();
+        case 'UNIQUE':
+          need(1, 3);
+          final range = _rangeArg(args[0]);
+          final seen = <String>{};
+          final rows = <List<Object?>>[];
+          for (final row in range.rows) {
+            final key = row.map((x) => _text(x).toLowerCase()).join('\u0001');
+            if (seen.add(key)) rows.add(row);
+          }
+          return RangeValue(rows);
+
+        // ---- text ----
+        case 'FIND' || 'SEARCH':
+          need(2, 3);
+          final what = _text(_scalar(eval(args[0])));
+          final within = _text(_scalar(eval(args[1])));
+          final start = (_optNum(args, 2, 1) ?? 1).toInt();
+          if (start < 1 || start > within.length + 1) return FormulaError.value;
+          int index;
+          if (name == 'FIND') {
+            index = within.indexOf(what, start - 1);
+          } else {
+            final hasWild = what.contains('*') || what.contains('?');
+            if (hasWild) {
+              final pattern = StringBuffer();
+              for (var i = 0; i < what.length; i++) {
+                final ch = what[i];
+                if (ch == '~' && i + 1 < what.length) {
+                  pattern.write(RegExp.escape(what[++i]));
+                } else if (ch == '*') {
+                  pattern.write('.*?');
+                } else if (ch == '?') {
+                  pattern.write('.');
+                } else {
+                  pattern.write(RegExp.escape(ch));
+                }
+              }
+              final m = RegExp(pattern.toString(), caseSensitive: false).firstMatch(within.substring(start - 1));
+              index = m == null ? -1 : m.start + start - 1;
+            } else {
+              index = within.toLowerCase().indexOf(what.toLowerCase(), start - 1);
+            }
+          }
+          return index < 0 ? FormulaError.value : (index + 1).toDouble();
+        case 'REPLACE':
+          need(4, 4);
+          final text = _text(_scalar(eval(args[0])));
+          final s = n(1), len = n(2);
+          final e = _firstError([s, len]);
+          if (e != null) return e;
+          final start = (s as double).toInt() - 1;
+          final count = (len as double).toInt();
+          if (start < 0 || count < 0) return FormulaError.value;
+          final a = math.min(start, text.length);
+          final b = math.min(start + count, text.length);
+          return text.replaceRange(a, b, _text(_scalar(eval(args[3]))));
+        case 'PROPER':
+          need(1, 1);
+          final text = _text(_scalar(eval(args[0])));
+          final b = StringBuffer();
+          var prevLetter = false;
+          for (final ch in text.split('')) {
+            final isLetter = ch.toUpperCase() != ch.toLowerCase();
+            b.write(isLetter ? (prevLetter ? ch.toLowerCase() : ch.toUpperCase()) : ch);
+            prevLetter = isLetter;
+          }
+          return b.toString();
+        case 'REPT':
+          need(2, 2);
+          final text = _text(_scalar(eval(args[0])));
+          final k = n(1);
+          if (k is FormulaError) return k;
+          if ((k as double) < 0) return FormulaError.value;
+          return text * k.toInt();
+        case 'TEXTJOIN':
+          need(3);
+          final delim = _text(_scalar(eval(args[0])));
+          final ignore = _bool(eval(args[1]));
+          if (ignore is FormulaError) return ignore;
+          final parts = <String>[];
+          for (final a in args.sublist(2)) {
+            final v = eval(a);
+            for (final x in v is RangeValue ? v.values : [v]) {
+              if (x is FormulaError) return x;
+              final t = _text(x);
+              if (t.isEmpty && ignore == true) continue;
+              parts.add(t);
+            }
+          }
+          return parts.join(delim);
+        case 'EXACT':
+          need(2, 2);
+          return _text(_scalar(eval(args[0]))) == _text(_scalar(eval(args[1])));
+        case 'CHAR':
+          need(1, 1);
+          final x = n(0);
+          if (x is FormulaError) return x;
+          return String.fromCharCode((x as double).toInt());
+        case 'CODE' || 'UNICODE':
+          need(1, 1);
+          final t = _text(_scalar(eval(args[0])));
+          return t.isEmpty ? FormulaError.value : t.runes.first.toDouble();
+        case 'CLEAN':
+          need(1, 1);
+          return _text(_scalar(eval(args[0]))).replaceAll(RegExp(r'[\x00-\x1F]'), '');
+        case 'T':
+          need(1, 1);
+          final v = _scalar(eval(args[0]));
+          return v is String ? v : '';
+        case 'N':
+          need(1, 1);
+          final v = _scalar(eval(args[0]));
+          return v is double ? v : (v == true ? 1.0 : 0.0);
+        case 'FIXED' || 'DOLLAR':
+          need(1, 3);
+          final x = n(0);
+          if (x is FormulaError) return x;
+          final d = (_optNum(args, 1, 2) ?? 2).toInt();
+          final noCommas = name == 'FIXED' && args.length > 2 && _bool(eval(args[2])) == true;
+          final rounded = _round(x as double, d, 'ROUND');
+          final pattern = '${noCommas ? '0' : '#,##0'}${d > 0 ? '.${'0' * d}' : ''}';
+          final body = formatWithPattern(rounded.abs(), pattern);
+          if (name == 'DOLLAR') return rounded < 0 ? '(\$$body)' : '\$$body';
+          return rounded < 0 ? '-$body' : body;
+
+        // ---- information ----
+        case 'ISNA':
+          need(1, 1);
+          return _scalar(eval(args[0])) == FormulaError.na;
+        case 'ISERR':
+          need(1, 1);
+          final v = _scalar(eval(args[0]));
+          return v is FormulaError && v != FormulaError.na;
+        case 'ISLOGICAL':
+          need(1, 1);
+          return _scalar(eval(args[0])) is bool;
+        case 'ISNONTEXT':
+          need(1, 1);
+          return _scalar(eval(args[0])) is! String;
+        case 'ISEVEN' || 'ISODD':
+          need(1, 1);
+          final x = n(0);
+          if (x is FormulaError) return x;
+          final even = (x as double).truncate().isEven;
+          return name == 'ISEVEN' ? even : !even;
+        case 'ISFORMULA':
+          need(1, 1);
+          final ref = _refOf(args[0]);
+          return ref != null && ctx.isAnyFormula(ref.sheet, ref.top, ref.left);
+
+        // ---- dates ----
+        case 'EOMONTH' || 'EDATE':
+          need(2, 2);
+          final s = n(0), m = n(1);
+          final e = _firstError([s, m]);
+          if (e != null) return e;
+          final d = serialToDate(s as double);
+          final months = (m as double).truncate();
+          final target = DateTime.utc(d.year, d.month + months, 1);
+          final last = DateTime.utc(target.year, target.month + 1, 0).day;
+          if (name == 'EOMONTH') return dateToSerial(DateTime.utc(target.year, target.month, last));
+          return dateToSerial(DateTime.utc(target.year, target.month, math.min(d.day, last)));
+        case 'DATEDIF':
+          need(3, 3);
+          final a = n(0), b = n(1);
+          final e = _firstError([a, b]);
+          if (e != null) return e;
+          if ((a as double) > (b as double)) return FormulaError.num;
+          final d1 = serialToDate(a), d2 = serialToDate(b);
+          final unit = _text(_scalar(eval(args[2]))).toUpperCase();
+          var months = (d2.year - d1.year) * 12 + d2.month - d1.month;
+          if (d2.day < d1.day) months--;
+          switch (unit) {
+            case 'Y':
+              return (months ~/ 12).toDouble();
+            case 'M':
+              return months.toDouble();
+            case 'D':
+              return (b - a).floorToDouble();
+            case 'YM':
+              return (months % 12).toDouble();
+            case 'MD':
+              var days = d2.day - d1.day;
+              if (days < 0) days += DateTime.utc(d2.year, d2.month, 0).day;
+              return days.toDouble();
+            case 'YD':
+              var start = DateTime.utc(d2.year, d1.month, d1.day);
+              if (start.isAfter(d2)) start = DateTime.utc(d2.year - 1, d1.month, d1.day);
+              return d2.difference(start).inDays.toDouble();
+          }
+          return FormulaError.num;
+        case 'WEEKDAY':
+          need(1, 2);
+          final s = n(0);
+          if (s is FormulaError) return s;
+          final type = (_optNum(args, 1, 1) ?? 1).toInt();
+          final wd = _weekdayIndex(serialToDate(s as double)); // Mon=1..Sun=7
+          switch (type) {
+            case 1 || 17:
+              return (wd % 7 + 1).toDouble();
+            case 2 || 11:
+              return wd.toDouble();
+            case 3:
+              return (wd - 1).toDouble();
+            case >= 12 && <= 16:
+              final startDay = type - 10; // 12 = Tuesday
+              return (((wd - startDay) % 7 + 7) % 7 + 1).toDouble();
+          }
+          return FormulaError.num;
+        case 'WEEKNUM' || 'ISOWEEKNUM':
+          need(1, 2);
+          final s = n(0);
+          if (s is FormulaError) return s;
+          final d = serialToDate(s as double);
+          final type = name == 'ISOWEEKNUM' ? 21 : (_optNum(args, 1, 1) ?? 1).toInt();
+          if (type == 21) {
+            final thursday = d.add(Duration(days: 4 - d.weekday));
+            final jan1 = DateTime.utc(thursday.year, 1, 1);
+            return (thursday.difference(jan1).inDays ~/ 7 + 1).toDouble();
+          }
+          final startMonday = type == 2 || type == 11;
+          final jan1 = DateTime.utc(d.year, 1, 1);
+          final offset = startMonday ? (jan1.weekday - 1) : (jan1.weekday % 7);
+          return ((d.difference(jan1).inDays + offset) ~/ 7 + 1).toDouble();
+        case 'NETWORKDAYS' || 'WORKDAY':
+          need(2, 3);
+          final a = n(0), b = n(1);
+          final e = _firstError([a, b]);
+          if (e != null) return e;
+          final holidays = args.length > 2 ? _numList(args[2]).map((h) => h.floor()).toSet() : <int>{};
+          bool workday(int serial) {
+            final wd = serialToDate(serial.toDouble()).weekday;
+            return wd <= 5 && !holidays.contains(serial);
+          }
+
+          if (name == 'NETWORKDAYS') {
+            var start = (a as double).floor(), end = (b as double).floor();
+            var sign = 1;
+            if (end < start) {
+              final t = start;
+              start = end;
+              end = t;
+              sign = -1;
+            }
+            var count = 0;
+            for (var d = start; d <= end; d++) {
+              if (workday(d)) count++;
+            }
+            return (sign * count).toDouble();
+          }
+          var day = (a as double).floor();
+          var left = (b as double).truncate();
+          final step = left < 0 ? -1 : 1;
+          while (left != 0) {
+            day += step;
+            if (workday(day)) left -= step;
+          }
+          return day.toDouble();
+        case 'DAYS':
+          need(2, 2);
+          final a = n(0), b = n(1);
+          final e = _firstError([a, b]);
+          if (e != null) return e;
+          return ((a as double).floor() - (b as double).floor()).toDouble();
+        case 'DAYS360':
+          need(2, 3);
+          final a = n(0), b = n(1);
+          final e = _firstError([a, b]);
+          if (e != null) return e;
+          final european = args.length > 2 && _bool(eval(args[2])) == true;
+          return _days360(serialToDate(a as double), serialToDate(b as double), european);
+        case 'YEARFRAC':
+          need(2, 3);
+          final a = n(0), b = n(1);
+          final e = _firstError([a, b]);
+          if (e != null) return e;
+          var s1 = a as double, s2 = b as double;
+          if (s1 > s2) {
+            final t = s1;
+            s1 = s2;
+            s2 = t;
+          }
+          final basis = (_optNum(args, 2, 0) ?? 0).toInt();
+          final d1 = serialToDate(s1), d2 = serialToDate(s2);
+          switch (basis) {
+            case 0:
+              return _days360(d1, d2, false) / 360;
+            case 1:
+              final years = d2.year - d1.year + 1;
+              var days = 0;
+              for (var y = d1.year; y <= d2.year; y++) {
+                days += DateTime.utc(y + 1, 1, 1).difference(DateTime.utc(y, 1, 1)).inDays;
+              }
+              final avg = days / years;
+              return (s2 - s1) / (d1.year == d2.year ? DateTime.utc(d1.year + 1, 1, 1).difference(DateTime.utc(d1.year, 1, 1)).inDays : avg);
+            case 2:
+              return (s2 - s1) / 360;
+            case 3:
+              return (s2 - s1) / 365;
+            case 4:
+              return _days360(d1, d2, true) / 360;
+          }
+          return FormulaError.num;
+        case 'HOUR' || 'MINUTE' || 'SECOND':
+          need(1, 1);
+          final s = n(0);
+          if (s is FormulaError) return s;
+          final seconds = (((s as double) - s.floorToDouble()) * 86400).round();
+          if (name == 'HOUR') return (seconds ~/ 3600 % 24).toDouble();
+          if (name == 'MINUTE') return (seconds ~/ 60 % 60).toDouble();
+          return (seconds % 60).toDouble();
+        case 'TIME':
+          need(3, 3);
+          final h = n(0), m = n(1), s = n(2);
+          final e = _firstError([h, m, s]);
+          if (e != null) return e;
+          final total = (h as double) * 3600 + (m as double) * 60 + (s as double);
+          return (total % 86400) / 86400;
+        case 'DATEVALUE':
+          need(1, 1);
+          final t = _text(_scalar(eval(args[0]))).trim();
+          final d = DateTime.tryParse(t.replaceAll('/', '-'));
+          if (d == null) return FormulaError.value;
+          return dateToSerial(DateTime.utc(d.year, d.month, d.day));
+      }
+    } on _ArgCount {
+      return FormulaError.value;
+    }
     throw UnsupportedFormulaException('function $name');
   }
 
@@ -1846,6 +3103,10 @@ String _formatNumberPattern(double value, String section, String sign) {
     }
   }
   if (first < 0) return '$sign${_literalText(section)}';
+  final fraction = RegExp(r'([#0?]+)?\s*([?#0]+)/([?#0]+|\d+)').firstMatch(section);
+  if (fraction != null && !section.contains('.')) {
+    return '$sign${_formatFraction(value, fraction.group(1) != null, fraction.group(3)!)}';
+  }
   // Commas right after the last digit scale by thousands.
   var scale = 0;
   while (last + 1 + scale < section.length && section[last + 1 + scale] == ',') {
@@ -1899,6 +3160,38 @@ String _formatNumberPattern(double value, String section, String sign) {
   }
   final body = frac.isEmpty ? (dot >= 0 && maxDecimals == 0 ? '$whole.' : whole) : '$whole.$frac';
   return '$sign$prefix$body$suffix';
+}
+
+String _formatFraction(double value, bool whole, String denominator) {
+  var intPart = whole ? value.floor() : 0;
+  var frac = value - intPart;
+  int num, den;
+  final fixed = int.tryParse(denominator);
+  if (fixed != null) {
+    den = fixed;
+    num = (frac * den).round();
+  } else {
+    final maxDen = math.pow(10, denominator.length).toInt() - 1;
+    var bestNum = 0, bestDen = 1;
+    var bestErr = frac.abs();
+    for (var d = 1; d <= maxDen; d++) {
+      final n = (frac * d).round();
+      final err = (frac - n / d).abs();
+      if (err < bestErr - 1e-12) {
+        bestErr = err;
+        bestNum = n;
+        bestDen = d;
+      }
+    }
+    num = bestNum;
+    den = bestDen;
+  }
+  if (num == den) {
+    intPart += 1;
+    num = 0;
+  }
+  if (num == 0) return whole ? '$intPart' : '0';
+  return whole && intPart != 0 ? '$intPart $num/$den' : '${whole ? '' : ''}${whole ? num : num + intPart * den}/$den';
 }
 
 const _monthNames = [
