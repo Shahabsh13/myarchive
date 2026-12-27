@@ -173,7 +173,7 @@ Future<int?> pickOne(BuildContext context, String title, List<String> items, {in
 /// Currency symbols offered like Excel's Accounting/Currency menus.
 const List<(String, String)> kCurrencies = [
   (r'$', r'"$"'),
-  ('€', '[\$€-x-euro2]'),
+  ('€', '[\$€-2]'),
   ('£', '[\$£-809]'),
   ('¥', '[\$¥-411]'),
   ('ریال', '[\$ریال-429]'),
@@ -219,9 +219,9 @@ String formatForCategory(String category, {int decimals = 2, String symbol = r'$
     case 'Short Date':
       return 'm/d/yyyy';
     case 'Long Date':
-      return '[\$-x-sysdate]dddd, mmmm d, yyyy';
+      return '[\$-F800]dddd, mmmm dd, yyyy';
     case 'Time':
-      return '[\$-x-systime]h:mm:ss AM/PM';
+      return '[\$-F400]h:mm:ss AM/PM';
     case 'Percentage':
       return '0${_decimals(decimals)}%';
     case 'Fraction':

@@ -484,22 +484,35 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
   // Cells: insert, delete, size, hide
   // -------------------------------------------------------------------------
 
+  /// Excel tables keep their own ranges; the app does not move them yet.
+  bool _tableBlocked() {
+    final m = _model;
+    if (m == null || !m.raw.containsKey('tableParts')) return false;
+    inform(context, 'Microsoft Excel',
+        'This sheet contains an Excel table. Inserting or deleting rows and columns on it isn\'t supported in this app yet; use Excel for this change.');
+    return true;
+  }
+
   void _insertRows() {
+    if (_tableBlocked()) return;
     final r = _sel;
     _change((book, sheet) => shiftCells(book, _sheet, rows: true, at: r.top, count: r.rowCount), structure: true);
   }
 
   void _insertColumns() {
+    if (_tableBlocked()) return;
     final r = _sel;
     _change((book, sheet) => shiftCells(book, _sheet, rows: false, at: r.left, count: r.columnCount), structure: true);
   }
 
   void _deleteRows() {
+    if (_tableBlocked()) return;
     final r = _sel;
     _change((book, sheet) => shiftCells(book, _sheet, rows: true, at: r.top, count: -r.rowCount), structure: true);
   }
 
   void _deleteColumns() {
+    if (_tableBlocked()) return;
     final r = _sel;
     _change((book, sheet) => shiftCells(book, _sheet, rows: false, at: r.left, count: -r.columnCount), structure: true);
   }
