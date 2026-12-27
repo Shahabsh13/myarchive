@@ -889,7 +889,9 @@ class _Evaluator {
 
   Object? _name(String name) {
     final target = ctx.definedName(name);
-    if (target == null || _nameDepth > 8) return FormulaError.name;
+    // Unknown names may be defined names the caller does not know about.
+    if (target == null) throw UnsupportedFormulaException('name $name');
+    if (_nameDepth > 8) return FormulaError.name;
     _nameDepth++;
     try {
       return eval(_parse(target));
