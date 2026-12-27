@@ -1,6 +1,9 @@
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:archive/archive.dart';
+
+import 'formula_engine.dart' show shiftFormula;
 
 /// خواندن جدول‌های یک فایل XLSX بدون پکیج `excel`.
 ///
@@ -48,6 +51,12 @@ List<Map<String, dynamic>> parseXlsxTables(Map<String, dynamic> args) {
       'total': parsed.total,
       'styles': parsed.styles,
       'formulas': parsed.formulas,
+      'colWidths': parsed.colWidths,
+      'rowHeights': parsed.rowHeights,
+      'defaultColWidth': parsed.defaultColWidth,
+      'defaultRowHeight': parsed.defaultRowHeight,
+      'merges': parsed.merges,
+      'shared': parsed.shared,
       'links': _sheetLinks(
         xml,
         relsBytes == null
@@ -82,7 +91,35 @@ Map<String, String> _sheetLinks(String sheetXml, String? relsXml) {
 }
 
 class _ParsedSheet {
-  const _ParsedSheet(this.rows, this.total, this.styles, this.formulas);
+  const _ParsedSheet(
+    this.rows,
+    this.total,
+    this.styles,
+    this.formulas, {
+    this.colWidths = const {},
+    this.rowHeights = const {},
+    this.defaultColWidth,
+    this.defaultRowHeight,
+    this.merges = const [],
+    this.shared = const {},
+  });
+
+  /// Column widths in Excel character units, by 0-based column (0 = hidden).
+  final Map<int, double> colWidths;
+
+  /// Row heights in points, by 0-based row (0 = hidden).
+  final Map<int, double> rowHeights;
+
+  /// `<sheetFormatPr>` defaults (character units / points), when given.
+  final double? defaultColWidth;
+  final double? defaultRowHeight;
+
+  /// Merged ranges such as `A1:C2`.
+  final List<String> merges;
+
+  /// Cells whose formula is part of a shared formula: `B3` → `si`; the
+  /// master cell of each group is listed too. Keep their `<f>` tags intact.
+  final Map<String, int> shared;
 
   final List<List<String>> rows;
   final int total;
@@ -104,16 +141,38 @@ _ParsedSheet _sheetRows(
   final rows = <List<String>>[];
   final styles = <String, Map<String, dynamic>>{};
   final formulas = <String, String>{};
+  final rowHeights = <int, double>{};
+  final sharedFormulas = <String, int>{};
+  // Shared formula masters: si → (formula without '=', row, column).
+  final sharedMasters = <int, (String, int, int)>{};
   var total = 0;
 
-  for (final rowMatch
-      in RegExp(r'<row\b([^>]*)>(.*?)</row>', dotAll: true).allMatches(xml)) {
+  for (final rowMatch in RegExp(
+    r'<row\b([^>]*?)(?:/>|>(.*?)</row>)',
+    dotAll: true,
+  ).allMatches(xml)) {
     total++;
     final rowAttrs = rowMatch.group(1) ?? '';
     final rowNumber = int.tryParse(
           RegExp(r'\br="(\d+)"').firstMatch(rowAttrs)?.group(1) ?? '',
         ) ??
         rows.length + 1;
+    if (rowNumber <= maxRows) {
+      final hidden = RegExp(r'\bhidden="(1|true)"').hasMatch(rowAttrs);
+      final ht = double.tryParse(
+        RegExp(r'\bht="([^"]*)"').firstMatch(rowAttrs)?.group(1) ?? '',
+      );
+      if (hidden) {
+        rowHeights[rowNumber - 1] = 0;
+      } else if (ht != null &&
+          RegExp(r'\bcustomHeight="(1|true)"').hasMatch(rowAttrs)) {
+        rowHeights[rowNumber - 1] = ht;
+      } else if (ht != null && ht > 15.75) {
+        // Excel also grows rows for big fonts or wrapped text without
+        // marking them custom; honor clearly taller rows.
+        rowHeights[rowNumber - 1] = ht;
+      }
+    }
     if (rowNumber > maxRows || rowNumber < rows.length + 1) continue;
     // Rows that are missing from the XML are empty rows; keep every row at
     // its real index so a cell typed in row 5 is not shown in row 1.
@@ -148,11 +207,34 @@ _ParsedSheet _sheetRows(
           styleList[sIndex].isNotEmpty) {
         styles[key] = styleList[sIndex];
       }
-      final formula = RegExp(
-        r'<f\b[^>]*>([\s\S]*?)</f>',
-      ).firstMatch(inner)?.group(1);
+      final fTag = RegExp(
+        r'<f\b([^>]*?)(?:/>|>([\s\S]*?)</f>)',
+      ).firstMatch(inner);
+      final formula = fTag?.group(2);
+      final fAttrs = fTag?.group(1) ?? '';
+      final si = int.tryParse(
+        RegExp(r'\bsi="(\d+)"').firstMatch(fAttrs)?.group(1) ?? '',
+      );
+      final isShared = fAttrs.contains('t="shared"') && si != null;
       if (formula != null && formula.trim().isNotEmpty) {
-        formulas[key] = '=${_unescapeXml(formula.trim())}';
+        final text = _unescapeXml(formula.trim());
+        formulas[key] = '=$text';
+        if (isShared) {
+          sharedFormulas[key] = si;
+          sharedMasters[si] = (text, rowNumber - 1, column);
+        }
+      } else if (isShared) {
+        // A shared-formula child: rebuild its formula from the master by
+        // moving relative references, like Excel does.
+        final master = sharedMasters[si];
+        sharedFormulas[key] = si;
+        if (master != null) {
+          formulas[key] = shiftFormula(
+            '=${master.$1}',
+            rowNumber - 1 - master.$2,
+            column - master.$3,
+          );
+        }
       }
       cells.add(_cellText(attrs, inner, shared));
     }
@@ -163,7 +245,62 @@ _ParsedSheet _sheetRows(
     rows.add(cells);
   }
 
-  return _ParsedSheet(rows, total, styles, formulas);
+  final colWidths = <int, double>{};
+  final colsInner = RegExp(
+    r'<cols\b[^>]*>([\s\S]*?)</cols>',
+  ).firstMatch(xml)?.group(1);
+  if (colsInner != null) {
+    for (final m in RegExp(r'<col\b([^>]*?)/?>').allMatches(colsInner)) {
+      final attrs = m.group(1) ?? '';
+      final min = int.tryParse(
+        RegExp(r'\bmin="(\d+)"').firstMatch(attrs)?.group(1) ?? '',
+      );
+      final max = int.tryParse(
+            RegExp(r'\bmax="(\d+)"').firstMatch(attrs)?.group(1) ?? '',
+          ) ??
+          min;
+      final width = double.tryParse(
+        RegExp(r'\bwidth="([^"]*)"').firstMatch(attrs)?.group(1) ?? '',
+      );
+      final hidden = RegExp(r'\bhidden="(1|true)"').hasMatch(attrs);
+      if (min == null || max == null || (width == null && !hidden)) continue;
+      // Ranges like min=1 max=16384 style a whole sheet; cap the loop.
+      final last = math.min(max, math.max(min, maxColumns));
+      for (var c = min; c <= last; c++) {
+        colWidths[c - 1] = hidden ? 0 : width!;
+      }
+    }
+  }
+  final format = RegExp(r'<sheetFormatPr\b([^>]*)/?>').firstMatch(xml)?.group(1) ?? '';
+  final defaultColWidth = double.tryParse(
+        RegExp(r'\bdefaultColWidth="([^"]*)"').firstMatch(format)?.group(1) ?? '',
+      ) ??
+      (() {
+        final base = double.tryParse(
+          RegExp(r'\bbaseColWidth="([^"]*)"').firstMatch(format)?.group(1) ?? '',
+        );
+        // Excel adds about 0.71 characters of padding to baseColWidth.
+        return base == null ? null : base + 0.71;
+      })();
+  final defaultRowHeight = double.tryParse(
+    RegExp(r'\bdefaultRowHeight="([^"]*)"').firstMatch(format)?.group(1) ?? '',
+  );
+  final merges = <String>[
+    for (final m in RegExp(r'<mergeCell\b[^>]*\bref="([^"]+)"').allMatches(xml))
+      m.group(1)!,
+  ];
+  return _ParsedSheet(
+    rows,
+    total,
+    styles,
+    formulas,
+    colWidths: colWidths,
+    rowHeights: rowHeights,
+    defaultColWidth: defaultColWidth,
+    defaultRowHeight: defaultRowHeight,
+    merges: merges,
+    shared: sharedFormulas,
+  );
 }
 
 String _columnLetters(int index) {
@@ -248,6 +385,15 @@ List<Map<String, dynamic>>? _parseCellStyles(String xml) {
       );
     }
   }
+  final numFmtCodes = <int, String>{};
+  for (final m in RegExp(r'<numFmt\b([^>]*?)/?>').allMatches(xml)) {
+    final attrs = m.group(1) ?? '';
+    final id = int.tryParse(
+      RegExp(r'\bnumFmtId="(\d+)"').firstMatch(attrs)?.group(1) ?? '',
+    );
+    final code = RegExp(r'\bformatCode="([^"]*)"').firstMatch(attrs)?.group(1);
+    if (id != null && code != null) numFmtCodes[id] = _unescapeXml(code);
+  }
   final xfsInner = RegExp(
     r'<cellXfs\b[^>]*>([\s\S]*?)</cellXfs>',
   ).firstMatch(xml)?.group(1);
@@ -296,6 +442,12 @@ List<Map<String, dynamic>>? _parseCellStyles(String xml) {
     if (align == 'center' || align == 'left' || align == 'right') {
       map['align'] = align;
     }
+    final vertical = RegExp(
+      r'<alignment\b[^>]*\bvertical="([^"]*)"',
+    ).firstMatch(text)?.group(1);
+    if (vertical == 'center' || vertical == 'top') map['valign'] = vertical;
+    final code = numFmtCodes[numFmt] ?? _builtinFormatCodes[numFmt];
+    if (code != null) map['formatCode'] = code;
     if (RegExp(
       r'<alignment\b[^>]*\bwrapText="(1|true)"',
     ).hasMatch(text)) {
@@ -305,6 +457,34 @@ List<Map<String, dynamic>>? _parseCellStyles(String xml) {
   }
   return result;
 }
+
+/// Built-in Excel number formats that have a fixed format code.
+const Map<int, String> _builtinFormatCodes = {
+  1: '0',
+  2: '0.00',
+  3: '#,##0',
+  4: '#,##0.00',
+  9: '0%',
+  10: '0.00%',
+  11: '0.00E+00',
+  14: 'yyyy-mm-dd',
+  15: 'd-mmm-yy',
+  16: 'd-mmm',
+  17: 'mmm-yy',
+  18: 'h:mm AM/PM',
+  20: 'h:mm',
+  21: 'h:mm:ss',
+  22: 'yyyy-mm-dd h:mm',
+  37: '#,##0 ;(#,##0)',
+  38: '#,##0 ;[Red](#,##0)',
+  39: '#,##0.00;(#,##0.00)',
+  40: '#,##0.00;[Red](#,##0.00)',
+  45: 'mm:ss',
+  46: '[h]:mm:ss',
+  47: 'mm:ss.0',
+  48: '##0.0E+0',
+  49: '@',
+};
 
 String _cellText(String attrs, String inner, List<String> shared) {
   final type = RegExp(r'\bt="([^"]*)"').firstMatch(attrs)?.group(1) ?? '';
@@ -319,7 +499,7 @@ String _cellText(String attrs, String inner, List<String> shared) {
     case 'b':
       return _valueTag(inner) == '1' ? 'TRUE' : 'FALSE';
     case 'e':
-      return '';
+      return _valueTag(inner);
     default:
       return _valueTag(inner);
   }

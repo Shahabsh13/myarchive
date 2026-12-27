@@ -3,6 +3,8 @@ import 'dart:math' as math;
 
 import 'package:archive/archive.dart';
 
+import 'formula_engine.dart';
+
 /// نوشتن یک خانهٔ XLSX بدون پکیج `excel` و بدون خراب کردن بقیهٔ فایل.
 ///
 /// فقط همان خانهٔ انتخاب‌شده عوض می‌شود؛ بقیهٔ شیت‌ها، برگه‌ها، استایل‌ها و
@@ -73,6 +75,7 @@ String _patchSheetXml(
   String value, [
   String? forcedStyle,
   Map<String, String>? names,
+  String? cached,
 ]) {
   if (xml.contains('<sheetData/>')) {
     xml = xml.replaceFirst('<sheetData/>', '<sheetData></sheetData>');
@@ -95,6 +98,7 @@ String _patchSheetXml(
       forcedStyle,
       xml,
       names,
+      cached,
     );
     final replacement = '<row$attrs>$nextInner</row>';
     return xml.replaceRange(row.start, row.end, replacement);
@@ -102,7 +106,7 @@ String _patchSheetXml(
 
   // ردیف وجود ندارد؛ یک ردیف تازه در جای درست (به ترتیب شماره) می‌سازیم.
   final newRow =
-      '<row r="$rowNumber">${_cellXml(ref, forcedStyle, value, xml, names)}</row>';
+      '<row r="$rowNumber">${_cellXml(ref, forcedStyle, value, xml, names, cached)}</row>';
   final dataEnd = xml.lastIndexOf('</sheetData>');
   if (dataEnd == -1) return xml;
   var insertAt = dataEnd;
@@ -126,6 +130,7 @@ String _patchRowInner(
   String? forcedStyle,
   String sheetXml, [
   Map<String, String>? names,
+  String? cached,
 ]) {
   final cellPattern = RegExp(r'<c\b([^>]*?)(?:/>|>([\s\S]*?)</c>)');
   for (final cell in cellPattern.allMatches(inner)) {
@@ -136,7 +141,7 @@ String _patchRowInner(
     return inner.replaceRange(
       cell.start,
       cell.end,
-      _cellXml(ref, style, value, sheetXml, names),
+      _cellXml(ref, style, value, sheetXml, names, cached),
     );
   }
 
@@ -154,7 +159,7 @@ String _patchRowInner(
   return inner.replaceRange(
     insertAt,
     insertAt,
-    _cellXml(ref, forcedStyle, value, sheetXml, names),
+    _cellXml(ref, forcedStyle, value, sheetXml, names, cached),
   );
 }
 
@@ -169,6 +174,7 @@ String _cellXml(
   String value, [
   String? sheetXml,
   Map<String, String>? names,
+  String? knownCached,
 ]) {
   final stylePart = style == null ? '' : ' $style';
   final trimmed = value.trim();
@@ -176,14 +182,15 @@ String _cellXml(
   if (trimmed.startsWith('=')) {
     final formula = trimmed.substring(1).trim();
     if (formula.isEmpty) return '<c r="$ref"$stylePart/>';
-    final cached = sheetXml == null
-        ? null
-        : _evaluateFormula(formula, sheetXml, names ?? const {});
+    final cached = knownCached ??
+        (sheetXml == null
+            ? null
+            : _evaluateFormula(formula, sheetXml, names ?? const {}));
     final f = '<f>${_escapeXml(formula)}</f>';
     if (cached != null) {
-      final type = double.tryParse(cached) == null ? ' t="str"' : '';
+      final type = _cachedType(cached);
       return '<c r="$ref"$stylePart$type>$f'
-          '<v>${_escapeXml(cached)}</v></c>';
+          '<v>${_escapeXml(_cachedText(cached))}</v></c>';
     }
     return '<c r="$ref"$stylePart>$f</c>';
   }
@@ -195,383 +202,155 @@ String _cellXml(
       '<t xml:space="preserve">${_escapeXml(value)}</t></is></c>';
 }
 
-/// فرمول‌های سادهٔ اکسل را حساب می‌کند: `=SUM(A1:A5)` و مانند آن.
+/// Applies many cell changes to one sheet in a single pass over the file.
 ///
-/// پشتیبانی: SUM، AVERAGE/AVG، COUNT، COUNTA، MIN، MAX، MEDIAN، PRODUCT،
-/// COUNTIF، SUMIF، IF، IFERROR، ROUND، ABS، POWER، SQRT، INT، MOD،
-/// LEN، UPPER، LOWER، TRIM، CONCAT/CONCATENATE. اگر فرمول پشتیبانی نشود
-/// `null` برمی‌گردد تا فقط `<f>` نوشته شود و خود اکسل بعداً حسابش کند.
+/// `cells` is a list of maps, each with `row` and `column` (0-based) and a
+/// `mode`:
+/// * `value`: write `value` (text, number or `=formula`); an optional
+///   `cached` gives the formula result to store in `<v>`.
+/// * `cached`: only replace the cached `<v>` of an existing formula cell,
+///   keeping its `<f>` tag exactly (safe for shared and array formulas).
+/// * `style`: apply the `style` map like [patchXlsxCell] with `styleOnly`.
+///
+/// Built for `compute`: input and output are plain maps and lists.
+List<int> patchXlsxCells(Map<String, dynamic> args) {
+  final bytes = (args['bytes'] as List).cast<int>();
+  final sheetIndex = (args['sheet'] as int?) ?? 0;
+  final edits = ((args['cells'] as List?) ?? const []).cast<Map>();
+  final sheet = _openSheetFile(bytes, sheetIndex);
+  if (sheet == null || edits.isEmpty) return bytes;
+  var xml = sheet.xml;
+  final names = _namesForSheet(sheet.archive, sheetIndex);
+  String? stylesXml;
+  var stylesChanged = false;
+  final styleCache = <String, int>{};
+  for (final raw in edits) {
+    final edit = raw.cast<String, dynamic>();
+    final row = (edit['row'] as int?) ?? 0;
+    final column = (edit['column'] as int?) ?? 0;
+    final mode = (edit['mode'] as String?) ?? 'value';
+    switch (mode) {
+      case 'cached':
+        final cached = edit['cached'] as String?;
+        if (cached != null) xml = _patchCachedValue(xml, row + 1, column, cached);
+      case 'style':
+        final style =
+            ((edit['style'] as Map?) ?? const {}).cast<String, dynamic>();
+        if (style.isEmpty) continue;
+        if (stylesXml == null) {
+          final entry = sheet.archive.files
+              .where((f) => f.isFile && f.name == 'xl/styles.xml')
+              .toList();
+          if (entry.isEmpty) continue;
+          stylesXml = utf8.decode(entry.first.content, allowMalformed: true);
+        }
+        final base = _cellStyleIndex(xml, row + 1, column);
+        final key = '$base|${jsonEncode(style)}';
+        var index = styleCache[key];
+        if (index == null) {
+          final updated = _applyCellStyle(stylesXml, base, style);
+          stylesXml = updated.stylesXml;
+          stylesChanged = true;
+          index = updated.index;
+          styleCache[key] = index;
+        }
+        xml = _patchCellStyleOnly(xml, row + 1, column, 's="$index"');
+      default:
+        final value = (edit['value'] as String?) ?? '';
+        xml = _patchSheetXml(
+          xml,
+          row + 1,
+          column,
+          value,
+          null,
+          names,
+          edit['cached'] as String?,
+        );
+    }
+  }
+  final replacements = <String, String>{sheet.target: xml};
+  if (stylesChanged && stylesXml != null) {
+    replacements['xl/styles.xml'] = stylesXml;
+  }
+  return _zipReplace(sheet.archive, replacements);
+}
+
+/// Replaces only the cached `<v>` of the formula cell at [rowNumber]/[column].
+String _patchCachedValue(String xml, int rowNumber, int column, String cached) {
+  final ref = '${_columnName(column)}$rowNumber';
+  final match = RegExp(
+    '<c\\b([^>]*\\br="$ref"[^>]*?)(?:/>|>([\\s\\S]*?)</c>)',
+  ).firstMatch(xml);
+  if (match == null) return xml;
+  final inner = match.group(2);
+  if (inner == null || !inner.contains('<f')) return xml;
+  var attrs = _removeAttr(match.group(1) ?? '', 't');
+  final type = _cachedType(cached);
+  if (type.isNotEmpty) {
+    attrs = _setAttr(attrs, 't', RegExp(r't="(\w+)"').firstMatch(type)!.group(1)!);
+  }
+  final v = '<v>${_escapeXml(_cachedText(cached))}</v>';
+  String nextInner;
+  if (RegExp(r'<v>[\s\S]*?</v>|<v/>').hasMatch(inner)) {
+    nextInner = inner.replaceFirst(RegExp(r'<v>[\s\S]*?</v>|<v/>'), v);
+  } else {
+    final fEnd = RegExp(r'<f\b[^>]*/>|<f\b[^>]*>[\s\S]*?</f>').firstMatch(inner);
+    nextInner = fEnd == null
+        ? '$inner$v'
+        : inner.replaceRange(fEnd.end, fEnd.end, v);
+  }
+  return xml.replaceRange(match.start, match.end, '<c$attrs>$nextInner</c>');
+}
+
+/// Evaluates a formula against the cells of one sheet XML with the shared
+/// formula engine. Returns the cached text to store in `<v>`, or `null` when
+/// the formula uses something the engine cannot evaluate here (an unknown
+/// function or another sheet); then only `<f>` is written and Excel
+/// calculates it later.
 String? _evaluateFormula(
   String formula,
   String sheetXml, [
   Map<String, String> names = const {},
 ]) {
-  var expression = formula.trim();
-  if (names.isNotEmpty) {
-    for (final entry in names.entries) {
-      try {
-        expression = expression.replaceAll(
-          RegExp(
-            '(?<![A-Za-z0-9_])${RegExp.escape(entry.key)}(?![A-Za-z0-9_(])',
-            caseSensitive: false,
-          ),
-          entry.value,
-        );
-      } catch (_) {}
-    }
-  }
-  final call = RegExp(
-    r'^([A-Za-z]+)\s*\((.*)\)$',
-    dotAll: true,
-  ).firstMatch(expression);
-  if (call == null) return null;
-  final fn = call.group(1)!.toUpperCase();
-  final args = _splitFormulaArgs(call.group(2)!);
   final cells = _cellTexts(sheetXml);
-
-  switch (fn) {
-    case 'IF':
-      if (args.length != 3) return null;
-      final condition = _evalCondition(args[0], cells);
-      if (condition == null) return null;
-      return _evalScalar(condition ? args[1] : args[2], cells);
-    case 'ROUND':
-      if (args.isEmpty || args.length > 2) return null;
-      final value = _evalNumber(args[0], cells);
-      if (value == null) return null;
-      final digits = args.length == 2
-          ? (_evalNumber(args[1], cells) ?? 0).round()
-          : 0;
-      var factor = 1.0;
-      for (var i = 0; i < digits.abs(); i++) {
-        factor *= 10;
-      }
-      final result = digits >= 0
-          ? (value * factor).round() / factor
-          : (value / factor).round() * factor;
-      return _formatNumber(result.toDouble());
-    case 'ABS':
-      if (args.length != 1) return null;
-      final value = _evalNumber(args[0], cells);
-      if (value == null) return null;
-      return _formatNumber(value.abs());
-    case 'SQRT':
-      if (args.length != 1) return null;
-      final value = _evalNumber(args[0], cells);
-      if (value == null || value < 0) return null;
-      return _formatNumber(math.sqrt(value));
-    case 'INT':
-      if (args.length != 1) return null;
-      final value = _evalNumber(args[0], cells);
-      if (value == null) return null;
-      return _formatNumber(value.floorToDouble());
-    case 'POWER':
-      if (args.length != 2) return null;
-      final base = _evalNumber(args[0], cells);
-      final exponent = _evalNumber(args[1], cells);
-      if (base == null || exponent == null) return null;
-      return _formatNumber(math.pow(base, exponent).toDouble());
-    case 'MOD':
-      if (args.length != 2) return null;
-      final number = _evalNumber(args[0], cells);
-      final divisor = _evalNumber(args[1], cells);
-      if (number == null || divisor == null || divisor == 0) return null;
-      return _formatNumber(number - divisor * (number / divisor).floor());
-    case 'LEN':
-      if (args.length != 1) return null;
-      return '${_evalScalar(args[0], cells).length}';
-    case 'UPPER':
-      if (args.length != 1) return null;
-      return _evalScalar(args[0], cells).toUpperCase();
-    case 'LOWER':
-      if (args.length != 1) return null;
-      return _evalScalar(args[0], cells).toLowerCase();
-    case 'TRIM':
-      if (args.length != 1) return null;
-      return _evalScalar(
-        args[0],
-        cells,
-      ).trim().replaceAll(RegExp(r'\s+'), ' ');
-    case 'CONCAT' || 'CONCATENATE':
-      if (args.isEmpty) return null;
-      final buffer = StringBuffer();
-      for (final arg in args) {
-        final refs = _rangeRefs(arg);
-        if (refs != null) {
-          for (final ref in refs) {
-            buffer.write(cells[ref] ?? '');
-          }
-        } else {
-          buffer.write(_evalScalar(arg, cells));
-        }
-      }
-      return buffer.toString();
-    case 'IFERROR':
-      if (args.length != 2) return null;
-      final value = _evalScalar(args[0], cells);
-      if (value.startsWith('#')) return _evalScalar(args[1], cells);
-      return value;
-    case 'COUNTIF':
-      if (args.length != 2) return null;
-      final range = _rangeRefs(args[0]);
-      final test = _criteriaTest(args[1]);
-      if (range == null || test == null) return null;
-      var count = 0;
-      for (final ref in range) {
-        final raw = cells[ref] ?? '';
-        if (raw.trim().isEmpty) continue;
-        if (test(raw)) count++;
-      }
-      return '$count';
-    case 'SUMIF':
-      if (args.length < 2 || args.length > 3) return null;
-      final range = _rangeRefs(args[0]);
-      final test = _criteriaTest(args[1]);
-      final sumRange = args.length == 3 ? _rangeRefs(args[2]) : range;
-      if (range == null || test == null || sumRange == null) return null;
-      var total = 0.0;
-      for (var i = 0; i < range.length && i < sumRange.length; i++) {
-        final raw = cells[range[i]] ?? '';
-        if (raw.trim().isEmpty || !test(raw)) continue;
-        final n = double.tryParse((cells[sumRange[i]] ?? '').trim());
-        if (n != null) total += n;
-      }
-      return _formatNumber(total);
-  }
-
-  const aggregates = {
-    'SUM',
-    'AVERAGE',
-    'AVG',
-    'COUNT',
-    'MIN',
-    'MAX',
-    'MEDIAN',
-    'PRODUCT',
-    'COUNTA',
-  };
-  if (!aggregates.contains(fn)) return null;
-  final values = <double>[];
-  var nonEmpty = 0;
-  for (final arg in args) {
-    if (arg.trim().isEmpty) continue;
-    final refs = _rangeRefs(arg);
-    if (refs != null) {
-      for (final ref in refs) {
-        final raw = cells[ref];
-        if (raw == null || raw.trim().isEmpty) continue;
-        if (fn == 'COUNTA') {
-          nonEmpty++;
-          continue;
-        }
-        final n = double.tryParse(raw.trim());
-        if (n != null) values.add(n);
-      }
-      continue;
-    }
-    final n = double.tryParse(arg.trim());
-    if (n != null) {
-      nonEmpty++;
-      values.add(n);
-    }
-  }
-  if (fn == 'COUNTA') return '$nonEmpty';
-  if (fn == 'COUNT') return '${values.length}';
-  if (values.isEmpty) return '0';
-  final double result;
-  switch (fn) {
-    case 'SUM':
-      result = values.fold<double>(0, (a, b) => a + b);
-    case 'AVERAGE' || 'AVG':
-      result = values.fold<double>(0, (a, b) => a + b) / values.length;
-    case 'MIN':
-      result = values.reduce((a, b) => a < b ? a : b);
-    case 'MEDIAN':
-      final sorted = [...values]..sort();
-      final middle = sorted.length ~/ 2;
-      result = sorted.length.isOdd
-          ? sorted[middle]
-          : (sorted[middle - 1] + sorted[middle]) / 2;
-    case 'PRODUCT':
-      result = values.fold<double>(1, (a, b) => a * b);
-    default:
-      result = values.reduce((a, b) => a > b ? a : b);
-  }
-  return _formatNumber(result);
-}
-
-/// آرگومان‌های فرمول را از هم جدا می‌کند؛ ویرگول داخل گیومه یا پرانتز را نشکن.
-List<String> _splitFormulaArgs(String input) {
-  final args = <String>[];
-  final buffer = StringBuffer();
-  var depth = 0;
-  var quoted = false;
-  for (var i = 0; i < input.length; i++) {
-    final ch = input[i];
-    if (ch == '"') {
-      quoted = !quoted;
-      buffer.write(ch);
-      continue;
-    }
-    if (!quoted) {
-      if (ch == '(') depth++;
-      if (ch == ')') depth--;
-      if (ch == ',' && depth == 0) {
-        args.add(buffer.toString().trim());
-        buffer.clear();
-        continue;
-      }
-    }
-    buffer.write(ch);
-  }
-  final last = buffer.toString().trim();
-  if (last.isNotEmpty || args.isNotEmpty) args.add(last);
-  return args;
-}
-
-bool? _evalCondition(String expr, Map<String, String> cells) {
-  final match = RegExp(r'^(.*?)(>=|<=|<>|=|>|<)(.*)$').firstMatch(expr.trim());
-  if (match == null) return null;
-  final leftRaw = match.group(1)!.trim();
-  final op = match.group(2)!;
-  final rightRaw = match.group(3)!.trim();
-  final leftNumber = _evalNumber(leftRaw, cells);
-  final rightNumber = _evalNumber(rightRaw, cells);
-  if (leftNumber != null && rightNumber != null) {
-    switch (op) {
-      case '>':
-        return leftNumber > rightNumber;
-      case '>=':
-        return leftNumber >= rightNumber;
-      case '<':
-        return leftNumber < rightNumber;
-      case '<=':
-        return leftNumber <= rightNumber;
-      case '<>':
-        return leftNumber != rightNumber;
-      default:
-        return leftNumber == rightNumber;
-    }
-  }
-  final left = _evalScalar(leftRaw, cells);
-  final right = _evalScalar(rightRaw, cells);
-  final compare = left.compareTo(right);
-  switch (op) {
-    case '>':
-      return compare > 0;
-    case '>=':
-      return compare >= 0;
-    case '<':
-      return compare < 0;
-    case '<=':
-      return compare <= 0;
-    case '<>':
-      return compare != 0;
-    default:
-      return compare == 0;
+  try {
+    final result = evaluateFormula(formula, _XmlSheetContext(cells, names));
+    return formatFormulaValue(result);
+  } catch (_) {
+    return null;
   }
 }
 
-String _evalScalar(String expr, Map<String, String> cells) {
-  final text = expr.trim();
-  if (text.length >= 2 && text.startsWith('"') && text.endsWith('"')) {
-    return text.substring(1, text.length - 1).replaceAll('""', '"');
-  }
-  final ref = _cellRef(text);
-  if (ref != null) {
-    final raw = cells[ref];
-    if (raw == null) return '';
-    final number = double.tryParse(raw.trim());
-    return number == null ? raw : _formatNumber(number);
-  }
-  final number = double.tryParse(text);
-  return number == null ? text : _formatNumber(number);
-}
+class _XmlSheetContext extends FormulaContext {
+  _XmlSheetContext(this.cells, Map<String, String> names)
+      : names = {
+          for (final e in names.entries) e.key.toUpperCase(): e.value,
+        };
 
-double? _evalNumber(String expr, Map<String, String> cells) {
-  final text = expr.trim();
-  final direct = double.tryParse(text);
-  if (direct != null) return direct;
-  final ref = _cellRef(text);
-  if (ref == null) return null;
-  final raw = cells[ref];
-  return raw == null ? null : double.tryParse(raw.trim());
-}
+  final Map<String, String> cells;
+  final Map<String, String> names;
+  int? _usedRows;
 
-String? _cellRef(String expr) {
-  final match = RegExp(r'^\$?([A-Za-z]+)\$?(\d+)$').firstMatch(expr.trim());
-  if (match == null) return null;
-  final column = _columnIndex(match.group(1)!.toUpperCase());
-  if (column < 0) return null;
-  return '${_columnName(column)}${int.parse(match.group(2)!)}';
-}
-
-List<String>? _rangeRefs(String expr) {
-  final text = expr.trim();
-  final single = _cellRef(text);
-  if (single != null) return [single];
-  final range = RegExp(
-    r'^\$?([A-Za-z]+)\$?(\d+):\$?([A-Za-z]+)\$?(\d+)$',
-  ).firstMatch(text);
-  if (range == null) return null;
-  final c1 = _columnIndex(range.group(1)!.toUpperCase());
-  final r1 = int.parse(range.group(2)!);
-  final c2 = _columnIndex(range.group(3)!.toUpperCase());
-  final r2 = int.parse(range.group(4)!);
-  if (c1 < 0 || c2 < 0) return null;
-  final left = c1 <= c2 ? c1 : c2;
-  final right = c1 <= c2 ? c2 : c1;
-  final top = r1 <= r2 ? r1 : r2;
-  final bottom = r1 <= r2 ? r2 : r1;
-  final refs = <String>[];
-  for (var r = top; r <= bottom && refs.length < 100000; r++) {
-    for (var c = left; c <= right; c++) {
-      refs.add('${_columnName(c)}$r');
+  @override
+  Object? cellValue(String? sheet, int row, int column) {
+    if (sheet != null) {
+      throw const UnsupportedFormulaException('other sheet');
     }
+    final raw = cells[cellName(row, column)];
+    if (raw != null && raw.startsWith('\u0000s')) return 'text';
+    return parseCellValue(raw);
   }
-  return refs;
-}
 
-/// شرط COUNTIF/SUMIF را به یک تابع آزمون تبدیل می‌کند (مثل `>5` یا `تهران`).
-bool Function(String raw)? _criteriaTest(String criteria) {
-  var text = criteria.trim();
-  if (text.length >= 2 && text.startsWith('"') && text.endsWith('"')) {
-    text = text.substring(1, text.length - 1).replaceAll('""', '"');
+  @override
+  int usedRowCount(String? sheet) {
+    return _usedRows ??= cells.keys.fold<int>(0, (max, ref) {
+      final row = int.tryParse(ref.replaceAll(RegExp(r'[A-Z]'), '')) ?? 0;
+      return row > max ? row : max;
+    });
   }
-  var op = '=';
-  for (final candidate in ['>=', '<=', '<>', '>', '<', '=']) {
-    if (text.startsWith(candidate)) {
-      op = candidate;
-      text = text.substring(candidate.length).trim();
-      break;
-    }
-  }
-  final expected = double.tryParse(text);
-  if (expected == null) {
-    final right = text.toLowerCase();
-    return (raw) {
-      final left = raw.trim().toLowerCase();
-      return op == '<>' ? left != right : left == right;
-    };
-  }
-  return (raw) {
-    final value = double.tryParse(raw.trim());
-    if (value == null) return false;
-    switch (op) {
-      case '>':
-        return value > expected;
-      case '>=':
-        return value >= expected;
-      case '<':
-        return value < expected;
-      case '<=':
-        return value <= expected;
-      case '<>':
-        return value != expected;
-      default:
-        return value == expected;
-    }
-  };
+
+  @override
+  String? definedName(String name) => names[name.toUpperCase()];
 }
 
 /// متن همهٔ خانه‌های یک شیت را برمی‌گرداند (عدد، متن درون‌خطی و غیره).
@@ -589,12 +368,30 @@ Map<String, String> _cellTexts(String xml) {
     if (type == 'inlineStr') {
       final match = RegExp(r'<t[^>]*>([\s\S]*?)</t>').firstMatch(inner);
       text = match?.group(1) ?? '';
+    } else if (type == 's') {
+      // Shared-string text: the index is not a number value.
+      text = '\u0000s${RegExp(r'<v>([^<]*)</v>').firstMatch(inner)?.group(1)}';
     } else {
       text = RegExp(r'<v>([^<]*)</v>').firstMatch(inner)?.group(1);
     }
     if (text != null) map[ref] = _unescapeXml(text);
   }
   return map;
+}
+
+/// The `t` attribute for a cached formula result: number, error or string.
+String _cachedType(String cached) {
+  if (double.tryParse(cached) != null) return '';
+  if (FormulaError.tryParse(cached) != null) return ' t="e"';
+  if (cached == 'TRUE' || cached == 'FALSE') return ' t="b"';
+  return ' t="str"';
+}
+
+/// The `<v>` text for a cached result (booleans are stored as 1/0).
+String _cachedText(String cached) {
+  if (cached == 'TRUE') return '1';
+  if (cached == 'FALSE') return '0';
+  return cached;
 }
 
 String _formatNumber(double value) {
@@ -2270,8 +2067,13 @@ Map<String, dynamic> recalculateXlsxSheet(Map<String, dynamic> args) {
       final cached = _evaluateFormula(formula, xml, names);
       if (cached == null) return cell.group(0)!;
       var newAttrs = _removeAttr(attrs, 't');
-      if (double.tryParse(cached) == null) {
-        newAttrs = _setAttr(newAttrs, 't', 'str');
+      final type = _cachedType(cached);
+      if (type.isNotEmpty) {
+        newAttrs = _setAttr(
+          newAttrs,
+          't',
+          RegExp(r't="(\w+)"').firstMatch(type)!.group(1)!,
+        );
       }
       final before = inner.substring(0, fMatch.start);
       final after = inner
@@ -2279,7 +2081,7 @@ Map<String, dynamic> recalculateXlsxSheet(Map<String, dynamic> args) {
           .replaceFirst(RegExp(r'<v>[\s\S]*?</v>'), '');
       count++;
       return '<c$newAttrs>$before${fMatch.group(0)}'
-          '<v>${_escapeXml(cached)}</v>$after</c>';
+          '<v>${_escapeXml(_cachedText(cached))}</v>$after</c>';
     },
   );
   if (count == 0) return {'ok': true, 'count': 0, 'bytes': bytes};
