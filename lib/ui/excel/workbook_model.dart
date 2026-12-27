@@ -1,11 +1,15 @@
+import 'dart:typed_data';
+
 import '../../services/formula_engine.dart';
 import 'selection.dart';
+import 'sheet_features.dart';
+import 'styles_book.dart';
 
-/// One change that must be written to the XLSX file.
-///
-/// [mode] is `value` (write [value], with [cached] as the formula result when
-/// it is a formula) or `cached` (only refresh the stored result of an
-/// existing formula cell). Maps 1:1 to `patchXlsxCells` entries.
+export 'sheet_features.dart';
+export 'styles_book.dart' show StylesBook, CellBorderSide;
+
+/// One cell change made through [WorkbookModel.setCells]. The workbook is
+/// saved whole, so this only tells listeners what moved.
 class CellChange {
   const CellChange({
     required this.sheet,
@@ -19,97 +23,167 @@ class CellChange {
   final int sheet;
   final int row;
   final int column;
+
+  /// `value` (typed input) or `cached` (a recalculated formula result).
   final String mode;
   final String? value;
   final String? cached;
-
-  Map<String, dynamic> toPatch() => <String, dynamic>{
-        'row': row,
-        'column': column,
-        'mode': mode,
-        if (value != null) 'value': value,
-        if (cached != null) 'cached': cached,
-      };
 }
 
-/// In-memory copy of one worksheet: what the grid draws and edits.
+/// In-memory copy of one worksheet: what the grid draws and edits, and
+/// everything needed to write the sheet back to the file.
 class SheetModel {
-  SheetModel.fromParsed(Map<String, dynamic> parsed, int index)
-      : name = (parsed['name'] as String?) ?? 'Sheet${index + 1}',
-        rows = [
-          for (final row in ((parsed['rows'] as List?) ?? const []))
-            List<String>.from(row as List),
-        ],
-        total = (parsed['total'] as int?) ?? 0,
-        formulas = Map<String, String>.from(
-          ((parsed['formulas'] as Map?) ?? const {}).cast<String, String>(),
-        ),
-        styles = ((parsed['styles'] as Map?) ?? const {})
-            .map((k, v) => MapEntry(k as String, (v as Map).cast<String, dynamic>())),
-        links = Map<String, String>.from(
-          ((parsed['links'] as Map?) ?? const {}).cast<String, String>(),
-        ),
-        colWidths = Map<int, double>.from(
-          ((parsed['colWidths'] as Map?) ?? const {}).cast<int, double>(),
-        ),
-        rowHeights = Map<int, double>.from(
-          ((parsed['rowHeights'] as Map?) ?? const {}).cast<int, double>(),
-        ),
-        defaultColWidth = (parsed['defaultColWidth'] as num?)?.toDouble(),
-        defaultRowHeight = (parsed['defaultRowHeight'] as num?)?.toDouble(),
-        shared = Map<String, int>.from(
-          ((parsed['shared'] as Map?) ?? const {}).cast<String, int>(),
-        ),
-        merges = ((parsed['merges'] as List?) ?? const [])
-            .map((text) => CellRange.tryParse(text as String))
-            .whereType<CellRange>()
-            .toList() {
-    _indexMerges();
-  }
+  SheetModel.empty(this.name);
 
-  SheetModel.empty(this.name)
-      : rows = [],
-        total = 0,
-        formulas = {},
-        styles = {},
-        links = {},
-        colWidths = {},
-        rowHeights = {},
-        defaultColWidth = null,
-        defaultRowHeight = null,
-        shared = {},
-        merges = [];
+  String name;
 
-  final String name;
-  final List<List<String>> rows;
-  final int total;
+  /// Cell values by row and column: typed text, numbers as text, formula
+  /// results.
+  List<List<String>> rows = [];
 
   /// `A1` → `=SUM(B1:B3)`.
-  final Map<String, String> formulas;
+  Map<String, String> formulas = {};
 
-  /// `A1` → style map from the reader (bold, fill, numberFormat, ...).
-  final Map<String, Map<String, dynamic>> styles;
+  /// `A1` → index into the workbook's cell formats.
+  Map<String, int> styleIds = {};
 
-  /// `A1` → hyperlink address.
-  final Map<String, String> links;
+  /// `A1` → render map for the grid (bold, fill, borders, formatCode, ...),
+  /// derived from [styleIds].
+  Map<String, Map<String, dynamic>> styles = {};
 
-  /// Excel character units by column; 0 means hidden.
-  final Map<int, double> colWidths;
+  /// `A1` → hyperlink address (`#Sheet2!A1` for a place in the workbook).
+  Map<String, String> links = {};
 
-  /// Points by row; 0 means hidden.
-  final Map<int, double> rowHeights;
-  final double? defaultColWidth;
-  final double? defaultRowHeight;
+  /// `A1` → shared-string index of a cell not edited since it was read
+  /// (keeps rich text).
+  Map<String, int> sst = {};
 
-  /// Cells of shared formulas (`A1` → group id); their `<f>` tags are kept.
-  final Map<String, int> shared;
-  final List<CellRange> merges;
+  /// Cells that hold text even though it looks like a number.
+  Set<String> textCells = {};
+
+  /// `A1` → extra attributes of a special formula (`t="array" ref=...`).
+  Map<String, String> fAttrs = {};
+
+  /// `A1` → note.
+  Map<String, NoteModel> notes = {};
+
+  /// Excel character units by column.
+  Map<int, double> colWidths = {};
+  Set<int> hiddenCols = {};
+
+  /// Column style index by column.
+  Map<int, int> colStyles = {};
+
+  /// `<col>` entries spanning very many columns, kept as attributes.
+  List<String> wideCols = [];
+
+  /// Points by row.
+  Map<int, double> rowHeights = {};
+  Set<int> hiddenRows = {};
+
+  /// Other attributes of `<row>` (style, outline level, ...).
+  Map<int, String> rowAttrs = {};
+
+  double? defaultColWidth;
+  double? defaultRowHeight;
+  List<CellRange> merges = [];
+
+  int freezeRows = 0;
+  int freezeColumns = 0;
+  bool rtl = false;
+  bool showGridLines = true;
+  bool showHeadings = true;
+  int zoomScale = 100;
+  String? tabColor;
+
+  /// visible, hidden or veryHidden.
+  String state = 'visible';
+
+  AutoFilterModel? autoFilter;
+  List<CfRule> cfRules = [];
+  List<DvRule> validations = [];
+  List<SheetObject> objects = [];
+  SheetProtectionModel protection = SheetProtectionModel();
+
+  /// Worksheet elements the app does not model, by tag, written back as read.
+  Map<String, String> raw = {};
+
+  /// Attributes of the `<worksheet>` root (namespaces).
+  String rootAttrs = '';
+
+  /// Part path (`xl/worksheets/sheet1.xml`), workbook relationship id and
+  /// sheet id; empty for a sheet added in the app.
+  String path = '';
+  String relId = '';
+  int sheetId = 0;
+
+  /// Relationships of the sheet part as read (tables, printer settings, ...).
+  String relsXml = '';
+  String drawingPath = '';
+  String commentsPath = '';
+  String vmlPath = '';
+
+  /// Rows the file declares (for the status line).
+  int total = 0;
+
+  int? _usedColumns;
+
+  SheetModel clone() {
+    final s = SheetModel.empty(name)
+      ..rows = [for (final r in rows) List<String>.of(r)]
+      ..formulas = Map.of(formulas)
+      ..styleIds = Map.of(styleIds)
+      ..styles = Map.of(styles)
+      ..links = Map.of(links)
+      ..sst = Map.of(sst)
+      ..textCells = Set.of(textCells)
+      ..fAttrs = Map.of(fAttrs)
+      ..notes = {for (final e in notes.entries) e.key: e.value.clone()}
+      ..colWidths = Map.of(colWidths)
+      ..hiddenCols = Set.of(hiddenCols)
+      ..colStyles = Map.of(colStyles)
+      ..wideCols = List.of(wideCols)
+      ..rowHeights = Map.of(rowHeights)
+      ..hiddenRows = Set.of(hiddenRows)
+      ..rowAttrs = Map.of(rowAttrs)
+      ..defaultColWidth = defaultColWidth
+      ..defaultRowHeight = defaultRowHeight
+      ..merges = List.of(merges)
+      ..freezeRows = freezeRows
+      ..freezeColumns = freezeColumns
+      ..rtl = rtl
+      ..showGridLines = showGridLines
+      ..showHeadings = showHeadings
+      ..zoomScale = zoomScale
+      ..tabColor = tabColor
+      ..state = state
+      ..autoFilter = autoFilter?.clone()
+      ..cfRules = [for (final r in cfRules) r.clone()]
+      ..validations = [for (final r in validations) r.clone()]
+      ..objects = [for (final o in objects) o.clone()]
+      ..protection = protection.clone()
+      ..raw = Map.of(raw)
+      ..rootAttrs = rootAttrs
+      ..path = path
+      ..relId = relId
+      ..sheetId = sheetId
+      ..relsXml = relsXml
+      ..drawingPath = drawingPath
+      ..commentsPath = commentsPath
+      ..vmlPath = vmlPath
+      ..total = total;
+    s._reindexMerges();
+    return s;
+  }
 
   final Map<int, int> _mergeIndex = {};
 
   static int _key(int row, int column) => row * 20000 + column;
 
-  void _indexMerges() {
+  /// Rebuilds the merge lookup after [merges] changed.
+  void reindexMerges() => _reindexMerges();
+
+  void _reindexMerges() {
     _mergeIndex.clear();
     for (var i = 0; i < merges.length; i++) {
       final m = merges[i];
@@ -126,15 +200,20 @@ class SheetModel {
   CellRange? mergeAt(int row, int column) {
     if (merges.isEmpty) return null;
     final i = _mergeIndex[_key(row, column)];
-    return i == null ? null : merges[i];
+    return i == null || i >= merges.length ? null : merges[i];
   }
 
   int get usedRows => rows.length;
 
-  int? _usedColumns;
+  int get usedColumns => _usedColumns ??= rows.fold<int>(0, (max, row) => row.length > max ? row.length : max);
 
-  int get usedColumns => _usedColumns ??=
-      rows.fold<int>(0, (max, row) => row.length > max ? row.length : max);
+  /// Forget cached sizes after structural edits.
+  void touch() {
+    _usedColumns = null;
+    while (rows.isNotEmpty && rows.last.every((v) => v.isEmpty)) {
+      rows.removeLast();
+    }
+  }
 
   String value(int row, int column) {
     if (row < 0 || row >= rows.length) return '';
@@ -144,6 +223,7 @@ class SheetModel {
   }
 
   void setValue(int row, int column, String value) {
+    if (value.isEmpty && (row >= rows.length || column >= rows[row].length)) return;
     while (rows.length <= row) {
       rows.add(<String>[]);
     }
@@ -158,29 +238,76 @@ class SheetModel {
 
   String? formula(int row, int column) => formulas[cellName(row, column)];
 
-  Map<String, dynamic>? style(int row, int column) =>
-      styles[cellName(row, column)];
+  Map<String, dynamic>? style(int row, int column) => styles[cellName(row, column)];
 
   String? link(int row, int column) => links[cellName(row, column)];
 
+  NoteModel? note(int row, int column) => notes[cellName(row, column)];
+
   /// What the cell holds for editing: the formula, else the value.
-  String input(int row, int column) =>
-      formula(row, column) ?? value(row, column);
+  String input(int row, int column) {
+    final f = formula(row, column);
+    if (f != null) return f;
+    final v = value(row, column);
+    return v;
+  }
+
+  bool isRowHidden(int row) => hiddenRows.contains(row);
+
+  bool isColumnHidden(int column) => hiddenCols.contains(column);
+
+  /// The data validation rule of a cell, or null.
+  DvRule? validationAt(int row, int column) {
+    for (final rule in validations) {
+      if (rule.covers(row, column)) return rule;
+    }
+    return null;
+  }
 }
 
 /// The whole workbook kept in memory, with live formula recalculation.
 class WorkbookModel {
-  WorkbookModel(this.sheets);
-
-  factory WorkbookModel.fromParsed(List<Map<String, dynamic>> parsed) =>
-      WorkbookModel([
-        for (var i = 0; i < parsed.length; i++) SheetModel.fromParsed(parsed[i], i),
-      ]);
+  WorkbookModel(this.sheets, {StylesBook? styles}) : styles = styles ?? StylesBook.parse(null);
 
   final List<SheetModel> sheets;
+  StylesBook styles;
+  List<DefinedNameModel> definedNames = [];
 
-  /// Clock for TODAY()/NOW(); replaceable in tests.
-  DateTime Function() clock = DateTime.now;
+  /// Workbook structure protection.
+  bool lockStructure = false;
+  String workbookPasswordHash = '';
+
+  /// Calculation Options: Manual stops live recalculation.
+  bool manualCalc = false;
+
+  /// Original package parts (path → bytes) kept for writing back.
+  Map<String, Uint8List> parts = {};
+
+  /// Original workbook.xml text.
+  String workbookXml = '';
+  int activeTab = 0;
+
+  /// Clock for TODAY()/NOW(); replaceable in tests. Kept null by default so
+  /// the workbook can be sent between isolates.
+  DateTime Function()? clockOverride;
+
+  DateTime Function() get clock => clockOverride ?? DateTime.now;
+
+  set clock(DateTime Function() value) => clockOverride = value;
+
+  /// Deep copy for undo.
+  WorkbookModel clone() {
+    final book = WorkbookModel([for (final s in sheets) s.clone()], styles: styles.clone())
+      ..definedNames = [for (final d in definedNames) d.clone()]
+      ..lockStructure = lockStructure
+      ..workbookPasswordHash = workbookPasswordHash
+      ..manualCalc = manualCalc
+      ..parts = parts
+      ..workbookXml = workbookXml
+      ..activeTab = activeTab
+      ..clockOverride = clockOverride;
+    return book;
+  }
 
   int sheetIndex(String name) {
     final lower = name.toLowerCase();
@@ -190,9 +317,121 @@ class WorkbookModel {
     return -1;
   }
 
+  /// Sets a cell's format index and refreshes its render map.
+  void setStyleId(SheetModel sheet, int row, int column, int? xf) {
+    final key = cellName(row, column);
+    if (xf == null || xf == 0) {
+      sheet.styleIds.remove(key);
+      sheet.styles.remove(key);
+      if (xf == 0 && styles.render(0).isNotEmpty) {
+        sheet.styleIds[key] = 0;
+        sheet.styles[key] = styles.render(0);
+      }
+      return;
+    }
+    sheet.styleIds[key] = xf;
+    final map = styles.render(xf);
+    if (map.isEmpty) {
+      sheet.styles.remove(key);
+    } else {
+      sheet.styles[key] = map;
+    }
+  }
+
+  /// Applies a format change ([StylesBook.derive] keys) to cells.
+  void applyStyle(int sheet, Iterable<(int, int)> cells, Map<String, dynamic> patch) {
+    final model = sheets[sheet];
+    for (final (r, c) in cells) {
+      final base = model.styleIds[cellName(r, c)];
+      setStyleId(model, r, c, styles.derive(base, patch));
+    }
+  }
+
+  /// Whether a cell may be edited under its sheet's protection.
+  bool isCellLocked(int sheet, int row, int column) {
+    final model = sheets[sheet];
+    if (!model.protection.on) return false;
+    return styles.isLocked(model.styleIds[cellName(row, column)]);
+  }
+
+  /// Turns typed text into a stored value like Excel does: `12%` → 0.12 with
+  /// a percent format, `1,234` → 1234, `2026-12-27` → a date serial,
+  /// `'00123` → the text `00123`. Returns the value, an optional format
+  /// code to apply and whether the cell is text.
+  static (String, String?, bool) interpretInput(String text, {String? currentFormat}) {
+    if (text.startsWith("'")) return (text.substring(1), null, true);
+    if (currentFormat == '@') return (text, null, true);
+    final t = _latin(text.trim());
+    if (t.isEmpty) return ('', null, false);
+    if (RegExp(r'^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$').hasMatch(t)) {
+      final n = double.parse(t);
+      // Leading zeros (an ID like 00123) stay a number like Excel.
+      return (formatNumber(n), null, false);
+    }
+    if (RegExp(r'^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$').hasMatch(t)) {
+      final n = double.parse(t.replaceAll(',', ''));
+      return (formatNumber(n), t.contains('.') ? '#,##0.00' : '#,##0', false);
+    }
+    final pct = RegExp(r'^([+-]?\d+(\.\d+)?)\s*%$').firstMatch(t);
+    if (pct != null) {
+      final n = double.parse(pct.group(1)!) / 100;
+      return (formatNumber(n), pct.group(2) == null ? '0%' : '0.00%', false);
+    }
+    final money = RegExp(r'^([+-]?)\$\s?(\d{1,3}(,\d{3})*|\d+)(\.\d+)?$').firstMatch(t);
+    if (money != null) {
+      final n = double.parse('${money.group(1)}${money.group(2)!.replaceAll(',', '')}${money.group(4) ?? ''}');
+      return (formatNumber(n), r'"$"#,##0.00', false);
+    }
+    final iso = RegExp(r'^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$').firstMatch(t);
+    if (iso != null) {
+      final y = int.parse(iso.group(1)!), m = int.parse(iso.group(2)!), d = int.parse(iso.group(3)!);
+      if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+        return (formatNumber(dateToSerial(DateTime.utc(y, m, d))), 'yyyy-mm-dd', false);
+      }
+    }
+    final us = RegExp(r'^(\d{1,2})/(\d{1,2})/(\d{4})$').firstMatch(t);
+    if (us != null) {
+      final m = int.parse(us.group(1)!), d = int.parse(us.group(2)!), y = int.parse(us.group(3)!);
+      if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+        return (formatNumber(dateToSerial(DateTime.utc(y, m, d))), 'm/d/yyyy', false);
+      }
+    }
+    final time = RegExp(r'^(\d{1,2}):(\d{2})(?::(\d{2}))?$').firstMatch(t);
+    if (time != null) {
+      final h = int.parse(time.group(1)!), mi = int.parse(time.group(2)!), s = int.tryParse(time.group(3) ?? '') ?? 0;
+      if (h < 24 && mi < 60 && s < 60) {
+        return (formatNumber((h * 3600 + mi * 60 + s) / 86400), time.group(3) == null ? 'h:mm' : 'h:mm:ss', false);
+      }
+    }
+    final upper = t.toUpperCase();
+    if (upper == 'TRUE' || upper == 'FALSE') return (upper, null, false);
+    return (text, null, numberLike(text));
+  }
+
+  static String _latin(String input) {
+    final b = StringBuffer();
+    for (final rune in input.runes) {
+      if (rune >= 0x06F0 && rune <= 0x06F9) {
+        b.writeCharCode(rune - 0x06F0 + 0x30);
+      } else if (rune >= 0x0660 && rune <= 0x0669) {
+        b.writeCharCode(rune - 0x0660 + 0x30);
+      } else if (rune == 0x066B) {
+        b.write('.');
+      } else if (rune == 0x066C) {
+        b.write(',');
+      } else {
+        b.writeCharCode(rune);
+      }
+    }
+    return b.toString();
+  }
+
+  /// True when text would be read as a number.
+  static bool numberLike(String text) => parseNumber(text) != null;
+
   /// Sets cells from typed input (text, number or `=formula`), recalculates
-  /// every formula that depends on them and returns the file changes.
-  List<CellChange> setCells(int sheet, Map<(int, int), String> inputs) {
+  /// every formula that depends on them and returns what changed.
+  List<CellChange> setCells(int sheet, Map<(int, int), String> inputs, {bool interpret = true}) {
     if (sheet < 0 || sheet >= sheets.length || inputs.isEmpty) return const [];
     final model = sheets[sheet];
     final changes = <CellChange>[];
@@ -201,46 +440,45 @@ class WorkbookModel {
     for (final entry in inputs.entries) {
       final (row, column) = entry.key;
       final key = cellName(row, column);
-      // Editing a shared-formula cell: write the other cells of its group
-      // as plain formulas first, so the file never loses its master.
-      final group = model.shared[key];
-      if (group != null) {
-        for (final other in model.shared.entries.toList()) {
-          if (other.value != group || other.key == key) continue;
-          final pos = parseCellName(other.key);
-          final f = model.formulas[other.key];
-          if (pos == null || f == null) continue;
-          if (inputs.containsKey(pos)) continue;
-          changes.add(CellChange(
-            sheet: sheet,
-            row: pos.$1,
-            column: pos.$2,
-            mode: 'value',
-            value: f,
-            cached: model.value(pos.$1, pos.$2),
-          ));
-        }
-        model.shared.removeWhere((_, v) => v == group);
-      }
+      model.sst.remove(key);
+      model.fAttrs.remove(key);
       final text = entry.value;
       final trimmed = text.trim();
       if (trimmed.startsWith('=') && trimmed.length > 1) {
-        model.formulas[key] = _normalizeFormula(trimmed);
+        model.formulas[key] = normalizeFormula(trimmed);
+        model.textCells.remove(key);
         newFormulas.add((row, column));
       } else {
         model.formulas.remove(key);
-        model.setValue(row, column, text);
-        changes.add(CellChange(
-          sheet: sheet,
-          row: row,
-          column: column,
-          mode: 'value',
-          value: text,
-        ));
+        var value = text;
+        var isText = false;
+        if (interpret) {
+          final code = model.styleIds[key] == null ? null : styles.formatCodeOf(model.styleIds[key]!);
+          final (v, format, asText) = interpretInput(text, currentFormat: code);
+          value = v;
+          isText = asText;
+          if (format != null && (code == null || code == 'General')) {
+            setStyleId(model, row, column, styles.derive(model.styleIds[key], {'formatCode': format}));
+          }
+        } else {
+          isText = numberLike(text) && !RegExp(r'^-?\d+(\.\d+)?$').hasMatch(text);
+        }
+        if (isText) {
+          model.textCells.add(key);
+        } else {
+          model.textCells.remove(key);
+        }
+        model.setValue(row, column, value);
+        changes.add(CellChange(sheet: sheet, row: row, column: column, mode: 'value', value: value));
       }
       changed.add((sheet, row, column));
     }
-    // New formulas are evaluated (with their precedents) during recalc.
+    if (manualCalc) {
+      for (final (r, c) in newFormulas) {
+        changes.add(CellChange(sheet: sheet, row: r, column: c, mode: 'value', value: model.formulas[cellName(r, c)]));
+      }
+      return changes;
+    }
     final recalculated = _recalculate(
       changed,
       extraDirty: [for (final (r, c) in newFormulas) (sheet, r, c)],
@@ -253,17 +491,10 @@ class WorkbookModel {
       if (result != null && result.$2) {
         cached = result.$1;
       } else {
-        // Unsupported here: show #NAME? but let Excel compute the file value.
+        // Not supported here: show #NAME? until Excel computes it.
         model.setValue(r, c, '#NAME?');
       }
-      changes.add(CellChange(
-        sheet: sheet,
-        row: r,
-        column: c,
-        mode: 'value',
-        value: formula,
-        cached: cached,
-      ));
+      changes.add(CellChange(sheet: sheet, row: r, column: c, mode: 'value', value: formula, cached: cached));
     }
     recalculated.forEach((cell, result) {
       final (s, r, c) = cell;
@@ -274,11 +505,11 @@ class WorkbookModel {
     return changes;
   }
 
-  /// Recalculates every supported formula of every sheet. Returns the file
-  /// changes for results that moved.
-  List<CellChange> recalculateAll() {
+  /// Recalculates every supported formula of every sheet.
+  List<CellChange> recalculateAll({int? onlySheet}) {
     final all = <(int, int, int)>[];
     for (var s = 0; s < sheets.length; s++) {
+      if (onlySheet != null && s != onlySheet) continue;
       for (final key in sheets[s].formulas.keys) {
         final pos = parseCellName(key);
         if (pos != null) all.add((s, pos.$1, pos.$2));
@@ -292,20 +523,49 @@ class WorkbookModel {
     ];
   }
 
-  static String _normalizeFormula(String text) {
-    // Excel stores function names in upper case; keep strings untouched.
+  /// Upper-cases function names and closes open parentheses, like Excel.
+  static String normalizeFormula(String text) {
+    // Upper-case function names and references; keep strings, sheet names
+    // ('My Sheet'!, Data!) and their case.
     final buffer = StringBuffer();
-    var quoted = false;
-    for (var i = 0; i < text.length; i++) {
+    var i = 0;
+    while (i < text.length) {
       final ch = text[i];
-      if (ch == '"') quoted = !quoted;
-      buffer.write(quoted ? ch : ch.toUpperCase());
+      if (ch == '"' || ch == "'") {
+        final end = text.indexOf(ch, i + 1);
+        final stop = end < 0 ? text.length : end + 1;
+        buffer.write(text.substring(i, stop));
+        i = stop;
+        continue;
+      }
+      final m = RegExp(r'[A-Za-z_\u0080-\uFFFF][\w.\u0080-\uFFFF]*').matchAsPrefix(text, i);
+      if (m != null) {
+        final word = m.group(0)!;
+        final sheetName = m.end < text.length && text[m.end] == '!';
+        buffer.write(sheetName ? word : word.toUpperCase());
+        i = m.end;
+        continue;
+      }
+      buffer.write(ch);
+      i++;
     }
     var out = buffer.toString();
-    // Close parentheses the user left open, like Excel.
+    final quoted = '"'.allMatches(out).length.isOdd;
     final open = '('.allMatches(out).length - ')'.allMatches(out).length;
     if (open > 0 && !quoted) out = out + ')' * open;
     return out;
+  }
+
+  /// The value text a defined name stands for, seen from [sheet].
+  String? definedNameValue(String name, int sheet) {
+    final upper = name.toUpperCase();
+    DefinedNameModel? global;
+    for (final d in definedNames) {
+      if (d.name.toUpperCase() != upper) continue;
+      if (d.localSheet == sheet) return d.value;
+      if (d.localSheet == null) global = d;
+    }
+    return global?.value;
   }
 
   /// Recomputes formulas that depend on [changed] cells (transitively) plus
@@ -314,7 +574,6 @@ class WorkbookModel {
     List<(int, int, int)> changed, {
     List<(int, int, int)> extraDirty = const [],
   }) {
-    // Every formula cell with its dependencies.
     final formulaCells = <(int, int, int), FormulaDependencies>{};
     for (var s = 0; s < sheets.length; s++) {
       sheets[s].formulas.forEach((key, formula) {
@@ -349,6 +608,17 @@ class WorkbookModel {
     }
     return run.results;
   }
+
+  /// Evaluates a formula as if it were in a cell of [sheet] (conditional
+  /// formatting, validation).
+  Object? evaluateIn(int sheet, String formula) {
+    final run = _RecalcRun(this, const {});
+    try {
+      return evaluateFormula(formula, _SheetContext(run, sheet));
+    } catch (_) {
+      return FormulaError.value;
+    }
+  }
 }
 
 /// One recalculation pass: computes dirty formulas on demand so precedents
@@ -367,10 +637,10 @@ class _RecalcRun {
     final sheet = book.sheets[s];
     final formula = sheet.formulas[cellName(r, c)];
     if (formula == null) return;
-    if (_active.contains(cell)) return; // circular reference
+    if (_active.contains(cell)) return;
     _active.add(cell);
     try {
-      final value = evaluateFormula(formula, _SheetContext(this, s));
+      final value = evaluateFormula(formula, _SheetContext(this, s, r, c));
       final text = formatFormulaValue(value);
       final old = sheet.value(r, c);
       sheet.setValue(r, c, text);
@@ -386,10 +656,12 @@ class _RecalcRun {
 }
 
 class _SheetContext extends FormulaContext {
-  _SheetContext(this.run, this.sheet);
+  _SheetContext(this.run, this.sheet, [this.row = 0, this.column = 0]);
 
   final _RecalcRun run;
   final int sheet;
+  final int row;
+  final int column;
 
   @override
   Object? cellValue(String? sheetName, int row, int column) {
@@ -397,10 +669,14 @@ class _SheetContext extends FormulaContext {
     if (s < 0) return FormulaError.ref;
     final cell = (s, row, column);
     if (run.dirty.contains(cell) && !run.results.containsKey(cell)) {
-      if (run._active.contains(cell)) return 0.0; // circular: Excel shows 0
+      if (run._active.contains(cell)) return 0.0;
       run.compute(cell);
     }
-    return parseCellValue(run.book.sheets[s].value(row, column));
+    final model = run.book.sheets[s];
+    final key = cellName(row, column);
+    final raw = model.value(row, column);
+    if (model.textCells.contains(key)) return raw;
+    return parseCellValue(raw);
   }
 
   @override
@@ -411,7 +687,48 @@ class _SheetContext extends FormulaContext {
   }
 
   @override
-  String? definedName(String name) => null;
+  int usedColumnCount(String? sheetName) {
+    final s = sheetName == null ? sheet : run.book.sheetIndex(sheetName);
+    if (s < 0) return 0;
+    return run.book.sheets[s].usedColumns;
+  }
+
+  @override
+  String? definedName(String name) => run.book.definedNameValue(name, sheet);
+
+  @override
+  bool isRowHidden(String? sheetName, int row) {
+    final s = sheetName == null ? sheet : run.book.sheetIndex(sheetName);
+    if (s < 0) return false;
+    return run.book.sheets[s].hiddenRows.contains(row);
+  }
+
+  @override
+  bool isRowFiltered(String? sheetName, int row) {
+    final s = sheetName == null ? sheet : run.book.sheetIndex(sheetName);
+    if (s < 0) return false;
+    final model = run.book.sheets[s];
+    final f = model.autoFilter;
+    return model.hiddenRows.contains(row) && f != null && row > f.range.top && row <= f.range.bottom;
+  }
+
+  @override
+  bool isAnyFormula(String? sheetName, int row, int column) {
+    final s = sheetName == null ? sheet : run.book.sheetIndex(sheetName);
+    if (s < 0) return false;
+    return run.book.sheets[s].formulas.containsKey(cellName(row, column));
+  }
+
+  @override
+  bool isFormulaCell(String? sheetName, int row, int column) {
+    final s = sheetName == null ? sheet : run.book.sheetIndex(sheetName);
+    if (s < 0) return false;
+    final f = run.book.sheets[s].formulas[cellName(row, column)];
+    return f != null && f.toUpperCase().contains('SUBTOTAL(');
+  }
+
+  @override
+  (int, int) get currentCell => (row, column);
 
   @override
   DateTime get now => run.book.clock();
