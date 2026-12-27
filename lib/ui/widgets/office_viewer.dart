@@ -19,8 +19,11 @@ import 'file_actions.dart';
 import 'office_ribbon.dart';
 
 const Color _excelGreen = Color(0xFF217346);
-const Color _gridLine = Color(0xFFD8DEE3);
-const Color _headerBg = Color(0xFFE6F2EC);
+const Color _gridLine = Color(0xFFE1E1E1);
+const Color _headerBg = Color(0xFFF3F3F3);
+const Color _headerSelectedBg = Color(0xFFD2E9DC);
+const Color _headerLine = Color(0xFFD4D4D4);
+const Color _headerText = Color(0xFF444444);
 const double _cellWidth = 104;
 const double _cellHeight = 32;
 const double _indexWidth = 36;
@@ -141,6 +144,9 @@ class _XlsxViewerState extends State<XlsxViewer> {
 
   /// بزرگ‌نمایی جدول؛ خانه‌ها و سرستون‌ها با هم بزرگ می‌شوند.
   double _zoom = 1.0;
+
+  /// Sheet direction from the file (sheetView rightToLeft); Excel's default is LTR.
+  bool _sheetRtl = false;
   final Map<int, Offset> _pointers = <int, Offset>{};
   double _pinchStartDistance = 0;
   double _pinchStartZoom = 1.0;
@@ -249,8 +255,58 @@ class _XlsxViewerState extends State<XlsxViewer> {
       focus?.dispose();
     });
     if (value.trim() != original.trim()) {
+      _setLocalCell(_selectedSheet, row, column, value);
       widget.onEditCell?.call(_selectedSheet, row, column, value);
     }
+  }
+
+  /// Shows the typed value at once, before the file is saved and re-read.
+  void _setLocalCell(int sheet, int row, int column, String value) {
+    final sheets = _sheets;
+    if (sheets == null || sheet < 0 || sheet >= sheets.length) return;
+    final rows = (sheets[sheet]['rows'] as List).cast<List<String>>();
+    while (rows.length <= row) {
+      rows.add(<String>[]);
+    }
+    final cells = rows[row];
+    while (cells.length <= column) {
+      cells.add('');
+    }
+    cells[column] = value.trim().startsWith('=') ? '' : value;
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void didUpdateWidget(covariant XlsxViewer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final a = oldWidget.record;
+    final b = widget.record;
+    if (a.storedPath != b.storedPath || a.size != b.size) {
+      // The file changed on disk: re-read it but keep sheet, selection,
+      // zoom, scroll position and any cell being edited.
+      _load();
+    }
+  }
+
+  /// Enter in a cell: commit it and continue typing in the cell below, like Excel.
+  void _commitAndMoveDown() {
+    final row = _editingRow;
+    final column = _editingColumn;
+    _commitEdit();
+    if (row == null || column == null) return;
+    final next = row + 1;
+    setState(() {
+      _selectedRow = next;
+      _selectedColumn = column;
+    });
+    widget.onSelect?.call(_selectedSheet, next, column);
+    final rows = (_sheets?[_selectedSheet.clamp(0, _sheets!.length - 1)]['rows']
+            as List?)
+        ?.cast<List<String>>();
+    final value = rows != null && next < rows.length && column < rows[next].length
+        ? rows[next][column]
+        : '';
+    _beginEdit(next, column, value);
   }
 
   void _onExternalZoom() {
@@ -267,13 +323,13 @@ class _XlsxViewerState extends State<XlsxViewer> {
       if (!opened && mounted) {
         ScaffoldMessenger.of(
           context,
-        ).showSnackBar(const SnackBar(content: Text('پیوند باز نشد')));
+        ).showSnackBar(const SnackBar(content: Text('Couldn\'t open link')));
       }
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(const SnackBar(content: Text('پیوند باز نشد')));
+      ).showSnackBar(const SnackBar(content: Text('Couldn\'t open link')));
     }
   }
 
@@ -349,7 +405,7 @@ class _XlsxViewerState extends State<XlsxViewer> {
       if (mounted) {
         ScaffoldMessenger.of(
           context,
-        ).showSnackBar(const SnackBar(content: Text('متنی پیدا نشد')));
+        ).showSnackBar(const SnackBar(content: Text('No matches found')));
       }
       widget.findNotifier?.value = null;
       return;
@@ -491,6 +547,7 @@ class _XlsxViewerState extends State<XlsxViewer> {
       setState(() {
         _freezeRows = _viewFreezeRows(view);
         _freezeColumns = _viewFreezeColumns(view);
+        _sheetRtl = view['rtl'] == true;
       });
     } catch (_) {}
   }
@@ -521,11 +578,12 @@ class _XlsxViewerState extends State<XlsxViewer> {
         if (view.isNotEmpty) {
           _freezeRows = _viewFreezeRows(view);
           _freezeColumns = _viewFreezeColumns(view);
+          _sheetRtl = view['rtl'] == true;
         }
       });
     } catch (error) {
       if (!mounted) return;
-      setState(() => _error = 'خواندن فایل ممکن نشد');
+      setState(() => _error = 'Couldn\'t read this file');
     }
   }
 
@@ -547,9 +605,12 @@ class _XlsxViewerState extends State<XlsxViewer> {
     } else if (_sheets == null) {
       content = const Center(child: CircularProgressIndicator());
     } else if (_sheets!.isEmpty) {
-      content = _placeholder(context, 'شیتی در این فایل نبود');
+      content = _placeholder(context, 'This workbook has no sheets');
     } else {
-      content = _excel(context);
+      content = Directionality(
+        textDirection: _sheetRtl ? TextDirection.rtl : TextDirection.ltr,
+        child: _excel(context),
+      );
     }
     final height = widget.height;
     if (height == null) return content;
@@ -693,7 +754,7 @@ class _XlsxViewerState extends State<XlsxViewer> {
                               decoration: const InputDecoration(
                                 isDense: true,
                                 filled: false,
-                                hintText: 'مقدار یا فرمول خانه',
+                                hintText: '',
                                 contentPadding: EdgeInsets.zero,
                                 border: InputBorder.none,
                                 enabledBorder: InputBorder.none,
@@ -914,7 +975,7 @@ class _XlsxViewerState extends State<XlsxViewer> {
                               for (var i = 0; i < sheets.length; i++)
                                 _sheetTab(
                                   (sheets[i]['name'] as String?) ??
-                                      'شیت ${i + 1}',
+                                      'Sheet${i + 1}',
                                   i == safeSheet,
                                   () {
                                     _commitEdit();
@@ -964,8 +1025,8 @@ class _XlsxViewerState extends State<XlsxViewer> {
                           padding: const EdgeInsets.symmetric(horizontal: 10),
                           child: Text(
                             total > rows.length
-                                ? 'نمایش ${DualDate.persianDigits('${rows.length}')} ردیف از ${DualDate.persianDigits('$total')}'
-                                : '${DualDate.persianDigits('${rows.length}')} ردیف',
+                                ? 'Showing ${rows.length} of $total rows'
+                                : '${rows.length} rows',
                             style: const TextStyle(
                               fontSize: 10.5,
                               color: Color(0xFF7B8A80),
@@ -999,18 +1060,20 @@ class _XlsxViewerState extends State<XlsxViewer> {
         height: _headerHeight * _zoom,
         alignment: Alignment.center,
         decoration: BoxDecoration(
-          color: selected ? _excelGreen : _headerBg,
-          border: const Border(
-            left: BorderSide(color: _gridLine),
-            bottom: BorderSide(color: _gridLine),
+          color: selected ? _headerSelectedBg : _headerBg,
+          border: Border(
+            right: const BorderSide(color: _headerLine),
+            bottom: selected
+                ? const BorderSide(color: _excelGreen, width: 2)
+                : const BorderSide(color: _headerLine),
           ),
         ),
         child: Text(
           _columnName(column),
           style: TextStyle(
             fontSize: 12 * _zoom,
-            fontWeight: FontWeight.w700,
-            color: selected ? Colors.white : _excelGreen,
+            fontWeight: selected ? FontWeight.w700 : FontWeight.w400,
+            color: selected ? _excelGreen : _headerText,
           ),
         ),
       ),
@@ -1036,18 +1099,20 @@ class _XlsxViewerState extends State<XlsxViewer> {
         height: _cellHeight * _zoom,
         alignment: Alignment.center,
         decoration: BoxDecoration(
-          color: selected ? _excelGreen : _headerBg,
-          border: const Border(
-            right: BorderSide(color: _gridLine),
-            bottom: BorderSide(color: _gridLine),
+          color: selected ? _headerSelectedBg : _headerBg,
+          border: BorderDirectional(
+            end: selected
+                ? const BorderSide(color: _excelGreen, width: 2)
+                : const BorderSide(color: _headerLine),
+            bottom: const BorderSide(color: _headerLine),
           ),
         ),
         child: Text(
           '${row + 1}',
           style: TextStyle(
             fontSize: 11.5 * _zoom,
-            fontWeight: FontWeight.w600,
-            color: selected ? Colors.white : _excelGreen,
+            fontWeight: selected ? FontWeight.w700 : FontWeight.w400,
+            color: selected ? _excelGreen : _headerText,
           ),
         ),
       ),
@@ -1153,9 +1218,10 @@ class _XlsxViewerState extends State<XlsxViewer> {
     } else if (align == 'right') {
       alignment = Alignment.centerRight;
     } else {
+      // Excel: numbers align to the end of the cell, text to the start.
       alignment = isNumber
-          ? AlignmentDirectional.centerStart
-          : AlignmentDirectional.centerEnd;
+          ? AlignmentDirectional.centerEnd
+          : AlignmentDirectional.centerStart;
     }
     return GestureDetector(
       onTap: () {
@@ -1185,24 +1251,19 @@ class _XlsxViewerState extends State<XlsxViewer> {
               ? const Color(0xFFFFE58A)
               : (fillColor != null
                     ? (_hexColor(fillColor) ?? Colors.white)
-                    : (selected
-                          ? _excelGreen.withValues(alpha: 0.06)
-                          : Colors.white)),
-          border: border && !selected
+                    : Colors.white),
+          // Active cell: a full green box like Excel; otherwise gridlines.
+          border: selected
+              ? Border.all(color: _excelGreen, width: 2)
+              : border
               ? Border.all(color: const Color(0xFF404040), width: 1)
               : Border(
-                  left: BorderSide(
+                  right: BorderSide(
                     color: widget.showGrid ? _gridLine : Colors.transparent,
                   ),
                   bottom: BorderSide(
                     color: widget.showGrid ? _gridLine : Colors.transparent,
                   ),
-                  top: selected
-                      ? const BorderSide(color: _excelGreen, width: 2)
-                      : BorderSide.none,
-                  right: selected
-                      ? const BorderSide(color: _excelGreen, width: 2)
-                      : BorderSide.none,
                 ),
         ),
         child: isEditing
@@ -1213,15 +1274,15 @@ class _XlsxViewerState extends State<XlsxViewer> {
                   child: TextField(
                     controller: _cellController,
                     focusNode: _cellFocus,
-                    textAlign: isNumber ? TextAlign.start : TextAlign.right,
-                    textInputAction: TextInputAction.done,
-                    onSubmitted: (_) => _commitEdit(),
+                    textAlign: TextAlign.start,
+                    textInputAction: TextInputAction.next,
+                    onSubmitted: (_) => _commitAndMoveDown(),
                     onTapOutside: (_) => _cellFocus?.unfocus(),
                     style: TextStyle(
                       fontSize: (fontSize ?? 11.5) * _zoom,
                       fontFamily: fontFamily,
-                      color: _hexColor(fontColor) ?? _excelGreen,
-                      fontWeight: FontWeight.w600,
+                      color: _hexColor(fontColor) ?? Colors.black,
+                      fontWeight: bold ? FontWeight.w700 : FontWeight.w400,
                       fontStyle:
                           italic ? FontStyle.italic : FontStyle.normal,
                     ),
@@ -1245,13 +1306,8 @@ class _XlsxViewerState extends State<XlsxViewer> {
                   fontFamily: fontFamily,
                   color: hasLink
                       ? const Color(0xFF2F6FCC)
-                      : (_hexColor(fontColor) ??
-                            (selected
-                                ? _excelGreen
-                                : const Color(0xFF1E2B24))),
-                  fontWeight: (bold || selected)
-                      ? FontWeight.w700
-                      : FontWeight.w400,
+                      : (_hexColor(fontColor) ?? Colors.black),
+                  fontWeight: bold ? FontWeight.w700 : FontWeight.w400,
                   fontStyle: italic ? FontStyle.italic : FontStyle.normal,
                   decoration: (underline || hasLink)
                       ? TextDecoration.underline
@@ -1370,7 +1426,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
       final index = (result['index'] as int?) ?? 0;
       await _applyPatched(
         (result['bytes'] as List).cast<int>(),
-        'برگه ساخته شد',
+        'Sheet added',
       );
       if (!mounted) return;
       setState(() {
@@ -1382,7 +1438,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(const SnackBar(content: Text('انجام نشد')));
+      ).showSnackBar(const SnackBar(content: Text('Couldn\'t complete the operation')));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -1432,7 +1488,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
       if (!mounted) return false;
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(const SnackBar(content: Text('انجام نشد')));
+      ).showSnackBar(const SnackBar(content: Text('Couldn\'t complete the operation')));
       return false;
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -1442,17 +1498,17 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
   String _failureText(Map<String, dynamic> result) {
     switch (result['reason']) {
       case 'complex':
-        return 'این برگه فرمول، خانهٔ ادغام‌شده یا جدول دارد؛ '
-            'این کار را در اکسل انجام دهید.';
+        return 'This sheet has formulas, merged cells or tables; '
+            'this operation is not supported on it.';
       case 'name':
-        return 'نام خالی است یا برگه‌ای با همین نام هست.';
+        return 'The name is empty or already used by another sheet.';
       case 'overlap':
-        return 'این محدوده با خانه‌های ادغام‌شدهٔ دیگر هم‌پوشانی دارد.';
+        return 'This range overlaps other merged cells.';
       case 'range':
-        return 'محدوده را درست وارد کنید (مثل A1:B2).';
+        return 'Enter a valid range (e.g. A1:B2).';
       default:
-        if (result['count'] == 0) return 'متنی پیدا نشد';
-        return 'انجام نشد';
+        if (result['count'] == 0) return 'No matches found';
+        return 'Couldn\'t complete the operation';
     }
   }
 
@@ -1566,7 +1622,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
           }
 
           return AlertDialog(
-            title: Text('قالب خانه ${_cellName(_column, _row)}'),
+            title: Text('Format Cells (${_cellName(_column, _row)})'),
             content: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -1574,25 +1630,25 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                 children: [
                   Wrap(
                     children: [
-                      chip('بولد', bold, () {
+                      chip('Bold', bold, () {
                         setDialogState(() => bold = !bold);
                       }),
-                      chip('ایتالیک', italic, () {
+                      chip('Italic', italic, () {
                         setDialogState(() => italic = !italic);
                       }),
-                      chip('زیرخط', underline, () {
+                      chip('Underline', underline, () {
                         setDialogState(() => underline = !underline);
                       }),
-                      chip('شکستن متن', wrap, () {
+                      chip('Wrap Text', wrap, () {
                         setDialogState(() => wrap = !wrap);
                       }),
-                      chip('خط دور', border, () {
+                      chip('Borders', border, () {
                         setDialogState(() => border = !border);
                       }),
                     ],
                   ),
                   const SizedBox(height: 6),
-                  const Text('اندازهٔ فونت',
+                  const Text('Font Size',
                       style: TextStyle(
                           fontSize: 11.5, fontWeight: FontWeight.w700)),
                   const SizedBox(height: 4),
@@ -1607,13 +1663,13 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                     ],
                   ),
                   const SizedBox(height: 6),
-                  const Text('نوع فونت',
+                  const Text('Font',
                       style: TextStyle(
                           fontSize: 11.5, fontWeight: FontWeight.w700)),
                   const SizedBox(height: 4),
                   Wrap(
                     children: [
-                      chip('پیش‌فرض', fontFamily == null, () {
+                      chip('Default', fontFamily == null, () {
                         setDialogState(() => fontFamily = null);
                       }),
                       for (final font in const [
@@ -1628,28 +1684,28 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                     ],
                   ),
                   const SizedBox(height: 6),
-                  const Text('قالب عدد',
+                  const Text('Number Format',
                       style: TextStyle(
                           fontSize: 11.5, fontWeight: FontWeight.w700)),
                   const SizedBox(height: 4),
                   Wrap(
                     children: [
-                      chip('معمولی', numberFormat == 'general', () {
+                      chip('General', numberFormat == 'general', () {
                         setDialogState(() => numberFormat = 'general');
                       }),
-                      chip('درصد', numberFormat == 'percent', () {
+                      chip('Percentage', numberFormat == 'percent', () {
                         setDialogState(() => numberFormat = 'percent');
                       }),
-                      chip('هزارگان', numberFormat == 'thousands', () {
+                      chip('Number (1,000)', numberFormat == 'thousands', () {
                         setDialogState(() => numberFormat = 'thousands');
                       }),
-                      chip('دو رقم اعشار', numberFormat == 'decimal', () {
+                      chip('Number (0.00)', numberFormat == 'decimal', () {
                         setDialogState(() => numberFormat = 'decimal');
                       }),
-                      chip('پول', numberFormat == 'currency', () {
+                      chip('Currency', numberFormat == 'currency', () {
                         setDialogState(() => numberFormat = 'currency');
                       }),
-                      chip('تاریخ', numberFormat == 'date', () {
+                      chip('Date', numberFormat == 'date', () {
                         setDialogState(() => numberFormat = 'date');
                       }),
                     ],
@@ -1657,22 +1713,22 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                   const SizedBox(height: 6),
                   Wrap(
                     children: [
-                      chip('راست', align == 'right', () {
+                      chip('Right', align == 'right', () {
                         setDialogState(
                             () => align = align == 'right' ? '' : 'right');
                       }),
-                      chip('وسط', align == 'center', () {
+                      chip('Center', align == 'center', () {
                         setDialogState(
                             () => align = align == 'center' ? '' : 'center');
                       }),
-                      chip('چپ', align == 'left', () {
+                      chip('Left', align == 'left', () {
                         setDialogState(
                             () => align = align == 'left' ? '' : 'left');
                       }),
                     ],
                   ),
                   const SizedBox(height: 10),
-                  const Text('رنگ متن',
+                  const Text('Font Color',
                       style: TextStyle(
                           fontSize: 11.5, fontWeight: FontWeight.w700)),
                   const SizedBox(height: 4),
@@ -1685,7 +1741,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                         }),
                     ],
                   ),
-                  const Text('رنگ زمینه',
+                  const Text('Fill Color',
                       style: TextStyle(
                           fontSize: 11.5, fontWeight: FontWeight.w700)),
                   const SizedBox(height: 4),
@@ -1703,11 +1759,11 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(dialogContext, false),
-                child: const Text('انصراف'),
+                child: const Text('Cancel'),
               ),
               FilledButton(
                 onPressed: () => Navigator.pop(dialogContext, true),
-                child: const Text('ذخیره'),
+                child: const Text('OK'),
               ),
             ],
           );
@@ -1742,12 +1798,12 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
         'styleOnly': true,
         'style': style,
       });
-      await _applyPatched(patched, 'قالب خانه ذخیره شد');
+      await _applyPatched(patched, '');
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(const SnackBar(content: Text('ذخیره نشد')));
+      ).showSnackBar(const SnackBar(content: Text('Couldn\'t save changes')));
     }
   }
 
@@ -1771,11 +1827,11 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('انصراف'),
+            child: const Text('Cancel'),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('ذخیره'),
+            child: const Text('OK'),
           ),
         ],
       ),
@@ -1787,8 +1843,8 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
 
   void _changeColumnWidth() {
     _openNumberDialog(
-      title: 'پهنای ستون ${_columnLabel(_column)}',
-      label: 'پهنا (عدد)',
+      title: 'Column Width (${_columnLabel(_column)})',
+      label: 'Width (characters)',
       initial: '12',
       onConfirm: (text) {
         final width = double.tryParse(DualDate.persianDigits(text));
@@ -1796,7 +1852,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
         _runSheetOp(
           (args) => compute(setXlsxColumnWidth, args),
           {'column': _column, 'width': width},
-          'پهنای ستون ذخیره شد',
+          '',
         );
       },
     );
@@ -1804,8 +1860,8 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
 
   void _changeRowHeight() {
     _openNumberDialog(
-      title: 'ارتفاع ردیف ${DualDate.persianDigits('${_row + 1}')}',
-      label: 'ارتفاع (نقطه)',
+      title: 'Row Height (row ${_row + 1})',
+      label: 'Height (points)',
       initial: '20',
       onConfirm: (text) {
         final height = double.tryParse(DualDate.persianDigits(text));
@@ -1813,7 +1869,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
         _runSheetOp(
           (args) => compute(setXlsxRowHeight, args),
           {'row': _row, 'height': height},
-          'ارتفاع ردیف ذخیره شد',
+          '',
         );
       },
     );
@@ -1824,20 +1880,20 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('برگهٔ تازه'),
+        title: const Text('Insert Sheet'),
         content: TextField(
           controller: controller,
           autofocus: true,
-          decoration: const InputDecoration(labelText: 'نام برگه'),
+          decoration: const InputDecoration(labelText: 'Sheet name'),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('انصراف'),
+            child: const Text('Cancel'),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('ساختن'),
+            child: const Text('OK'),
           ),
         ],
       ),
@@ -1848,7 +1904,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     await _runSheetOp(
       (args) => compute(addXlsxSheet, args),
       {'name': name},
-      'برگه ساخته شد',
+      'Sheet added',
     );
   }
 
@@ -1859,23 +1915,23 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('ادغام خانه‌ها'),
+        title: const Text('Merge Cells'),
         content: TextField(
           controller: controller,
           autofocus: true,
           textDirection: TextDirection.ltr,
           decoration: const InputDecoration(
-            labelText: 'محدوده (مثل A1:B2)',
+            labelText: 'Range (e.g. A1:B2)',
           ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('انصراف'),
+            child: const Text('Cancel'),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('ادغام'),
+            child: const Text('Merge'),
           ),
         ],
       ),
@@ -1886,35 +1942,35 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     await _runSheetOp(
       (args) => compute(mergeXlsxCells, args),
       {'range': range},
-      'خانه‌ها ادغام شدند',
+      '',
     );
   }
 
   /// نام توابع پشتیبانی‌شده و توضیح کوتاه فارسی برای کادر Insert Function.
   static const _formulaHelp = <(String, String)>[
-    ('SUM', 'جمع محدوده'),
-    ('AVERAGE', 'میانگین'),
-    ('COUNT', 'تعداد خانه‌های عددی'),
-    ('COUNTA', 'تعداد خانه‌های پر'),
-    ('MIN', 'کمترین مقدار'),
-    ('MAX', 'بیشترین مقدار'),
-    ('MEDIAN', 'مقدار میانی'),
-    ('PRODUCT', 'ضرب اعداد'),
-    ('COUNTIF', 'شمارش با شرط'),
-    ('SUMIF', 'جمع با شرط'),
-    ('IF', 'اگر شرط درست بود'),
-    ('IFERROR', 'جایگزین هنگام خطا'),
-    ('ROUND', 'گرد کردن'),
-    ('ABS', 'قدر مطلق'),
-    ('POWER', 'توان'),
-    ('SQRT', 'جذر'),
-    ('INT', 'جزء صحیح'),
-    ('MOD', 'باقیماندهٔ تقسیم'),
-    ('LEN', 'طول متن'),
-    ('UPPER', 'حروف بزرگ'),
-    ('LOWER', 'حروف کوچک'),
-    ('TRIM', 'حذف فاصله‌های اضافه'),
-    ('CONCAT', 'چسباندن متن‌ها'),
+    ('SUM', 'Adds all the numbers in a range'),
+    ('AVERAGE', 'Returns the average of its arguments'),
+    ('COUNT', 'Counts cells that contain numbers'),
+    ('COUNTA', 'Counts cells that are not empty'),
+    ('MIN', 'Returns the smallest value'),
+    ('MAX', 'Returns the largest value'),
+    ('MEDIAN', 'Returns the median'),
+    ('PRODUCT', 'Multiplies all the numbers'),
+    ('COUNTIF', 'Counts cells that meet a condition'),
+    ('SUMIF', 'Adds cells that meet a condition'),
+    ('IF', 'Returns one value if TRUE, another if FALSE'),
+    ('IFERROR', 'Returns a value if the formula is an error'),
+    ('ROUND', 'Rounds a number to given digits'),
+    ('ABS', 'Returns the absolute value'),
+    ('POWER', 'Power'),
+    ('SQRT', 'Returns the square root'),
+    ('INT', 'Rounds down to the nearest integer'),
+    ('MOD', 'Returns the remainder after division'),
+    ('LEN', 'Returns the number of characters'),
+    ('UPPER', 'Converts text to uppercase'),
+    ('LOWER', 'Converts text to lowercase'),
+    ('TRIM', 'Removes extra spaces'),
+    ('CONCAT', 'Joins several text items'),
   ];
 
   /// کادر Insert Function مثل Excel: جست‌وجو بین توابع و باز کردن فرمول.
@@ -1939,14 +1995,14 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                     textDirection: TextDirection.ltr,
                     decoration: const InputDecoration(
                       prefixIcon: Icon(Icons.search),
-                      hintText: 'جست‌وجو (مثل SUM یا جمع)',
+                      hintText: 'Search for a function',
                     ),
                     onChanged: (v) => setDialogState(() => query = v),
                   ),
                   const SizedBox(height: 8),
                   Expanded(
                     child: items.isEmpty
-                        ? const Center(child: Text('تابعی پیدا نشد'))
+                        ? const Center(child: Text('No functions found'))
                         : ListView.builder(
                             itemCount: items.length,
                             itemBuilder: (context, i) {
@@ -1974,7 +2030,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(dialogContext),
-                child: const Text('انصراف'),
+                child: const Text('Cancel'),
               ),
             ],
           );
@@ -1995,37 +2051,37 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     final List<String> defaults;
     switch (fn) {
       case 'IF':
-        labels = ['شرط (مثل A1>10)', 'اگر درست بود', 'اگر غلط بود'];
-        defaults = ['A1>0', 'بله', 'خیر'];
+        labels = ['Logical_test', 'Value_if_true', 'Value_if_false'];
+        defaults = ['A1>0', 'TRUE', 'FALSE'];
       case 'ROUND':
-        labels = ['عدد یا خانه', 'تعداد رقم اعشار'];
+        labels = ['Number', 'Num_digits'];
         defaults = ['A1', '0'];
       case 'ABS':
-        labels = ['عدد یا خانه'];
+        labels = ['Number'];
         defaults = ['A1'];
       case 'COUNTIF' || 'SUMIF':
-        labels = ['محدوده', 'شرط (مثل >5)'];
+        labels = ['Range', 'Criteria'];
         defaults = [range, '>0'];
       case 'POWER':
-        labels = ['پایه', 'توان'];
+        labels = ['Number', 'Power'];
         defaults = ['A1', '2'];
       case 'MOD':
-        labels = ['عدد', 'مقسوم‌علیه'];
+        labels = ['Number', 'Divisor'];
         defaults = ['A1', '2'];
       case 'LEN' || 'UPPER' || 'LOWER' || 'TRIM':
-        labels = ['متن یا خانه'];
+        labels = ['Text'];
         defaults = ['A1'];
       case 'SQRT' || 'INT':
-        labels = ['عدد یا خانه'];
+        labels = ['Number'];
         defaults = ['A1'];
       case 'CONCAT' || 'CONCATENATE':
-        labels = ['محدوده یا متن (مثل A1:A5)'];
+        labels = ['Text1'];
         defaults = [range];
       case 'IFERROR':
-        labels = ['مقدار یا فرمول', 'اگر خطا بود'];
+        labels = ['Value', 'Value_if_error'];
         defaults = ['A1', '0'];
       default:
-        labels = ['محدوده (مثل A1:A10)'];
+        labels = ['Number1'];
         defaults = [range];
     }
     final controllers = [
@@ -2034,7 +2090,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: Text('فرمول $fn'),
+        title: Text('Function Arguments: $fn'),
         content: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -2048,7 +2104,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                     decoration: InputDecoration(
                       labelText: labels[i],
                       helperText: i == 0
-                          ? 'نتیجه در خانهٔ ${_cellName(_column, _row)} گذاشته می‌شود'
+                          ? 'Result goes to ${_cellName(_column, _row)}'
                           : null,
                     ),
                   ),
@@ -2059,11 +2115,11 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('انصراف'),
+            child: const Text('Cancel'),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('بگذار'),
+            child: const Text('OK'),
           ),
         ],
       ),
@@ -2183,21 +2239,18 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
         _clipColumn = _column;
         _formatPainter = false;
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(cut ? 'بریده شد' : 'کپی شد')),
-      );
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(const SnackBar(content: Text('کپی نشد')));
+      ).showSnackBar(const SnackBar(content: Text('Couldn\'t copy')));
     }
   }
 
   Future<void> _pasteClipboard() async {
     if (_clipValue == null && _clipStyle == null) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('اول یک خانه را کپی کن')),
+        const SnackBar(content: Text('Copy a cell first')),
       );
       return;
     }
@@ -2243,14 +2296,14 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
       });
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('قالب کپی شد؛ حالا خانهٔ مقصد را لمس کن'),
+          content: Text('Tap a cell to apply the format'),
         ),
       );
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(const SnackBar(content: Text('کپی نشد')));
+      ).showSnackBar(const SnackBar(content: Text('Couldn\'t copy')));
     }
   }
 
@@ -2259,22 +2312,22 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('پیدا کردن'),
+        title: const Text('Find'),
         content: TextField(
           controller: controller,
           autofocus: true,
           decoration: const InputDecoration(
-            labelText: 'متنی که می‌خواهی پیدا کنی',
+            labelText: 'Find what',
           ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('انصراف'),
+            child: const Text('Cancel'),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('پیدا کردن'),
+            child: const Text('Find'),
           ),
         ],
       ),
@@ -2293,7 +2346,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     final picked = await showDialog<String>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: Text('درج نماد در خانهٔ ${_cellName(_column, _row)}'),
+        title: Text('Insert Symbol (${_cellName(_column, _row)})'),
         content: SingleChildScrollView(
           child: Wrap(
             spacing: 6,
@@ -2327,7 +2380,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('انصراف'),
+            child: const Text('Cancel'),
           ),
         ],
       ),
@@ -2341,24 +2394,24 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: Text('پیوند در خانهٔ ${_cellName(_column, _row)}'),
+        title: Text('Insert Hyperlink (${_cellName(_column, _row)})'),
         content: TextField(
           controller: controller,
           autofocus: true,
           textDirection: TextDirection.ltr,
           decoration: const InputDecoration(
-            labelText: 'آدرس پیوند',
+            labelText: 'Address',
             hintText: 'https://example.com',
           ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('انصراف'),
+            child: const Text('Cancel'),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('ذخیره'),
+            child: const Text('OK'),
           ),
         ],
       ),
@@ -2369,7 +2422,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     if (!url.startsWith('http://') && !url.startsWith('https://')) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('آدرس باید با http یا https شروع شود')),
+        const SnackBar(content: Text('The address must start with http:// or https://')),
       );
       return;
     }
@@ -2387,18 +2440,18 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
       if (result['ok'] != true) {
         ScaffoldMessenger.of(
           context,
-        ).showSnackBar(const SnackBar(content: Text('پیوند ذخیره نشد')));
+        ).showSnackBar(const SnackBar(content: Text('Couldn\'t save the hyperlink')));
         return;
       }
       await _applyPatched(
         (result['bytes'] as List).cast<int>(),
-        'پیوند ذخیره شد',
+        '',
       );
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(const SnackBar(content: Text('پیوند ذخیره نشد')));
+      ).showSnackBar(const SnackBar(content: Text('Couldn\'t save the hyperlink')));
     }
   }
 
@@ -2407,25 +2460,25 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('کادر متن'),
+        title: const Text('Text Box'),
         content: TextField(
           controller: controller,
           autofocus: true,
           minLines: 2,
           maxLines: 4,
           decoration: const InputDecoration(
-            labelText: 'متن کادر',
-            helperText: 'فقط در برنامه نشان داده می‌شود و در فایل ذخیره نمی‌شود',
+            labelText: 'Text',
+            helperText: 'Shown in the app only; not saved to the file',
           ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('انصراف'),
+            child: const Text('Cancel'),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('نمایش'),
+            child: const Text('Insert'),
           ),
         ],
       ),
@@ -2443,7 +2496,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
       context: context,
       builder: (dialogContext) => StatefulBuilder(
         builder: (dialogContext, setDialogState) => AlertDialog(
-          title: const Text('نمودار ساده'),
+          title: const Text('Insert Chart'),
           content: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -2453,9 +2506,9 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                   spacing: 6,
                   children: [
                     for (final item in const [
-                      ('bar', 'ستونی'),
-                      ('line', 'خطی'),
-                      ('pie', 'دایره‌ای'),
+                      ('bar', 'Column'),
+                      ('line', 'Line'),
+                      ('pie', 'Pie'),
                     ])
                       ChoiceChip(
                         label: Text(item.$2),
@@ -2470,9 +2523,9 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                   controller: controller,
                   textDirection: TextDirection.ltr,
                   decoration: const InputDecoration(
-                    labelText: 'محدودهٔ داده (مثل A1:B5)',
+                    labelText: 'Data range (e.g. A1:B5)',
                     helperText:
-                        'ستون اول نام و ستون دوم عدد؛ یک ستون هم می‌شود',
+                        'First column = labels, second = values',
                   ),
                 ),
               ],
@@ -2481,11 +2534,11 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(dialogContext, false),
-              child: const Text('انصراف'),
+              child: const Text('Cancel'),
             ),
             FilledButton(
               onPressed: () => Navigator.pop(dialogContext, true),
-              child: const Text('نمایش نمودار'),
+              child: const Text('OK'),
             ),
           ],
         ),
@@ -2500,7 +2553,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     if (match == null) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('محدوده را درست وارد کن (مثل A1:B5)')),
+        const SnackBar(content: Text('Enter a valid range (e.g. A1:B5)')),
       );
       return;
     }
@@ -2552,7 +2605,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     if (values.isEmpty) {
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(const SnackBar(content: Text('عدد پیدا نشد')));
+      ).showSnackBar(const SnackBar(content: Text('No numeric data in this range')));
       return;
     }
     await showDialog<void>(
@@ -2560,8 +2613,8 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
       builder: (dialogContext) => AlertDialog(
         title: Text(
           kind == 'bar'
-              ? 'نمودار ستونی'
-              : (kind == 'line' ? 'نمودار خطی' : 'نمودار دایره‌ای'),
+              ? 'Column Chart'
+              : (kind == 'line' ? 'Line Chart' : 'Pie Chart'),
         ),
         content: SizedBox(
           width: double.maxFinite,
@@ -2592,7 +2645,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
         actions: [
           FilledButton(
             onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('بستن'),
+            child: const Text('Close'),
           ),
         ],
       ),
@@ -2605,25 +2658,25 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
       context: context,
       builder: (dialogContext) => StatefulBuilder(
         builder: (dialogContext, setDialogState) => AlertDialog(
-          title: Text('مرتب‌سازی ستون ${_columnLabel(_column)}'),
+          title: Text('Sort (column ${_columnLabel(_column)})'),
           content: CheckboxListTile(
             contentPadding: EdgeInsets.zero,
             value: hasHeader,
             onChanged: (value) =>
                 setDialogState(() => hasHeader = value ?? true),
-            title: const Text('سطر اول عنوان است'),
+            title: const Text('My data has headers'),
             subtitle: Text(
-              'این ستون ${ascending ? 'صعودی (A تا Z)' : 'نزولی (Z تا A)'} مرتب می‌شود',
+              ascending ? 'Sort A to Z' : 'Sort Z to A',
             ),
           ),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(dialogContext, false),
-              child: const Text('انصراف'),
+              child: const Text('Cancel'),
             ),
             FilledButton(
               onPressed: () => Navigator.pop(dialogContext, true),
-              child: const Text('مرتب‌سازی'),
+              child: const Text('Sort'),
             ),
           ],
         ),
@@ -2633,7 +2686,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     await _runSheetOp(
       (args) => compute(sortXlsxRows, args),
       {'column': _column, 'ascending': ascending, 'hasHeader': hasHeader},
-      'مرتب‌سازی شد',
+      '',
     );
   }
 
@@ -2646,23 +2699,23 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: Text('فیلتر ستون $column'),
+        title: Text('Filter (column $column)'),
         content: TextField(
           controller: controller,
           autofocus: true,
           decoration: const InputDecoration(
-            labelText: 'نمایش سطرهایی که شامل این متن هستند',
-            helperText: 'خالی بگذار تا فیلتر برداشته شود',
+            labelText: 'Show rows that contain',
+            helperText: 'Leave empty to clear the filter',
           ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('انصراف'),
+            child: const Text('Cancel'),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('اعمال'),
+            child: const Text('OK'),
           ),
         ],
       ),
@@ -2682,26 +2735,26 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     var delimiter = ',';
     var hasHeader = true;
     const choices = <({String value, String label})>[
-      (value: ',', label: 'کاما (,)'),
-      (value: ';', label: 'نقطه‌ویرگول (;)'),
-      (value: '|', label: 'خط عمودی (|)'),
-      (value: ' ', label: 'فاصله'),
+      (value: ',', label: 'Comma (,)'),
+      (value: ';', label: 'Semicolon (;)'),
+      (value: '|', label: 'Pipe (|)'),
+      (value: ' ', label: 'Space'),
     ];
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
         builder: (dialogContext, setDialogState) => AlertDialog(
-          title: Text('Text to Columns — ستون $label'),
+          title: Text('Text to Columns (column $label)'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const Text(
-                'متن هر خانه از هم باز می‌شود و تکه‌ها در ستون‌های بعدی می‌نشینند.',
+                'Splits each cell into the columns to the right.',
               ),
               const SizedBox(height: 10),
               const Text(
-                'جداکننده',
+                'Delimiter',
                 style: TextStyle(fontWeight: FontWeight.w700),
               ),
               const SizedBox(height: 6),
@@ -2723,18 +2776,18 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                 value: hasHeader,
                 onChanged: (value) =>
                     setDialogState(() => hasHeader = value ?? true),
-                title: const Text('سطر اول عنوان است'),
+                title: const Text('My data has headers'),
               ),
             ],
           ),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(dialogContext, false),
-              child: const Text('انصراف'),
+              child: const Text('Cancel'),
             ),
             FilledButton(
               onPressed: () => Navigator.pop(dialogContext, true),
-              child: const Text('انجام بده'),
+              child: const Text('Finish'),
             ),
           ],
         ),
@@ -2744,7 +2797,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     await _runSheetOp(
       (args) => compute(splitXlsxColumnText, args),
       {'column': _column, 'delimiter': delimiter, 'hasHeader': hasHeader},
-      'متن ستون به چند ستون باز شد',
+      '',
     );
   }
 
@@ -2761,26 +2814,26 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const Text(
-                'ردیف‌هایی که همهٔ خانه‌هایشان مثل ردیف بالاتر است پاک می‌شوند؛ '
-                'ردیف اول هر مقدار می‌ماند.',
+                'Rows that duplicate an earlier row are deleted; '
+                'the first occurrence is kept.',
               ),
               CheckboxListTile(
                 contentPadding: EdgeInsets.zero,
                 value: hasHeader,
                 onChanged: (value) =>
                     setDialogState(() => hasHeader = value ?? true),
-                title: const Text('سطر اول عنوان است'),
+                title: const Text('My data has headers'),
               ),
             ],
           ),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(dialogContext, false),
-              child: const Text('انصراف'),
+              child: const Text('Cancel'),
             ),
             FilledButton(
               onPressed: () => Navigator.pop(dialogContext, true),
-              child: const Text('حذف تکراری‌ها'),
+              child: const Text('Remove Duplicates'),
             ),
           ],
         ),
@@ -2790,7 +2843,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     await _runSheetOp(
       (args) => compute(removeXlsxDuplicateRows, args),
       {'hasHeader': hasHeader},
-      'ردیف‌های تکراری پاک شد',
+      'Duplicate rows removed',
     );
   }
 
@@ -2800,29 +2853,29 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('جستجو و جایگزینی'),
+        title: const Text('Find and Replace'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             TextField(
               controller: findController,
-              decoration: const InputDecoration(labelText: 'پیدا کردن'),
+              decoration: const InputDecoration(labelText: 'Find'),
             ),
             const SizedBox(height: 8),
             TextField(
               controller: replaceController,
-              decoration: const InputDecoration(labelText: 'جایگزین با'),
+              decoration: const InputDecoration(labelText: 'Replace with'),
             ),
           ],
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('انصراف'),
+            child: const Text('Cancel'),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('جایگزینی همه'),
+            child: const Text('Replace All'),
           ),
         ],
       ),
@@ -2835,7 +2888,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     await _runSheetOp(
       (args) => compute(replaceXlsxText, args),
       {'find': find, 'replace': replace},
-      'جایگزینی انجام شد',
+      'Replacements made',
     );
   }
 
@@ -2879,14 +2932,14 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
           }
 
           return AlertDialog(
-            title: const Text('تنظیم چاپ'),
+            title: const Text('Page Setup'),
             content: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   const Text(
-                    'جهت کاغذ',
+                    'Orientation',
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w700,
@@ -2896,12 +2949,12 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                   Wrap(
                     children: [
                       chip(
-                        'عمودی',
+                        'Portrait',
                         orientation == 'portrait',
                         () => setDialogState(() => orientation = 'portrait'),
                       ),
                       chip(
-                        'افقی',
+                        'Landscape',
                         orientation == 'landscape',
                         () => setDialogState(
                           () => orientation = 'landscape',
@@ -2911,7 +2964,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                   ),
                   const SizedBox(height: 8),
                   const Text(
-                    'اندازهٔ کاغذ',
+                    'Paper Size',
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w700,
@@ -2934,7 +2987,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                   ),
                   const SizedBox(height: 8),
                   const Text(
-                    'حاشیه',
+                    'Margins',
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w700,
@@ -2944,9 +2997,9 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                   Wrap(
                     children: [
                       for (final item in const [
-                        ('normal', 'نرمال'),
-                        ('narrow', 'باریک'),
-                        ('wide', 'پهن'),
+                        ('normal', 'Normal'),
+                        ('narrow', 'Narrow'),
+                        ('wide', 'Wide'),
                       ])
                         chip(
                           item.$2,
@@ -2965,7 +3018,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                       () => printGridlines = value == true,
                     ),
                     title: const Text(
-                      'چاپ خطوط جدول',
+                      'Print Gridlines',
                       style: TextStyle(fontSize: 12.5),
                     ),
                   ),
@@ -2978,7 +3031,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                       () => printHeadings = value == true,
                     ),
                     title: const Text(
-                      'چاپ سرستون‌ها و شماره‌ها',
+                      'Print Headings',
                       style: TextStyle(fontSize: 12.5),
                     ),
                   ),
@@ -2988,11 +3041,11 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(dialogContext, false),
-                child: const Text('انصراف'),
+                child: const Text('Cancel'),
               ),
               FilledButton(
                 onPressed: () => Navigator.pop(dialogContext, true),
-                child: const Text('ذخیره'),
+                child: const Text('OK'),
               ),
             ],
           );
@@ -3009,7 +3062,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
         'printGridlines': printGridlines,
         'printHeadings': printHeadings,
       },
-      'تنظیم چاپ ذخیره شد',
+      '',
     );
   }
 
@@ -3020,24 +3073,24 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('محدودهٔ چاپ'),
+        title: const Text('Set Print Area'),
         content: TextField(
           controller: controller,
           autofocus: true,
           textDirection: TextDirection.ltr,
           decoration: const InputDecoration(
-            labelText: 'محدوده (مثل A1:D20)',
-            helperText: 'این محدوده در فایل ذخیره می‌شود',
+            labelText: 'Range (e.g. A1:D20)',
+            helperText: 'Saved in the workbook',
           ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('انصراف'),
+            child: const Text('Cancel'),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('ذخیره'),
+            child: const Text('OK'),
           ),
         ],
       ),
@@ -3050,7 +3103,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     ).hasMatch(range)) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('محدوده را درست وارد کن (مثل A1:D20)')),
+        const SnackBar(content: Text('Enter a valid range (e.g. A1:D20)')),
       );
       return;
     }
@@ -3066,18 +3119,18 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
       if (result['ok'] != true) {
         ScaffoldMessenger.of(
           context,
-        ).showSnackBar(const SnackBar(content: Text('ذخیره نشد')));
+        ).showSnackBar(const SnackBar(content: Text('Couldn\'t save changes')));
         return;
       }
       await _applyPatched(
         (result['bytes'] as List).cast<int>(),
-        'محدودهٔ چاپ ذخیره شد',
+        '',
       );
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(const SnackBar(content: Text('ذخیره نشد')));
+      ).showSnackBar(const SnackBar(content: Text('Couldn\'t save changes')));
     }
   }
 
@@ -3157,8 +3210,8 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                       ),
                       subtitle: Text(
                         formulas[ref] == null
-                            ? 'مقدار: ${values[ref] ?? ''}'
-                            : '${formulas[ref]}\nمقدار: ${values[ref] ?? ''}',
+                            ? 'Value: ${values[ref] ?? ''}'
+                            : '${formulas[ref]}\nValue: ${values[ref] ?? ''}',
                         style: const TextStyle(fontSize: 11.5),
                       ),
                       trailing: IconButton(
@@ -3173,7 +3226,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                     const Padding(
                       padding: EdgeInsets.symmetric(vertical: 12),
                       child: Text(
-                        'خانه‌ای در لیست نیست',
+                        'No cells added to the Watch Window',
                         style: TextStyle(fontSize: 12),
                       ),
                     ),
@@ -3190,11 +3243,11 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                 await load();
                 setDialogState(() {});
               },
-              child: const Text('افزودن خانهٔ فعلی'),
+              child: const Text('Add Watch'),
             ),
             FilledButton(
               onPressed: () => Navigator.pop(dialogContext),
-              child: const Text('بستن'),
+              child: const Text('Close'),
             ),
           ],
         ),
@@ -3210,7 +3263,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('تعریف نام'),
+        title: const Text('Define Name'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -3219,8 +3272,8 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
               autofocus: true,
               textDirection: TextDirection.ltr,
               decoration: const InputDecoration(
-                labelText: 'نام (مثل Sales)',
-                helperText: 'حروف، عدد و زیرخط؛ نه شبیه A1',
+                labelText: 'Name',
+                helperText: 'Letters, digits and underscore; not like A1',
               ),
             ),
             const SizedBox(height: 8),
@@ -3228,7 +3281,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
               controller: rangeController,
               textDirection: TextDirection.ltr,
               decoration: const InputDecoration(
-                labelText: 'محدوده (مثل A1:B10)',
+                labelText: 'Refers to',
               ),
             ),
           ],
@@ -3236,11 +3289,11 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('انصراف'),
+            child: const Text('Cancel'),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('ذخیره'),
+            child: const Text('OK'),
           ),
         ],
       ),
@@ -3263,8 +3316,8 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
       if (!mounted) return;
       if (result['ok'] != true) {
         final message = result['reason'] == 'range'
-            ? 'محدوده را درست وارد کن (مثل A1:B10)'
-            : 'نام درست نیست یا شبیه آدرس خانه است';
+            ? 'Enter a valid range (e.g. A1:B10)'
+            : 'The name is not valid';
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text(message)));
@@ -3272,13 +3325,13 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
       }
       await _applyPatched(
         (result['bytes'] as List).cast<int>(),
-        'نام ذخیره شد',
+        '',
       );
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(const SnackBar(content: Text('ذخیره نشد')));
+      ).showSnackBar(const SnackBar(content: Text('Couldn\'t save changes')));
     }
   }
 
@@ -3318,13 +3371,13 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
               if (!mounted) return;
               if (result['ok'] != true) {
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('حذف نشد')),
+                  const SnackBar(content: Text('Couldn\'t delete')),
                 );
                 return;
               }
               await _applyPatched(
                 (result['bytes'] as List).cast<int>(),
-                'نام حذف شد',
+                '',
               );
               names = await _readDefinedNames();
               if (dialogContext.mounted) setDialogState(() {});
@@ -3332,7 +3385,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
               if (!mounted) return;
               ScaffoldMessenger.of(
                 context,
-              ).showSnackBar(const SnackBar(content: Text('حذف نشد')));
+              ).showSnackBar(const SnackBar(content: Text('Couldn\'t delete')));
             }
           }
 
@@ -3368,7 +3421,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                       const Padding(
                         padding: EdgeInsets.symmetric(vertical: 12),
                         child: Text(
-                          'نامی تعریف نشده',
+                          'No names defined',
                           style: TextStyle(fontSize: 12),
                         ),
                       ),
@@ -3379,7 +3432,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
             actions: [
               FilledButton(
                 onPressed: () => Navigator.pop(dialogContext),
-                child: const Text('بستن'),
+                child: const Text('Close'),
               ),
             ],
           );
@@ -3402,25 +3455,25 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
       if (result['ok'] != true) {
         ScaffoldMessenger.of(
           context,
-        ).showSnackBar(const SnackBar(content: Text('انجام نشد')));
+        ).showSnackBar(const SnackBar(content: Text('Couldn\'t complete the operation')));
         return;
       }
       final count = (result['count'] as int?) ?? 0;
       if (count == 0) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('فرمولی برای حساب کردن پیدا نشد')),
+          const SnackBar(content: Text('No formulas to calculate')),
         );
         return;
       }
       await _applyPatched(
         (result['bytes'] as List).cast<int>(),
-        '$count فرمول حساب شد',
+        '$count formulas calculated',
       );
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(const SnackBar(content: Text('انجام نشد')));
+      ).showSnackBar(const SnackBar(content: Text('Couldn\'t complete the operation')));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -3441,7 +3494,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
         'rtl': nextRtl,
         'freezeColumns': nextColumns,
       },
-      'تنظیم نمایش ذخیره شد',
+      '',
     );
     if (ok && mounted) {
       setState(() {
@@ -3501,7 +3554,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     final ok = await _runSheetOp(
       (args) => compute(setXlsxSheetProtection, args),
       {'protect': protect},
-      protect ? 'برگه قفل شد' : 'قفل برگه باز شد',
+      protect ? 'Sheet protected' : 'Sheet unprotected',
     );
     if (ok && mounted) setState(() => _sheetProtected = protect);
   }
@@ -3512,7 +3565,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     final ok = await _runSheetOp(
       (args) => compute(setXlsxWorkbookProtection, args),
       {'protect': protect},
-      protect ? 'ساختار فایل قفل شد' : 'قفل ساختار فایل باز شد',
+      protect ? 'Workbook protected' : 'Workbook unprotected',
     );
     if (ok && mounted) setState(() => _workbookProtected = protect);
   }
@@ -3552,16 +3605,16 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            statRow('تعداد برگه‌ها', num('sheets')),
-            statRow('ردیف‌های دارای داده', num('rows')),
-            statRow('خانه‌های پر', num('cells')),
-            statRow('فرمول‌ها', num('formulas')),
+            statRow('Sheets', num('sheets')),
+            statRow('Rows with data', num('rows')),
+            statRow('Cells with data', num('cells')),
+            statRow('Formulas', num('formulas')),
           ],
         ),
         actions: [
           FilledButton(
             onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('باشه'),
+            child: const Text('OK'),
           ),
         ],
       ),
@@ -3661,7 +3714,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                     : () => _runSheetOp(
                         (args) => compute(insertXlsxRow, args),
                         {'row': _row},
-                        'ردیف درج شد',
+                        '',
                       ),
               ),
               OfficeBigButton(
@@ -3679,7 +3732,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                     : () => _runSheetOp(
                         (args) => compute(insertXlsxColumn, args),
                         {'column': _column},
-                        'ستون درج شد',
+                        '',
                       ),
               ),
               OfficeBigButton(
@@ -3691,7 +3744,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                     : () => _runSheetOp(
                         (args) => compute(deleteXlsxColumn, args),
                         {'column': _column},
-                        'ستون حذف شد',
+                        '',
                       ),
               ),
               OfficeBigButton(
@@ -3754,11 +3807,11 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                   }
                 },
                 itemBuilder: (context) => const [
-                  PopupMenuItem(value: 'SUM', child: Text('SUM (جمع)')),
-                  PopupMenuItem(value: 'AVERAGE', child: Text('AVERAGE (میانگین)')),
-                  PopupMenuItem(value: 'COUNT', child: Text('COUNT (تعداد عددها)')),
-                  PopupMenuItem(value: 'MAX', child: Text('MAX (بیشترین)')),
-                  PopupMenuItem(value: 'MIN', child: Text('MIN (کمترین)')),
+                  PopupMenuItem(value: 'SUM', child: Text('Sum')),
+                  PopupMenuItem(value: 'AVERAGE', child: Text('Average')),
+                  PopupMenuItem(value: 'COUNT', child: Text('Count Numbers')),
+                  PopupMenuItem(value: 'MAX', child: Text('Max')),
+                  PopupMenuItem(value: 'MIN', child: Text('Min')),
                   PopupMenuDivider(),
                   PopupMenuItem(value: 'MORE', child: Text('More Functions…')),
                 ],
@@ -3815,9 +3868,9 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                   _openChartDialog(initialKind: kind);
                 },
                 itemBuilder: (context) => const [
-                  PopupMenuItem(value: 'bar', child: Text('ستونی (Column)')),
-                  PopupMenuItem(value: 'line', child: Text('خطی (Line)')),
-                  PopupMenuItem(value: 'pie', child: Text('دایره‌ای (Pie)')),
+                  PopupMenuItem(value: 'bar', child: Text('Column')),
+                  PopupMenuItem(value: 'line', child: Text('Line')),
+                  PopupMenuItem(value: 'pie', child: Text('Pie')),
                 ],
               ),
             ],
@@ -3975,11 +4028,11 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                 itemBuilder: (context) => const [
                   PopupMenuItem(
                     value: 'asc',
-                    child: Text('مرتب‌سازی A تا Z (صعودی)'),
+                    child: Text('Sort A to Z'),
                   ),
                   PopupMenuItem(
                     value: 'desc',
-                    child: Text('مرتب‌سازی Z تا A (نزولی)'),
+                    child: Text('Sort Z to A'),
                   ),
                 ],
               ),
@@ -4082,9 +4135,8 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                     enabled: _row > 0 || _column > 0,
                     child: Text(
                       _row == 0 && _column == 0
-                          ? 'Freeze Panes — اول یک خانهٔ پایین‌تر یا راست‌تر انتخاب کن'
-                          : 'Freeze Panes — ثابت‌شدن ${DualDate.persianDigits('$_row')} ردیف بالا و '
-                                '${DualDate.persianDigits('$_column')} ستون چپ',
+                          ? 'Freeze Panes (select a cell below or right of A1 first)'
+                          : 'Freeze Panes ($_row rows, $_column columns)',
                     ),
                   ),
                   CheckedPopupMenuItem(
@@ -4203,9 +4255,16 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     int row,
     int column,
     String value,
-  ) async {
-    await _saveCell(sheet, row, column, value);
+  ) {
+    // Saves run one after another so fast typing never loses a cell.
+    final next = _saveQueue.then(
+      (_) => _saveCell(sheet, row, column, value),
+    );
+    _saveQueue = next.catchError((Object _) {});
+    return next;
   }
+
+  Future<void> _saveQueue = Future<void>.value();
 
   String _cellName(int column, int row) {
     var name = '';
@@ -4214,7 +4273,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
       name = String.fromCharCode(65 + (value % 26)) + name;
       value = value ~/ 26 - 1;
     } while (value >= 0);
-    return '$name${DualDate.persianDigits('${row + 1}')}';
+    return '$name${row + 1}';
   }
 
   Future<void> _saveCell(
@@ -4233,12 +4292,12 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
         'column': column,
         'value': value,
       });
-      await _applyPatched(patched, 'خانه ذخیره شد');
+      await _applyPatched(patched, '');
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(const SnackBar(content: Text('ذخیره نشد')));
+      ).showSnackBar(const SnackBar(content: Text('Couldn\'t save changes')));
     }
   }
 
@@ -4259,6 +4318,8 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     } catch (_) {}
     if (!mounted) return;
     setState(() => _record = updated);
+    // Like Excel, successful edits are silent; only real messages are shown.
+    if (message.isEmpty) return;
     ScaffoldMessenger.of(
       context,
     ).showSnackBar(SnackBar(content: Text(message)));
@@ -4276,12 +4337,12 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
         'column': _column,
         'value': '',
       });
-      await _applyPatched(patched, 'خانه پاک شد');
+      await _applyPatched(patched, '');
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(const SnackBar(content: Text('ذخیره نشد')));
+      ).showSnackBar(const SnackBar(content: Text('Couldn\'t save changes')));
     }
   }
 
@@ -4290,19 +4351,18 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('حذف ردیف'),
+        title: const Text('Delete Row'),
         content: Text(
-          'ردیف ${DualDate.persianDigits('${_row + 1}')} حذف شود؟ '
-          'ردیف‌های پایین‌تر یک شماره بالا می‌آیند.',
+          'Delete row ${_row + 1}? Rows below will shift up.',
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('انصراف'),
+            child: const Text('Cancel'),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('حذف'),
+            child: const Text('Delete'),
           ),
         ],
       ),
@@ -4321,8 +4381,8 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text(
-              'این برگه فرمول، خانهٔ ادغام‌شده یا جدول دارد؛ '
-              'حذف ردیف را در اکسل انجام دهید.',
+              'This sheet has formulas, merged cells or tables; '
+              'deleting rows is not supported on it.',
             ),
           ),
         );
@@ -4330,13 +4390,13 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
       }
       await _applyPatched(
         (result['bytes'] as List).cast<int>(),
-        'ردیف حذف شد',
+        '',
       );
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(const SnackBar(content: Text('ذخیره نشد')));
+      ).showSnackBar(const SnackBar(content: Text('Couldn\'t save changes')));
     }
   }
 
@@ -4353,7 +4413,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     if (!mounted) return;
     setState(() => _record = updated);
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('نسخهٔ جدید جایگزین شد')),
+      const SnackBar(content: Text('File replaced')),
     );
   }
 
@@ -4370,13 +4430,13 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
         actions: [
           if (_canEdit && !_editing)
             IconButton(
-              tooltip: 'حالت ویرایش',
+              tooltip: 'Edit',
               onPressed: () => setState(() => _editing = true),
               icon: const Icon(Icons.edit_outlined, size: 20),
             ),
           if (_editing)
             IconButton(
-              tooltip: 'پایان ویرایش',
+              tooltip: 'Done',
               onPressed: () => setState(() => _editing = false),
               icon: const Icon(
                 Icons.check_circle,
@@ -4385,17 +4445,17 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
               ),
             ),
           IconButton(
-            tooltip: 'جایگزینی با نسخهٔ جدید',
+            tooltip: 'Replace File…',
             onPressed: _replaceVersion,
             icon: const Icon(Icons.sync, size: 20),
           ),
           IconButton(
-            tooltip: 'باز کردن در برنامهٔ اصلی',
+            tooltip: 'Open in Another App',
             onPressed: _openExternal,
             icon: const Icon(Icons.open_in_new, size: 20),
           ),
           PopupMenuButton<String>(
-            tooltip: 'گزینه‌های بیشتر',
+            tooltip: 'More Options',
             icon: const Icon(Icons.more_vert, size: 20),
             onSelected: (value) async {
               if (value == 'project') {
@@ -4409,7 +4469,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                   children: [
                     Icon(Icons.drive_file_move_outline, size: 18),
                     SizedBox(width: 8),
-                    Text('انتقال به پروژه…'),
+                    Text('Move to Project…'),
                   ],
                 ),
               ),
@@ -4438,7 +4498,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                     const SizedBox(width: 6),
                     Expanded(
                       child: Text(
-                        'فیلتر ستون ${_columnLabel(_filterColumn ?? _column)} شامل «$_filterText»',
+                        'Filter: column ${_columnLabel(_filterColumn ?? _column)} contains "$_filterText"',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(fontSize: 12),
@@ -4449,7 +4509,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                         _filterColumn = null;
                         _filterText = '';
                       }),
-                      child: const Text('پاک کردن'),
+                      child: const Text('Clear'),
                     ),
                   ],
                 ),
@@ -4495,9 +4555,9 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                 child: Padding(
                   padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
                   child: XlsxViewer(
-                    key: ValueKey(
-                      '${_record.id}-${_record.storedPath}-${_record.size}',
-                    ),
+                    // Stable key: saving a cell must not rebuild the grid from
+                    // scratch (that reset the selection, sheet and scroll).
+                    key: ValueKey('xlsx-${_record.id}'),
                     record: _record,
                     height: null,
                   maxRows: 5000,

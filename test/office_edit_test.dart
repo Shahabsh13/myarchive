@@ -659,4 +659,22 @@ void main() {
     expect(rows[0][0], 'فاکتور');
     expect(rows[2], ['تهران', 'شمال', '5']);
   });
+
+  test('a value typed in B5 of an empty sheet stays in B5', () {
+    final blank = createBlankXlsx();
+    final patched = patchXlsxCell(<String, dynamic>{
+      'bytes': blank,
+      'sheet': 0,
+      'row': 4,
+      'column': 1,
+      'value': 'hello',
+    });
+    final sheets = parseXlsxTables(<String, dynamic>{'bytes': patched});
+    expect(sheets.first['name'], 'Sheet1');
+    final rows = (sheets.first['rows'] as List).cast<List<String>>();
+    expect(rows.length, 5);
+    expect(rows[0], isEmpty);
+    expect(rows[4][1], 'hello');
+    expect(rows[4][0], '');
+  });
 }

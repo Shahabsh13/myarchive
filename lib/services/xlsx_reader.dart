@@ -43,7 +43,7 @@ List<Map<String, dynamic>> parseXlsxTables(Map<String, dynamic> args) {
     final relsPath = 'xl/worksheets/_rels/${paths[i].split('/').last}.rels';
     final relsBytes = entries[relsPath];
     result.add({
-      'name': i < names.length ? names[i] : 'شیت ${i + 1}',
+      'name': i < names.length ? names[i] : 'Sheet${i + 1}',
       'rows': parsed.rows,
       'total': parsed.total,
       'styles': parsed.styles,
@@ -109,12 +109,17 @@ _ParsedSheet _sheetRows(
   for (final rowMatch
       in RegExp(r'<row\b([^>]*)>(.*?)</row>', dotAll: true).allMatches(xml)) {
     total++;
-    if (rows.length >= maxRows) continue;
     final rowAttrs = rowMatch.group(1) ?? '';
     final rowNumber = int.tryParse(
           RegExp(r'\br="(\d+)"').firstMatch(rowAttrs)?.group(1) ?? '',
         ) ??
-        total;
+        rows.length + 1;
+    if (rowNumber > maxRows || rowNumber < rows.length + 1) continue;
+    // Rows that are missing from the XML are empty rows; keep every row at
+    // its real index so a cell typed in row 5 is not shown in row 1.
+    while (rows.length < rowNumber - 1) {
+      rows.add(<String>[]);
+    }
 
     final cells = <String>[];
     for (final cell in RegExp(r'<c\b([^>]*?)(?:/>|>(.*?)</c>)', dotAll: true)
@@ -126,6 +131,7 @@ _ParsedSheet _sheetRows(
       var column = reference == null ? cells.length : _columnIndex(reference.group(1)!);
       if (column < 0) column = cells.length;
       if (column >= maxColumns) continue;
+      if (column < cells.length) continue;
       while (cells.length < column) {
         cells.add('');
       }

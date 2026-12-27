@@ -781,7 +781,7 @@ List<int> createBlankXlsx([DateTime? now]) {
     'xl/workbook.xml': '$head<workbook '
         'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
         'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
-        '<sheets><sheet name="برگهٔ ۱" sheetId="1" r:id="rId1"/></sheets>'
+        '<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>'
         '</workbook>',
     'xl/_rels/workbook.xml.rels': '$head<Relationships '
         'xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
@@ -809,7 +809,7 @@ List<int> createBlankXlsx([DateTime? now]) {
         '</styleSheet>',
     'xl/worksheets/sheet1.xml': '$head<worksheet '
         'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-        '<sheetViews><sheetView rightToLeft="1" workbookViewId="0"/>'
+        '<sheetViews><sheetView workbookViewId="0"/>'
         '</sheetViews><sheetData/></worksheet>',
   };
   final archive = Archive();
