@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../../services/formula_engine.dart';
 import 'selection.dart';
+import 'sheet_ops.dart' show CfOverlay;
 import 'workbook_model.dart';
 
 /// Excel's colors.
@@ -217,6 +218,21 @@ abstract class GridSource {
 
   /// Ranges of the formula being typed, drawn in color like Excel.
   List<(CellRange, Color)> get referenceHighlights;
+
+  /// Conditional formatting of a cell (`A1` key), or null.
+  CfOverlay? cfAt(String key);
+
+  /// Trace Precedents/Dependents arrows: from cell → to cell.
+  List<(int, int, int, int)> get traceArrows;
+
+  /// The fill handle drag preview, or null.
+  CellRange? get fillPreview;
+
+  /// Whether the fill handle square is shown (editing).
+  bool get showFillHandle;
+
+  /// The cell that shows a validation list button, or null.
+  (int, int)? get dropdownCell;
 }
 
 /// Display text of a stored cell value under its number format.
@@ -361,17 +377,22 @@ class GridPainter extends CustomPainter {
     if (l.showHeadings) _paintHeaders(canvas, size, mc0, mc1, mr0, mr1, fc1, fr1);
   }
 
-  TextStyle _cellTextStyle(Map<String, dynamic>? style, bool link) {
+  TextStyle _cellTextStyle(Map<String, dynamic>? style, bool link, [CfOverlay? cf]) {
     final l = src.layout;
     final pt = (style?['fontSize'] as num?)?.toDouble() ?? 11;
+    final strike = cf?.strike ?? style?['strike'] == true;
+    final underline = style?['underline'] == true || link;
     return TextStyle(
       fontSize: pt * l.scale,
       height: 1.15,
       fontFamily: style?['fontFamily'] as String?,
-      color: link ? const Color(0xFF0563C1) : (hexToColor(style?['color']) ?? Colors.black),
-      fontWeight: style?['bold'] == true ? FontWeight.w700 : FontWeight.w400,
-      fontStyle: style?['italic'] == true ? FontStyle.italic : FontStyle.normal,
-      decoration: (style?['underline'] == true || link) ? TextDecoration.underline : TextDecoration.none,
+      color: link ? const Color(0xFF0563C1) : (hexToColor(cf?.color) ?? hexToColor(style?['color']) ?? Colors.black),
+      fontWeight: (cf?.bold ?? style?['bold'] == true) ? FontWeight.w700 : FontWeight.w400,
+      fontStyle: (cf?.italic ?? style?['italic'] == true) ? FontStyle.italic : FontStyle.normal,
+      decoration: TextDecoration.combine([
+        if (underline) TextDecoration.underline,
+        if (strike) TextDecoration.lineThrough,
+      ]),
       decorationColor: link ? const Color(0xFF0563C1) : null,
     );
   }
@@ -430,6 +451,35 @@ class GridPainter extends CustomPainter {
       canvas.drawRect(_m(rect.deflate(0.5)), fillPaint..color = fill);
     }
 
+    // Data bars.
+    for (var d = r0; d <= r1; d++) {
+      final row = l.rowOf(d);
+      final y0 = l.yOf(d, sy);
+      final y1 = l.yOf(d + 1, sy);
+      if (y1 - y0 <= 0) continue;
+      for (var c = c0; c <= c1; c++) {
+        final cf = src.cfAt(cellName(row, c));
+        final bar = cf?.bar;
+        if (bar == null) continue;
+        final x0 = l.xOf(c, sx);
+        final x1 = l.xOf(c + 1, sx);
+        final inner = Rect.fromLTRB(x0 + 1.5, y0 + 2, x0 + 1.5 + (x1 - x0 - 3) * bar, y1 - 2);
+        final color = hexToColor(cf!.barColor) ?? const Color(0xFF638EC6);
+        canvas.drawRect(
+          _m(inner),
+          Paint()
+            ..shader = LinearGradient(colors: [color, color.withValues(alpha: 0.25)]).createShader(_m(inner)),
+        );
+        canvas.drawRect(
+          _m(inner),
+          Paint()
+            ..color = color
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 0.8,
+        );
+      }
+    }
+
     // Text, with overflow into empty neighbors.
     for (var d = r0; d <= r1; d++) {
       final row = l.rowOf(d);
@@ -457,25 +507,187 @@ class GridPainter extends CustomPainter {
       _drawText(canvas, m.top, m.left, -1, text, rect, allowOverflow: false, maxCol: 0, minCol: 0);
     }
 
-    // Borders.
-    final border = Paint()
-      ..color = const Color(0xFF404040)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1;
+    // Borders, per side with Excel's line styles.
     for (var d = r0; d <= r1; d++) {
       final row = l.rowOf(d);
       for (var c = c0; c <= c1; c++) {
         final style = sheet.style(row, c);
-        if (style?['border'] != true) continue;
+        final cf = src.cfAt(cellName(row, c));
+        final sides = style?['borders'] as Map?;
+        if (sides == null && cf?.borderColor == null) continue;
         final merge = sheet.mergeAt(row, c);
         final rect = merge != null
             ? _rangeRect(merge)
             : Rect.fromLTRB(l.xOf(c, sx), l.yOf(d, sy), l.xOf(c + 1, sx), l.yOf(d + 1, sy));
-        if (rect == null) continue;
-        canvas.drawRect(_m(rect.deflate(0.5)), border);
+        if (rect == null || rect.width <= 0) continue;
+        if (merge != null && (merge.top != row || merge.left != c)) {
+          // Merged ranges take the borders of their edge cells.
+          final onEdge = row == merge.top || row == merge.bottom || c == merge.left || c == merge.right;
+          if (!onEdge) continue;
+        }
+        if (cf?.borderColor != null) {
+          final paint = Paint()
+            ..color = hexToColor(cf!.borderColor) ?? Colors.black
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1;
+          canvas.drawRect(_m(rect.deflate(0.5)), paint);
+        }
+        if (sides == null) continue;
+        final cellRect = Rect.fromLTRB(l.xOf(c, sx), l.yOf(d, sy), l.xOf(c + 1, sx), l.yOf(d + 1, sy));
+        for (final entry in sides.entries) {
+          final side = entry.value as Map;
+          final kind = side['style'] as String? ?? 'thin';
+          final color = hexToColor(side['color']) ?? Colors.black;
+          final r = merge == null ? rect : cellRect;
+          if (merge != null) {
+            if (entry.key == 'top' && row != merge.top) continue;
+            if (entry.key == 'bottom' && row != merge.bottom) continue;
+            if (entry.key == 'left' && c != merge.left) continue;
+            if (entry.key == 'right' && c != merge.right) continue;
+          }
+          switch (entry.key) {
+            case 'top':
+              _borderLine(canvas, Offset(r.left, r.top), Offset(r.right, r.top), kind, color, true);
+            case 'bottom':
+              _borderLine(canvas, Offset(r.left, r.bottom), Offset(r.right, r.bottom), kind, color, true);
+            case 'left':
+              _borderLine(canvas, Offset(r.left, r.top), Offset(r.left, r.bottom), kind, color, false);
+            case 'right':
+              _borderLine(canvas, Offset(r.right, r.top), Offset(r.right, r.bottom), kind, color, false);
+          }
+        }
+      }
+    }
+
+    // Note indicators (red triangle), filter buttons and validation lists.
+    final filter = sheet.autoFilter;
+    for (var d = r0; d <= r1; d++) {
+      final row = l.rowOf(d);
+      final y0 = l.yOf(d, sy);
+      final y1 = l.yOf(d + 1, sy);
+      if (y1 - y0 <= 0) continue;
+      for (var c = c0; c <= c1; c++) {
+        final x0 = l.xOf(c, sx);
+        final x1 = l.xOf(c + 1, sx);
+        if (x1 - x0 <= 0) continue;
+        if (sheet.notes.isNotEmpty && sheet.note(row, c) != null) {
+          final t = 6.0 * l.scale;
+          final path = Path()
+            ..moveTo(_mx(x1 - t), y0)
+            ..lineTo(_mx(x1), y0)
+            ..lineTo(_mx(x1), y0 + t)
+            ..close();
+          canvas.drawPath(path, Paint()..color = const Color(0xFFC00000));
+        }
+        if (filter != null && row == filter.range.top && c >= filter.range.left && c <= filter.range.right) {
+          final active = filter.columns[c - filter.range.left]?.isActive ?? false;
+          _filterButton(canvas, Rect.fromLTRB(x0, y0, x1, y1), active);
+        }
+      }
+    }
+    final dropdown = src.dropdownCell;
+    if (dropdown != null) {
+      final d = l.displayOf(dropdown.$1);
+      if (d >= r0 && d <= r1 && dropdown.$2 >= c0 && dropdown.$2 <= c1) {
+        final x1 = l.xOf(dropdown.$2 + 1, sx);
+        final y0 = l.yOf(d, sy);
+        final y1 = l.yOf(d + 1, sy);
+        final size = (y1 - y0).clamp(14.0, 26.0);
+        _dropdownBox(canvas, Rect.fromLTWH(x1 + 1, y0, size, y1 - y0), false);
       }
     }
     canvas.restore();
+  }
+
+  /// One border side in Excel's style.
+  void _borderLine(Canvas canvas, Offset a, Offset b, String kind, Color color, bool horizontal) {
+    double width;
+    switch (kind) {
+      case 'medium' || 'mediumDashed' || 'mediumDashDot' || 'mediumDashDotDot' || 'slantDashDot':
+        width = 2;
+      case 'thick':
+        width = 3;
+      case 'hair':
+        width = 0.6;
+      default:
+        width = 1;
+    }
+    final paint = Paint()
+      ..color = color
+      ..strokeWidth = width
+      ..style = PaintingStyle.stroke;
+    final p1 = Offset(_mx(a.dx), a.dy);
+    final p2 = Offset(_mx(b.dx), b.dy);
+    if (kind == 'double') {
+      final o = horizontal ? const Offset(0, 1.2) : const Offset(1.2, 0);
+      canvas.drawLine(p1 - o, p2 - o, paint..strokeWidth = 0.8);
+      canvas.drawLine(p1 + o, p2 + o, paint);
+      return;
+    }
+    List<double>? dash;
+    if (kind.contains('DashDotDot')) {
+      dash = [6, 2, 2, 2, 2, 2];
+    } else if (kind.contains('DashDot')) {
+      dash = [6, 2, 2, 2];
+    } else if (kind.contains('dashed') || kind == 'mediumDashed') {
+      dash = [4, 2];
+    } else if (kind == 'dotted' || kind == 'hair') {
+      dash = [1, 1.5];
+    }
+    if (dash == null) {
+      canvas.drawLine(p1, p2, paint);
+      return;
+    }
+    final total = (p2 - p1).distance;
+    final dir = (p2 - p1) / (total == 0 ? 1 : total);
+    var pos = 0.0;
+    var i = 0;
+    while (pos < total) {
+      final len = dash[i % dash.length];
+      if (i.isEven) canvas.drawLine(p1 + dir * pos, p1 + dir * math.min(total, pos + len), paint);
+      pos += len;
+      i++;
+    }
+  }
+
+  void _filterButton(Canvas canvas, Rect cell, bool active) {
+    final size = math.min(cell.height - 2, 18.0 * src.layout.scale);
+    if (size < 8 || cell.width < size + 2) return;
+    _dropdownBox(canvas, Rect.fromLTWH(cell.right - size - 1, cell.bottom - size - 1, size, size), active);
+  }
+
+  void _dropdownBox(Canvas canvas, Rect box, bool active) {
+    final r = _m(box);
+    canvas.drawRect(r, Paint()..color = const Color(0xFFF7F7F7));
+    canvas.drawRect(
+      r,
+      Paint()
+        ..color = const Color(0xFFA6A6A6)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1,
+    );
+    final cx = r.center.dx, cy = r.center.dy;
+    final t = r.width * 0.22;
+    final ink = Paint()..color = const Color(0xFF444444);
+    if (active) {
+      // Funnel: the column is filtered.
+      final path = Path()
+        ..moveTo(cx - t * 1.2, cy - t)
+        ..lineTo(cx + t * 1.2, cy - t)
+        ..lineTo(cx + t * 0.25, cy + t * 0.1)
+        ..lineTo(cx + t * 0.25, cy + t * 1.2)
+        ..lineTo(cx - t * 0.25, cy + t * 0.9)
+        ..lineTo(cx - t * 0.25, cy + t * 0.1)
+        ..close();
+      canvas.drawPath(path, ink);
+    } else {
+      final path = Path()
+        ..moveTo(cx - t, cy - t * 0.45)
+        ..lineTo(cx + t, cy - t * 0.45)
+        ..lineTo(cx, cy + t * 0.6)
+        ..close();
+      canvas.drawPath(path, ink);
+    }
   }
 
   Color? _fillFor(int row, int column, String query) {
@@ -484,6 +696,8 @@ class GridPainter extends CustomPainter {
       final value = sheet.value(row, column).toLowerCase();
       if (value.isNotEmpty && value.contains(query)) return kFindHighlight;
     }
+    final cf = src.cfAt(cellName(row, column));
+    if (cf?.fill != null) return hexToColor(cf!.fill);
     return hexToColor(sheet.style(row, column)?['fill']);
   }
 
@@ -499,7 +713,7 @@ class GridPainter extends CustomPainter {
       final link = sheet.link(row, column);
       return (link == null || link.isEmpty) ? null : link;
     }
-    if (src.showFormulas) return value;
+    if (src.showFormulas || sheet.textCells.contains(cellName(row, column))) return value;
     return formatCellDisplay(value, sheet.style(row, column));
   }
 
@@ -544,11 +758,18 @@ class GridPainter extends CustomPainter {
     final link = sheet.link(row, column);
     final hasLink = link != null && link.isNotEmpty;
     final raw = sheet.value(row, column);
-    final value = parseCellValue(raw);
+    final isText = sheet.textCells.contains(cellName(row, column));
+    final value = isText ? raw : parseCellValue(raw);
     final isNumber = !src.showFormulas && value is double;
     final centered = value is bool || value is FormulaError;
-    final textStyle = _cellTextStyle(style, hasLink);
+    final textStyle = _cellTextStyle(style, hasLink, src.cfAt(cellName(row, column)));
+    final indent = ((style?['indent'] as num?)?.toDouble() ?? 0) * 9 * l.scale;
     final pad = 2.5 * l.scale;
+    final rotation = (style?['rotation'] as num?)?.toInt() ?? 0;
+    if (rotation != 0 && !src.showFormulas) {
+      _drawRotated(canvas, text, textStyle, cell, rotation);
+      return;
+    }
     final wrap = style?['wrap'] == true;
     final direction = _isRtlText(text) ? TextDirection.rtl : TextDirection.ltr;
     // Logical alignment: -1 start, 0 center, 1 end.
@@ -622,9 +843,9 @@ class GridPainter extends CustomPainter {
     final span = Rect.fromLTRB(spanLeft, cell.top, spanRight, cell.bottom);
     double tx;
     if (align == -1) {
-      tx = span.left + pad;
+      tx = span.left + pad + indent;
     } else if (align == 1) {
-      tx = span.right - pad - painter.width;
+      tx = span.right - pad - painter.width - indent;
     } else {
       tx = (cell.left + cell.right) / 2 - painter.width / 2;
     }
@@ -643,6 +864,26 @@ class GridPainter extends CustomPainter {
     canvas.clipRect(_m(span));
     final screenX = _rtl ? _w - (tx + painter.width) : tx;
     painter.paint(canvas, Offset(screenX, ty));
+    canvas.restore();
+  }
+
+  /// Text turned by Excel's textRotation (1-90 up, 91-180 down, 255 stacked).
+  void _drawRotated(Canvas canvas, String text, TextStyle style, Rect cell, int rotation) {
+    final painter = _textCache.get(text, style, null, TextDirection.ltr);
+    double angle;
+    if (rotation == 255) {
+      angle = -math.pi / 2;
+    } else if (rotation <= 90) {
+      angle = -rotation * math.pi / 180;
+    } else {
+      angle = (rotation - 90) * math.pi / 180;
+    }
+    final r = _m(cell);
+    canvas.save();
+    canvas.clipRect(r);
+    canvas.translate(r.center.dx, r.center.dy);
+    canvas.rotate(angle);
+    painter.paint(canvas, Offset(-painter.width / 2, -painter.height / 2));
     canvas.restore();
   }
 
@@ -687,6 +928,19 @@ class GridPainter extends CustomPainter {
           ..style = PaintingStyle.stroke
           ..strokeWidth = 2,
       );
+      final preview = src.fillPreview;
+      if (preview != null) {
+        final pr = _rangeRect(preview);
+        if (pr != null) {
+          _dashedRect(canvas, _m(pr), const Color(0xFF555555));
+        }
+      }
+      if (src.showFillHandle) {
+        final c = Offset(_mx(rect.right), rect.bottom);
+        final sq = Rect.fromCenter(center: c + Offset(_rtl ? -12 : 12, 12), width: 11, height: 11);
+        canvas.drawRect(sq, Paint()..color = Colors.white);
+        canvas.drawRect(sq.deflate(1.5), Paint()..color = kExcelGreen);
+      }
       if (src.showHandles) {
         final fill = Paint()..color = Colors.white;
         final stroke = Paint()
@@ -700,9 +954,51 @@ class GridPainter extends CustomPainter {
         }
       }
     }
+    // Trace Precedents / Dependents arrows.
+    for (final (fr, fc, tr, tc) in src.traceArrows) {
+      final a = _rangeRect(CellRange.cell(fr, fc));
+      final b = _rangeRect(CellRange.cell(tr, tc));
+      if (a == null || b == null) continue;
+      final p1 = _m(a).center, p2 = _m(b).center;
+      final paint = Paint()
+        ..color = const Color(0xFF2E5CB8)
+        ..strokeWidth = 1.6;
+      canvas.drawCircle(p1, 3, paint);
+      canvas.drawLine(p1, p2, paint);
+      final dir = (p2 - p1);
+      final len = dir.distance;
+      if (len > 1) {
+        final u = dir / len;
+        final n = Offset(-u.dy, u.dx);
+        final head = Path()
+          ..moveTo(p2.dx, p2.dy)
+          ..lineTo((p2 - u * 9 + n * 4.5).dx, (p2 - u * 9 + n * 4.5).dy)
+          ..lineTo((p2 - u * 9 - n * 4.5).dx, (p2 - u * 9 - n * 4.5).dy)
+          ..close();
+        canvas.drawPath(head, paint);
+      }
+    }
     canvas.restore();
     // Keep the handles visible at the grid edges.
     if (l.headerHeight == 0 && l.headerWidth == 0) return;
+  }
+
+  void _dashedRect(Canvas canvas, Rect r, Color color) {
+    final paint = Paint()
+      ..color = color
+      ..strokeWidth = 1.5;
+    void dashed(Offset a, Offset b) {
+      final total = (b - a).distance;
+      final dir = (b - a) / (total == 0 ? 1 : total);
+      for (var pos = 0.0; pos < total; pos += 8) {
+        canvas.drawLine(a + dir * pos, a + dir * math.min(total, pos + 4), paint);
+      }
+    }
+
+    dashed(r.topLeft, r.topRight);
+    dashed(r.topRight, r.bottomRight);
+    dashed(r.bottomRight, r.bottomLeft);
+    dashed(r.bottomLeft, r.topLeft);
   }
 
   void _paintHeaders(Canvas canvas, Size size, int mc0, int mc1, int mr0, int mr1, int fc1, int fr1) {

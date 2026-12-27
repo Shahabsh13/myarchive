@@ -12,13 +12,14 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../core/services.dart';
 import '../../data/models/file_record.dart';
 import '../../services/formula_engine.dart';
-import '../../services/xlsx_reader.dart';
 import 'grid_painter.dart';
 import 'selection.dart';
+import 'sheet_ops.dart';
 import 'workbook_model.dart';
+import 'xlsx_io.dart';
 
 export 'selection.dart' show CellRange;
-export 'workbook_model.dart' show CellChange, SheetModel, WorkbookModel;
+export 'workbook_model.dart';
 
 /// Smallest and largest grid zoom (pinch or the VIEW tab buttons).
 const double kMinGridZoom = 0.5;
@@ -63,6 +64,21 @@ class XlsxGridController {
   /// Shows another sheet (applied after the next load when it is new).
   void showSheet(int index) => _state?._requestSheet(index);
 
+  /// Redraws after the workbook was changed directly (formats, structure).
+  void refresh() => _state?._refreshAll();
+
+  /// Puts another workbook in place (undo/redo) keeping the view.
+  void replaceWorkbook(WorkbookModel book) => _state?._replaceBook(book);
+
+  /// The selected floating object (chart, text box, picture) index, or null.
+  int? get selectedObject => _state?._selectedObject;
+
+  /// Selects a floating object (null clears).
+  void selectObject(int? index) => _state?._selectObject(index);
+
+  /// Zooms so the selection fills the view.
+  void zoomToSelection() => _state?._zoomToSelection();
+
   /// Commits whatever is being typed in the cell or the formula bar.
   void commitEditing() {
     final state = _state;
@@ -72,7 +88,7 @@ class XlsxGridController {
   }
 }
 
-enum _Drag { none, pan, pinch, handle, resizeColumn, resizeRow, range, columns, rows, reference }
+enum _Drag { none, pan, pinch, handle, fill, resizeColumn, resizeRow, range, columns, rows, reference }
 
 enum _HitKind { corner, columnHeader, rowHeader, cell }
 
@@ -110,15 +126,49 @@ class XlsxViewer extends StatefulWidget {
     this.initialSheet = 0,
     this.onAddSheet,
     this.zoomNotifier,
-    this.filterColumn,
-    this.filterText,
     this.findNotifier,
     this.showFormulas = false,
     this.freezeRows = 0,
     this.freezeColumns = 0,
     this.controller,
     this.dataVersion,
+    this.onBeforeChange,
+    this.onFill,
+    this.onFilterButton,
+    this.onValidationList,
+    this.onSheetTabLongPress,
+    this.onObjectsChanged,
+    this.objectBuilder,
+    this.traceArrows = const [],
+    this.onObjectSelected,
   });
+
+  /// A floating object was selected (index) or deselected (null).
+  final ValueChanged<int?>? onObjectSelected;
+
+  /// Called before an edit changes the workbook (for undo).
+  final VoidCallback? onBeforeChange;
+
+  /// The fill handle was dragged from [source] to [target].
+  final void Function(int sheet, CellRange source, CellRange target)? onFill;
+
+  /// A filter button in the AutoFilter header row was tapped.
+  final void Function(int sheet, int column, Offset globalPosition)? onFilterButton;
+
+  /// The list button of a validated cell was tapped.
+  final void Function(int sheet, int row, int column)? onValidationList;
+
+  /// A sheet tab was long-pressed.
+  final void Function(int index, Offset globalPosition)? onSheetTabLongPress;
+
+  /// A floating object was moved or resized.
+  final VoidCallback? onObjectsChanged;
+
+  /// Draws a floating object (chart, text box, picture) at its size.
+  final Widget Function(BuildContext context, SheetObject object, int sheet)? objectBuilder;
+
+  /// Trace Precedents/Dependents arrows on the shown sheet.
+  final List<(int, int, int, int)> traceArrows;
 
   final FileRecord record;
   final int maxRows;
@@ -156,9 +206,6 @@ class XlsxViewer extends StatefulWidget {
   /// Grid zoom; pinch changes it too.
   final ValueNotifier<double>? zoomNotifier;
 
-  /// View-only filter: show rows whose cell in this column contains the text.
-  final int? filterColumn;
-  final String? filterText;
 
   /// Find requests: selects the next cell containing the text.
   final ValueNotifier<String?>? findNotifier;
@@ -197,10 +244,15 @@ class _XlsxViewerState extends State<XlsxViewer>
   double _scrollY = 0;
   double _zoom = 1.0;
   final ValueNotifier<int> _repaint = ValueNotifier<int>(0);
-  int _freezeRows = 0;
-  int _freezeColumns = 0;
-  bool _sheetRtl = false;
-  Uint8List? _bytes;
+  int get _freezeRows => _book == null ? 0 : sheet.freezeRows;
+  int get _freezeColumns => _book == null ? 0 : sheet.freezeColumns;
+  bool get _sheetRtl => _book != null && sheet.rtl;
+  Map<String, CfOverlay>? _cfCache;
+  CellRange? _fillPreview;
+  int? _selectedObject;
+  Offset? _objectDragStart;
+  Anchor? _objectStartAnchor;
+  bool _objectResizing = false;
   int _extraRows = 0;
   int _extraCols = 0;
   GridLayout? _layoutCache;
@@ -254,8 +306,6 @@ class _XlsxViewerState extends State<XlsxViewer>
   void initState() {
     super.initState();
     _sheet = widget.initialSheet;
-    _freezeRows = widget.freezeRows;
-    _freezeColumns = widget.freezeColumns;
     _zoom = (widget.zoomNotifier?.value ?? 1.0).clamp(kMinGridZoom, kMaxGridZoom).toDouble();
     widget.zoomNotifier?.addListener(_onExternalZoom);
     widget.findNotifier?.addListener(_onFindRequest);
@@ -313,9 +363,9 @@ class _XlsxViewerState extends State<XlsxViewer>
       reload = a.storedPath != b.storedPath || a.size != b.size;
     }
     if (reload) _load();
-    if (oldWidget.filterColumn != widget.filterColumn ||
-        oldWidget.filterText != widget.filterText ||
-        oldWidget.showHeadings != widget.showHeadings) {
+    if (oldWidget.showHeadings != widget.showHeadings ||
+        oldWidget.showGrid != widget.showGrid ||
+        oldWidget.traceArrows != widget.traceArrows) {
       _invalidate();
     }
     if (oldWidget.editing && !widget.editing) {
@@ -333,26 +383,16 @@ class _XlsxViewerState extends State<XlsxViewer>
       final file = await Services.store.absolute(widget.record.storedPath);
       if (!await file.exists()) throw StateError('file missing');
       final bytes = await file.readAsBytes();
-      final sheets = await compute(parseXlsxTables, <String, dynamic>{
-        'bytes': bytes.toList(),
-        'maxRows': widget.maxRows,
-        'maxColumns': widget.maxColumns,
-      });
-      final sheetIndex = sheets.isEmpty ? 0 : _sheet.clamp(0, sheets.length - 1);
-      Map<String, dynamic> view = const <String, dynamic>{};
-      try {
-        view = await compute(readXlsxSheetView, <String, dynamic>{
-          'bytes': bytes.toList(),
-          'sheet': sheetIndex,
-        });
-      } catch (_) {}
+      final book = await compute(decodeXlsx, bytes);
+      final sheets = book.sheets;
       if (!mounted) return;
+      var sheetIndex = sheets.isEmpty ? 0 : _sheet.clamp(0, sheets.length - 1);
+      if (_book == null && widget.initialSheet == 0 && book.activeTab < sheets.length) sheetIndex = book.activeTab;
       setState(() {
-        _book = WorkbookModel.fromParsed(sheets);
-        _bytes = bytes;
+        _book = book;
         _error = null;
         _sheet = sheetIndex;
-        if (view.isNotEmpty) _applyView(view);
+        _selectedObject = null;
         _invalidate();
       });
       _notifySelection();
@@ -367,12 +407,6 @@ class _XlsxViewerState extends State<XlsxViewer>
     }
   }
 
-  void _applyView(Map<String, dynamic> view) {
-    _freezeRows = (view['freezeRows'] as int?) ?? (view['freezeTop'] == true ? 1 : 0);
-    _freezeColumns = (view['freezeColumns'] as int?) ?? (view['freezeColumn'] == true ? 1 : 0);
-    _sheetRtl = view['rtl'] == true;
-  }
-
   int? _pendingSheet;
 
   void _requestSheet(int index) {
@@ -384,20 +418,52 @@ class _XlsxViewerState extends State<XlsxViewer>
     }
   }
 
-  Future<void> _readSheetView(int sheet) async {
-    final bytes = _bytes;
-    if (bytes == null) return;
-    try {
-      final view = await compute(readXlsxSheetView, <String, dynamic>{
-        'bytes': bytes.toList(),
-        'sheet': sheet,
-      });
-      if (!mounted || _sheet != sheet) return;
-      setState(() {
-        _applyView(view);
-        _invalidate();
-      });
-    } catch (_) {}
+  void _refreshAll() {
+    if (_book == null) return;
+    if (_sheet >= _book!.sheets.length) _sheet = _book!.sheets.length - 1;
+    _syncFormulaBar();
+    _invalidate();
+    if (mounted) setState(() {});
+  }
+
+  void _replaceBook(WorkbookModel book) {
+    _commitEdit();
+    setState(() {
+      _book = book;
+      if (_sheet >= book.sheets.length) _sheet = book.sheets.length - 1;
+      _selectedObject = null;
+      _formulaSyncedRef = '';
+      _invalidate();
+    });
+    _notifySelection();
+  }
+
+  void _selectObject(int? index) {
+    setState(() => _selectedObject = index);
+    widget.onObjectSelected?.call(index);
+  }
+
+  void _zoomToSelection() {
+    final l = layout;
+    if (_viewport == Size.zero) return;
+    final rect = _rangeRectLogical(_range);
+    if (rect == null) return;
+    final scaleNow = l.scale;
+    final width = rect.width / scaleNow, height = rect.height / scaleNow;
+    final availW = _viewport.width - l.headerWidth - 8;
+    final availH = _viewport.height - l.headerHeight - 8;
+    if (width <= 0 || height <= 0) return;
+    final target = math.min(availW / width, availH / height) / kBaseScale;
+    _setZoom(target.clamp(kMinGridZoom, kMaxGridZoom).toDouble());
+    _ensureVisible(_range.top, _range.left);
+  }
+
+  Rect? _rangeRectLogical(CellRange r) {
+    final l = layout;
+    final dTop = l.displayAtOrAfter(r.top);
+    final dBottom = l.displayAtOrBefore(r.bottom);
+    if (dBottom < dTop) return null;
+    return Rect.fromLTRB(l.colStart(r.left), l.rowStart(dTop), l.colStart(r.right + 1), l.rowStart(dBottom + 1));
   }
 
   // ---------------------------------------------------------------------
@@ -427,7 +493,32 @@ class _XlsxViewerState extends State<XlsxViewer>
   int get activeColumn => _activeCol;
 
   @override
-  bool get showGrid => widget.showGrid;
+  bool get showGrid => widget.showGrid && (_book == null || sheet.showGridLines);
+
+  @override
+  CfOverlay? cfAt(String key) {
+    final book = _book;
+    if (book == null || sheet.cfRules.isEmpty) return null;
+    _cfCache ??= computeConditionalFormats(book, _sheet.clamp(0, book.sheets.length - 1));
+    return _cfCache![key];
+  }
+
+  @override
+  List<(int, int, int, int)> get traceArrows => widget.traceArrows;
+
+  @override
+  CellRange? get fillPreview => _fillPreview;
+
+  @override
+  bool get showFillHandle => widget.editing && widget.onFill != null && _editingRow == null && _selectedObject == null;
+
+  @override
+  (int, int)? get dropdownCell {
+    if (!widget.editing || _book == null) return null;
+    final rule = sheet.validationAt(_activeRow, _activeCol);
+    if (rule == null || rule.type != 'list' || !rule.inCellDropdown) return null;
+    return (_activeRow, _activeCol);
+  }
 
   @override
   bool get showFormulas => widget.showFormulas;
@@ -467,6 +558,7 @@ class _XlsxViewerState extends State<XlsxViewer>
 
   void _invalidate() {
     _layoutCache = null;
+    _cfCache = null;
     if (mounted) _repaint.value++;
   }
 
@@ -478,12 +570,10 @@ class _XlsxViewerState extends State<XlsxViewer>
     final rows = _rowCount;
     final columns = _colCount;
     List<int>? display;
-    final filterColumn = widget.filterColumn;
-    final filterText = widget.filterText?.trim().toLowerCase() ?? '';
-    if (filterColumn != null && filterText.isNotEmpty) {
+    if (s.hiddenRows.isNotEmpty) {
       display = [
         for (var r = 0; r < rows; r++)
-          if (s.value(r, filterColumn).toLowerCase().contains(filterText)) r,
+          if (!s.hiddenRows.contains(r)) r,
       ];
     }
     final defaultCol = s.defaultColWidth == null ? kDefaultColumnPx : excelWidthToPx(s.defaultColWidth!);
@@ -492,6 +582,7 @@ class _XlsxViewerState extends State<XlsxViewer>
       columnCount: columns,
       rowCount: rows,
       columnPx: (c) {
+        if (s.hiddenCols.contains(c)) return 0;
         final w = s.colWidths[c];
         return w == null ? defaultCol : excelWidthToPx(w);
       },
@@ -501,7 +592,7 @@ class _XlsxViewerState extends State<XlsxViewer>
       },
       displayRows: display,
       scale: kBaseScale * _zoom,
-      showHeadings: widget.showHeadings,
+      showHeadings: widget.showHeadings && s.showHeadings,
       frozenRows: math.min(_freezeRows, display?.length ?? rows),
       frozenColumns: math.min(_freezeColumns, columns),
       rtl: _sheetRtl,
@@ -672,6 +763,32 @@ class _XlsxViewerState extends State<XlsxViewer>
   void _applyInputs(int sheetIndex, Map<(int, int), String> inputs) {
     final book = _book;
     if (book == null || inputs.isEmpty) return;
+    // Protected sheet: locked cells cannot change.
+    if (book.sheets[sheetIndex].protection.on &&
+        inputs.keys.any((cell) => book.isCellLocked(sheetIndex, cell.$1, cell.$2))) {
+      _showProtectedMessage();
+      _syncFormulaBarNow();
+      return;
+    }
+    // Data validation on a typed single cell.
+    if (inputs.length == 1) {
+      final (row, column) = inputs.keys.first;
+      final rule = validateInput(book, sheetIndex, row, column, inputs.values.first);
+      if (rule != null) {
+        _confirmInvalid(rule).then((accept) {
+          if (accept && mounted) _commitInputs(sheetIndex, inputs);
+          if (!accept) _syncFormulaBarNow();
+        });
+        return;
+      }
+    }
+    _commitInputs(sheetIndex, inputs);
+  }
+
+  void _commitInputs(int sheetIndex, Map<(int, int), String> inputs) {
+    final book = _book;
+    if (book == null) return;
+    widget.onBeforeChange?.call();
     final changes = book.setCells(sheetIndex, inputs);
     if (!_disposed) {
       _invalidate();
@@ -685,6 +802,63 @@ class _XlsxViewerState extends State<XlsxViewer>
         widget.onEditCell?.call(sheetIndex, cell.$1, cell.$2, value);
       });
     }
+  }
+
+  void _syncFormulaBarNow() {
+    _formulaSyncedRef = '';
+    _formulaStartText = sheet.input(_activeRow, _activeCol);
+    if (!_formulaFocus.hasFocus) _formulaController.text = _formulaStartText;
+    if (mounted) setState(() {});
+  }
+
+  void _showProtectedMessage() {
+    if (!mounted) return;
+    showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Microsoft Excel'),
+        content: const Text(
+          'The cell or chart you\'re trying to change is on a protected sheet. '
+          'To make a change, unprotect the sheet (REVIEW > Unprotect Sheet).',
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('OK'))],
+      ),
+    );
+  }
+
+  /// Excel's validation alert: Stop refuses, Warning asks, Information informs.
+  Future<bool> _confirmInvalid(DvRule rule) async {
+    if (!mounted) return false;
+    final title = rule.errorTitle.isEmpty ? 'Microsoft Excel' : rule.errorTitle;
+    final message = rule.error.isEmpty
+        ? 'This value doesn\'t match the data validation restrictions defined for this cell.'
+        : rule.error;
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        icon: Icon(
+          rule.errorStyle == 'stop' ? Icons.cancel : (rule.errorStyle == 'warning' ? Icons.warning_amber : Icons.info_outline),
+          color: rule.errorStyle == 'stop' ? Colors.red : (rule.errorStyle == 'warning' ? Colors.orange : Colors.blue),
+        ),
+        title: Text(title),
+        content: Text(rule.errorStyle == 'warning' ? '$message\n\nContinue?' : message),
+        actions: switch (rule.errorStyle) {
+          'warning' => [
+              TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('No')),
+              FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('Yes')),
+            ],
+          'information' => [
+              TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('Cancel')),
+              FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('OK')),
+            ],
+          _ => [
+              TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('Retry')),
+              TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('Cancel')),
+            ],
+        },
+      ),
+    );
+    return result == true;
   }
 
   void _syncFormulaBar() {
@@ -992,9 +1166,57 @@ class _XlsxViewerState extends State<XlsxViewer>
 
   double _screenX(double logicalX) => _sheetRtl ? _viewport.width - logicalX : logicalX;
 
+  bool _fillHandleHit(Offset position) {
+    final l = layout;
+    final dBottom = l.displayAtOrBefore(_range.bottom);
+    final corner = Offset(_screenX(l.xOf(_range.right + 1, _scrollX)), l.yOf(dBottom + 1, _scrollY));
+    final square = corner + Offset(_sheetRtl ? -12 : 12, 12);
+    return (position - square).distance <= 16 && (position - square).distance < (position - corner).distance;
+  }
+
+  /// The AutoFilter header button under [position]: column, or null.
+  int? _filterButtonAt(Offset position) {
+    final filter = sheet.autoFilter;
+    if (filter == null) return null;
+    final hit = _hitTest(position);
+    if (hit.kind != _HitKind.cell || hit.row != filter.range.top) return null;
+    if (hit.column < filter.range.left || hit.column > filter.range.right) return null;
+    final l = layout;
+    final d = l.displayOf(hit.row);
+    if (d < 0) return null;
+    final size = math.min(l.rowHeight(d) - 2, 18.0 * l.scale);
+    final right = _screenX(l.xOf(hit.column + 1, _scrollX));
+    final dx = _sheetRtl ? position.dx - right : right - position.dx;
+    return dx >= -4 && dx <= size + 8 ? hit.column : null;
+  }
+
+  bool _onDropdownButton(Offset position) {
+    final cell = dropdownCell;
+    if (cell == null) return false;
+    final l = layout;
+    final d = l.displayOf(cell.$1);
+    if (d < 0) return false;
+    final x = _logicalX(position.dx);
+    final x1 = l.xOf(cell.$2 + 1, _scrollX);
+    final y0 = l.yOf(d, _scrollY), y1 = l.yOf(d + 1, _scrollY);
+    final size = (y1 - y0).clamp(14.0, 26.0);
+    return x >= x1 - 2 && x <= x1 + size + 6 && position.dy >= y0 - 4 && position.dy <= y1 + 4;
+  }
+
   void _onTapUp(TapUpDetails details) {
     if (_book == null) return;
     _stopFling();
+    if (_selectedObject != null) _selectObject(null);
+    if (widget.onValidationList != null && _onDropdownButton(details.localPosition)) {
+      widget.onValidationList!(_sheet, _activeRow, _activeCol);
+      return;
+    }
+    final filterColumn = widget.onFilterButton == null ? null : _filterButtonAt(details.localPosition);
+    if (filterColumn != null) {
+      _commitEdit();
+      widget.onFilterButton!(_sheet, filterColumn, details.globalPosition);
+      return;
+    }
     final hit = _hitTest(details.localPosition);
     if (hit.kind == _HitKind.cell && _formulaTyping) {
       final merge = sheet.mergeAt(hit.row, hit.column);
@@ -1119,6 +1341,26 @@ class _XlsxViewerState extends State<XlsxViewer>
           _repaint.value++;
           widget.onSelectRange?.call(_sheet, _range);
         }
+      case _Drag.fill:
+        final r = _range;
+        CellRange next;
+        final below = hit.row > r.bottom ? hit.row - r.bottom : 0;
+        final above = hit.row < r.top ? r.top - hit.row : 0;
+        final right = hit.column > r.right ? hit.column - r.right : 0;
+        final left = hit.column < r.left ? r.left - hit.column : 0;
+        final vertical = math.max(below, above);
+        final horizontal = math.max(right, left);
+        if (vertical == 0 && horizontal == 0) {
+          next = r;
+        } else if (vertical >= horizontal) {
+          next = below > 0 ? CellRange(r.top, r.left, hit.row, r.right) : CellRange(hit.row, r.left, r.bottom, r.right);
+        } else {
+          next = right > 0 ? CellRange(r.top, r.left, r.bottom, hit.column) : CellRange(r.top, hit.column, r.bottom, r.right);
+        }
+        if (next != _fillPreview) {
+          setState(() => _fillPreview = next);
+          _repaint.value++;
+        }
       case _Drag.reference:
         _insertReference(CellRange.between(anchor.$1, anchor.$2, hit.row, hit.column));
       case _Drag.columns:
@@ -1177,6 +1419,12 @@ class _XlsxViewerState extends State<XlsxViewer>
     // Hit-test where the finger went down, not where the drag was
     // recognized (that is past the touch slop).
     final p = _lastDown ?? details.localFocalPoint;
+    if (showFillHandle && _drag == _Drag.none && _fillHandleHit(p)) {
+      _drag = _Drag.fill;
+      _dragAnchor = (_range.top, _range.left);
+      _startAutoScroll(p);
+      return;
+    }
     final handle = _handleAt(p);
     if (handle != null && _drag == _Drag.none) {
       // The fixed corner is the one opposite the handle being dragged.
@@ -1189,6 +1437,7 @@ class _XlsxViewerState extends State<XlsxViewer>
     final l = layout;
     if (hit.kind == _HitKind.columnHeader && hit.resizeColumn != null && widget.editing) {
       _drag = _Drag.resizeColumn;
+      widget.onBeforeChange?.call();
       _resizeIndex = hit.resizeColumn!;
       _resizeStartPx = l.colWidth(_resizeIndex) / l.scale;
       _resizeStartPos = _logicalX(p.dx);
@@ -1196,6 +1445,7 @@ class _XlsxViewerState extends State<XlsxViewer>
     }
     if (hit.kind == _HitKind.rowHeader && hit.resizeRow != null && widget.editing) {
       _drag = _Drag.resizeRow;
+      widget.onBeforeChange?.call();
       _resizeIndex = hit.resizeRow!;
       final d = l.displayOf(_resizeIndex);
       _resizeStartPx = (d < 0 ? kDefaultRowPx * l.scale : l.rowHeight(d)) / l.scale;
@@ -1221,6 +1471,9 @@ class _XlsxViewerState extends State<XlsxViewer>
       case _Drag.handle:
         _autoScrollPoint = details.localFocalPoint;
         _dragTo(details.localFocalPoint);
+      case _Drag.fill:
+        _autoScrollPoint = details.localFocalPoint;
+        _dragTo(details.localFocalPoint);
       case _Drag.resizeColumn:
         final l = layout;
         final delta = (_logicalX(details.localFocalPoint.dx) - _resizeStartPos) / l.scale;
@@ -1242,14 +1495,30 @@ class _XlsxViewerState extends State<XlsxViewer>
     switch (_drag) {
       case _Drag.pan:
         _startFling(details.velocity.pixelsPerSecond);
-      case _Drag.resizeColumn:
-        final width = sheet.colWidths[_resizeIndex];
-        if (width != null) widget.onResizeColumn?.call(_sheet, _resizeIndex, width);
-      case _Drag.resizeRow:
-        final height = sheet.rowHeights[_resizeIndex];
-        if (height != null) widget.onResizeRow?.call(_sheet, _resizeIndex, height);
       case _Drag.handle:
         _endDrag();
+        return;
+      case _Drag.fill:
+        _stopAutoScroll();
+        final preview = _fillPreview;
+        final source = _range;
+        _drag = _Drag.none;
+        setState(() => _fillPreview = null);
+        _repaint.value++;
+        if (preview != null && preview != source) {
+          widget.onFill?.call(_sheet, source, preview);
+          _selectRange(preview);
+        }
+        return;
+      case _Drag.resizeColumn || _Drag.resizeRow:
+        if (_drag == _Drag.resizeColumn) {
+          final width = sheet.colWidths[_resizeIndex];
+          if (width != null) widget.onResizeColumn?.call(_sheet, _resizeIndex, width);
+        } else {
+          final height = sheet.rowHeights[_resizeIndex];
+          if (height != null) widget.onResizeRow?.call(_sheet, _resizeIndex, height);
+        }
+        _drag = _Drag.none;
         return;
       default:
         break;
@@ -1365,13 +1634,10 @@ class _XlsxViewerState extends State<XlsxViewer>
       _scrollY = 0;
       _extraRows = 0;
       _extraCols = 0;
-      _freezeRows = 0;
-      _freezeColumns = 0;
-      _sheetRtl = false;
+      _selectedObject = null;
       _invalidate();
     });
     _notifySelection();
-    _readSheetView(index);
   }
 
   /// Sum / Average / Count of the selection, like Excel's status bar.
@@ -1501,6 +1767,19 @@ class _XlsxViewerState extends State<XlsxViewer>
                                 ),
                               ),
                             ),
+                            if (widget.objectBuilder != null && sheet.objects.isNotEmpty)
+                              Positioned.fill(
+                                child: ValueListenableBuilder<int>(
+                                  valueListenable: _repaint,
+                                  builder: (context, _, __) => Stack(clipBehavior: Clip.none, children: [_objectsLayer(context)]),
+                                ),
+                              ),
+                            Positioned.fill(
+                              child: ValueListenableBuilder<int>(
+                                valueListenable: _repaint,
+                                builder: (context, _, __) => Stack(clipBehavior: Clip.none, children: [_cellPopup()]),
+                              ),
+                            ),
                             if (_editingRow != null && _cellController != null)
                               ValueListenableBuilder<int>(
                                 valueListenable: _repaint,
@@ -1518,6 +1797,186 @@ class _XlsxViewerState extends State<XlsxViewer>
           ),
           const SizedBox(height: 4),
         ],
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------------
+  // Floating objects (charts, text boxes, pictures)
+  // ---------------------------------------------------------------------
+
+  Rect _objectContentRect(Anchor a) {
+    final l = layout;
+    double emu(int v) => v / 9525 * l.scale;
+    final left = l.colStart(a.fromCol) + emu(a.fromColOff);
+    final top = l.rowStart(l.displayAtOrAfter(a.fromRow)) + emu(a.fromRowOff);
+    final right = l.colStart(a.toCol) + emu(a.toColOff);
+    final bottom = l.rowStart(l.displayAtOrAfter(a.toRow)) + emu(a.toRowOff);
+    return Rect.fromLTRB(left, top, math.max(right, left + 24), math.max(bottom, top + 24));
+  }
+
+  Anchor _anchorFor(Rect content) {
+    final l = layout;
+    int toEmu(double px) => (px / l.scale * 9525).round();
+    final c0 = l.colAt(math.max(0, content.left));
+    final d0 = l.rowAt(math.max(0, content.top));
+    final c1 = l.colAt(math.max(0, content.right));
+    final d1 = l.rowAt(math.max(0, content.bottom));
+    return Anchor(
+      c0,
+      l.rowOf(d0),
+      c1,
+      l.rowOf(d1),
+      fromColOff: toEmu(content.left - l.colStart(c0)),
+      fromRowOff: toEmu(content.top - l.rowStart(d0)),
+      toColOff: toEmu(content.right - l.colStart(c1)),
+      toRowOff: toEmu(content.bottom - l.rowStart(d1)),
+    );
+  }
+
+  Widget _objectsLayer(BuildContext context) {
+    final l = layout;
+    final objects = sheet.objects;
+    final children = <Widget>[];
+    for (var i = 0; i < objects.length; i++) {
+      final o = objects[i];
+      final content = _objectContentRect(o.anchor);
+      final left = content.left - _scrollX;
+      final top = content.top - _scrollY;
+      final screenLeft = _sheetRtl ? _viewport.width - l.headerWidth - left - content.width : left;
+      final selected = _selectedObject == i;
+      children.add(Positioned(
+        left: screenLeft,
+        top: top,
+        width: content.width,
+        height: content.height,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => _selectObject(selected ? null : i),
+          onPanStart: widget.editing
+              ? (d) {
+                  if (_selectedObject != i) _selectObject(i);
+                  _objectDragStart = d.globalPosition;
+                  _objectStartAnchor = o.anchor.clone();
+                  _objectResizing = false;
+                  widget.onBeforeChange?.call();
+                  setState(() {});
+                }
+              : null,
+          onPanUpdate: widget.editing ? (d) => _moveObject(i, d.globalPosition) : null,
+          onPanEnd: widget.editing ? (_) => widget.onObjectsChanged?.call() : null,
+          child: Container(
+            decoration: BoxDecoration(
+              border: Border.all(color: selected ? kExcelGreen : Colors.transparent, width: selected ? 2 : 0),
+            ),
+            child: widget.objectBuilder!(context, o, _sheet),
+          ),
+        ),
+      ));
+      if (selected && widget.editing) {
+        children.add(Positioned(
+          left: _sheetRtl ? screenLeft - 12 : screenLeft + content.width - 12,
+          top: top + content.height - 12,
+          width: 24,
+          height: 24,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onPanStart: (d) {
+              _objectDragStart = d.globalPosition;
+              _objectStartAnchor = o.anchor.clone();
+              _objectResizing = true;
+              widget.onBeforeChange?.call();
+            },
+            onPanUpdate: (d) => _moveObject(i, d.globalPosition),
+            onPanEnd: (_) => widget.onObjectsChanged?.call(),
+            child: Center(
+              child: Container(
+                width: 14,
+                height: 14,
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  shape: BoxShape.circle,
+                  border: Border.all(color: kExcelGreen, width: 2),
+                ),
+              ),
+            ),
+          ),
+        ));
+      }
+    }
+    return Positioned(
+      left: _sheetRtl ? 0 : l.headerWidth,
+      right: _sheetRtl ? l.headerWidth : 0,
+      top: l.headerHeight,
+      bottom: 0,
+      child: ClipRect(child: Stack(clipBehavior: Clip.none, children: children)),
+    );
+  }
+
+  void _moveObject(int index, Offset global) {
+    final start = _objectDragStart;
+    final anchor = _objectStartAnchor;
+    if (start == null || anchor == null || index >= sheet.objects.length) return;
+    var delta = global - start;
+    if (_sheetRtl) delta = Offset(-delta.dx, delta.dy);
+    final rect = _objectContentRect(anchor);
+    final next = _objectResizing
+        ? Rect.fromLTWH(rect.left, rect.top, math.max(30, rect.width + delta.dx), math.max(24, rect.height + delta.dy))
+        : rect.shift(delta);
+    if (next.left < 0 || next.top < 0) return;
+    sheet.objects[index].anchor = _anchorFor(next);
+    final o = sheet.objects[index];
+    if (o.rawXml != null && o.kind == 'textbox') {
+      // Kept text boxes are written back from the model once moved.
+    }
+    _repaint.value++;
+  }
+
+  // ---------------------------------------------------------------------
+  // Note / input message popup next to the active cell
+  // ---------------------------------------------------------------------
+
+  Widget _cellPopup() {
+    if (_book == null || _editingRow != null || _drag != _Drag.none) return const SizedBox.shrink();
+    final s = sheet;
+    final note = s.note(_activeRow, _activeCol);
+    final rule = s.validationAt(_activeRow, _activeCol);
+    final prompt = widget.editing && rule != null && rule.showInput && (rule.prompt.isNotEmpty || rule.promptTitle.isNotEmpty);
+    if (note == null && !prompt) return const SizedBox.shrink();
+    final l = layout;
+    final d = l.displayOf(_activeRow);
+    if (d < 0) return const SizedBox.shrink();
+    final x = l.xOf(_activeCol + 1, _scrollX) + 6;
+    final y = l.yOf(d, _scrollY);
+    if (y < l.headerHeight - 4 || y > _viewport.height - 20) return const SizedBox.shrink();
+    const width = 190.0;
+    var left = _sheetRtl ? _viewport.width - x - width : x;
+    left = left.clamp(4.0, math.max(4.0, _viewport.width - width - 4));
+    return Positioned(
+      left: left,
+      top: y,
+      width: width,
+      child: IgnorePointer(
+        child: Container(
+          padding: const EdgeInsets.all(8),
+          decoration: BoxDecoration(
+            color: note != null ? const Color(0xFFFFFFE1) : Colors.white,
+            border: Border.all(color: const Color(0xFF8A8A8A)),
+            boxShadow: const [BoxShadow(color: Color(0x33000000), blurRadius: 4, offset: Offset(1, 2))],
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (note != null && note.author.isNotEmpty)
+                Text('${note.author}:', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700)),
+              if (note != null) Text(note.text, style: const TextStyle(fontSize: 11.5)),
+              if (note == null && rule!.promptTitle.isNotEmpty)
+                Text(rule.promptTitle, style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
+              if (note == null && rule!.prompt.isNotEmpty) Text(rule.prompt, style: const TextStyle(fontSize: 11.5)),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -1720,7 +2179,15 @@ class _XlsxViewerState extends State<XlsxViewer>
               child: Row(
                 children: [
                   for (var i = 0; i < book.sheets.length; i++)
-                    _sheetTab(book.sheets[i].name, i == _sheet, () => _switchSheet(i)),
+                    if (book.sheets[i].state == 'visible' || i == _sheet)
+                      _sheetTab(book.sheets[i].name, i == _sheet, () => _switchSheet(i),
+                          color: hexToColor(book.sheets[i].tabColor),
+                          onLongPress: widget.onSheetTabLongPress == null
+                              ? null
+                              : (pos) {
+                                  if (i != _sheet) _switchSheet(i);
+                                  widget.onSheetTabLongPress!(i, pos);
+                                }),
                 ],
               ),
             ),
@@ -1764,16 +2231,18 @@ class _XlsxViewerState extends State<XlsxViewer>
     );
   }
 
-  Widget _sheetTab(String label, bool active, VoidCallback onTap) {
+  Widget _sheetTab(String label, bool active, VoidCallback onTap, {Color? color, void Function(Offset)? onLongPress}) {
     return GestureDetector(
       onTap: onTap,
+      onLongPressStart: onLongPress == null ? null : (d) => onLongPress(d.globalPosition),
+      onSecondaryTapDown: onLongPress == null ? null : (d) => onLongPress(d.globalPosition),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 16),
         alignment: Alignment.center,
         decoration: BoxDecoration(
-          color: active ? Colors.white : Colors.transparent,
+          color: active ? Colors.white : (color?.withValues(alpha: 0.35) ?? Colors.transparent),
           border: Border(
-            bottom: BorderSide(color: active ? kExcelGreen : Colors.transparent, width: 2.5),
+            bottom: BorderSide(color: active ? (color ?? kExcelGreen) : (color ?? Colors.transparent), width: 2.5),
             left: const BorderSide(color: kGridLine),
           ),
         ),
