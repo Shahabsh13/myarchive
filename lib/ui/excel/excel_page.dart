@@ -1,15 +1,18 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
 
 import '../../core/dates.dart';
 import '../../core/services.dart';
 import '../../core/theme.dart';
 import '../../data/models/file_record.dart';
+import '../../services/formula_engine.dart';
 import '../../services/xlsx_reader.dart';
 import '../../services/xlsx_writer.dart';
 import '../widgets/file_actions.dart';
@@ -63,19 +66,198 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
   final ValueNotifier<String?> _findRequest = ValueNotifier<String?>(null);
   bool _showFormulas = false;
   List<String> _watchRefs = [];
-  String? _clipValue;
   Map<String, dynamic>? _clipStyle;
   bool _clipCut = false;
   bool _formatPainter = false;
-  int? _clipRow;
-  int? _clipColumn;
   String? _textBox;
+
+  /// Copied block: its range, sheet, cell inputs and styles.
+  CellRange? _clipRange;
+  int _clipSheet = 0;
+  List<List<String>>? _clipInputs;
+  List<List<Map<String, dynamic>?>>? _clipStyles;
+
+  /// The grid's in-memory workbook and selection.
+  final XlsxGridController _grid = XlsxGridController();
+  CellRange _range = const CellRange.cell(0, 0);
+
+  /// Bumped when the file changed in a way the grid must re-read (formats,
+  /// structure); cell edits stay in memory and do not bump it.
+  int _dataVersion = 0;
+
+  /// Cell changes waiting for the debounced save.
+  final List<CellChange> _pendingChanges = [];
+  Timer? _saveTimer;
+  bool _disposed = false;
 
   @override
   void dispose() {
+    _disposed = true;
+    _saveTimer?.cancel();
+    _grid.commitEditing();
+    _flushEdits();
     _zoom.dispose();
     _findRequest.dispose();
     super.dispose();
+  }
+
+  // -------------------------------------------------------------------------
+  // Saving: edits change the in-memory workbook at once; the file is written
+  // shortly after, in one batch, through a serial queue so nothing is lost.
+  // -------------------------------------------------------------------------
+
+  void _queueChanges(List<CellChange> changes) {
+    _pendingChanges.addAll(changes);
+    _saveTimer?.cancel();
+    if (_disposed) {
+      _flushEdits();
+      return;
+    }
+    _saveTimer = Timer(const Duration(milliseconds: 700), _flushEdits);
+  }
+
+  /// Starts writing every pending cell change now.
+  void _flushEdits() {
+    _saveTimer?.cancel();
+    _saveTimer = null;
+    if (_pendingChanges.isEmpty) return;
+    final bySheet = <int, List<CellChange>>{};
+    for (final change in _pendingChanges) {
+      bySheet.putIfAbsent(change.sheet, () => []).add(change);
+    }
+    _pendingChanges.clear();
+    bySheet.forEach((sheet, changes) {
+      _enqueue(() => _writeBatch(sheet, changes));
+    });
+  }
+
+  /// Runs file jobs one after another.
+  Future<void> _enqueue(Future<void> Function() job) {
+    final next = _saveQueue.then((_) => job());
+    _saveQueue = next.catchError((Object _) {});
+    return next;
+  }
+
+  /// Waits until every edit is on disk (before reading the file).
+  Future<void> _settle() async {
+    _grid.commitEditing();
+    _flushEdits();
+    await _saveQueue;
+  }
+
+  Future<void> _writeBatch(int sheet, List<CellChange> changes) async {
+    try {
+      final file = await Services.store.absolute(_record.storedPath);
+      final bytes = await file.readAsBytes();
+      final patched = await compute(patchXlsxCells, <String, dynamic>{
+        'bytes': bytes.toList(),
+        'sheet': sheet,
+        'cells': [for (final change in changes) change.toPatch()],
+      });
+      await _applyPatched(patched, '', reload: false);
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Couldn\'t save changes')));
+    }
+  }
+
+  /// A quiet file operation (column width, row height) that the grid has
+  /// already shown; queued so it never races cell saves.
+  void _patchQuiet(
+    ComputeCallback<Map<String, dynamic>, Map<String, dynamic>> operation,
+    Map<String, dynamic> extra,
+  ) {
+    _enqueue(() async {
+      try {
+        final file = await Services.store.absolute(_record.storedPath);
+        final bytes = await file.readAsBytes();
+        final result = await compute(operation, <String, dynamic>{'bytes': bytes.toList(), ...extra});
+        if (result['ok'] != true) return;
+        await _applyPatched((result['bytes'] as List).cast<int>(), '', reload: false);
+      } catch (_) {}
+    });
+  }
+
+  /// The selection, trimmed to the used area when it is huge (whole
+  /// columns or rows), so operations stay fast.
+  CellRange _limitedRange([CellRange? range]) {
+    final r = range ?? _range;
+    if (r.cellCount <= 5000) return r;
+    final model = _grid.sheetModel;
+    final usedRows = model?.usedRows ?? 1;
+    final usedColumns = model?.usedColumns ?? 1;
+    var bottom = math.min(r.bottom, math.max(r.top, usedRows - 1));
+    final right = math.min(r.right, math.max(r.left, usedColumns - 1));
+    while ((bottom - r.top + 1) * (right - r.left + 1) > 20000 && bottom > r.top) {
+      bottom = r.top + ((bottom - r.top) ~/ 2);
+    }
+    return CellRange(r.top, r.left, bottom, right);
+  }
+
+  /// Applies formats to many cells in one pass, then re-reads the file.
+  Future<void> _applyStyles(List<(int, int, Map<String, dynamic>)> cells) async {
+    if (cells.isEmpty) return;
+    try {
+      await _settle();
+      final file = await Services.store.absolute(_record.storedPath);
+      final bytes = await file.readAsBytes();
+      final patched = await compute(patchXlsxCells, <String, dynamic>{
+        'bytes': bytes.toList(),
+        'sheet': _sheet,
+        'cells': [
+          for (final (row, column, style) in cells)
+            {'row': row, 'column': column, 'mode': 'style', 'style': style},
+        ],
+      });
+      await _applyPatched(patched, '');
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Couldn\'t save changes')));
+    }
+  }
+
+  /// AutoSum like Excel: under a selected block, after a selected row, or
+  /// a guessed range above/left of the active cell for you to confirm.
+  void _autoSum(String fn) {
+    final model = _grid.sheetModel;
+    if (model == null) {
+      _openFormulaDialog(fn);
+      return;
+    }
+    final r = _range;
+    if (!r.isSingle && r.rowCount > 1) {
+      _grid.setCells({
+        for (var c = r.left; c <= r.right; c++)
+          (r.bottom + 1, c): '=$fn(${CellRange(r.top, c, r.bottom, c).name})',
+      });
+      _grid.select(CellRange(r.bottom + 1, r.left, r.bottom + 1, r.right));
+      return;
+    }
+    if (!r.isSingle) {
+      _grid.setCells({(r.top, r.right + 1): '=$fn(${r.name})'});
+      _grid.select(CellRange.cell(r.top, r.right + 1));
+      return;
+    }
+    bool numeric(int row, int column) => parseNumber(model.value(row, column)) != null;
+    CellRange? guess;
+    var top = _row - 1;
+    while (top >= 0 && numeric(top, _column)) {
+      top--;
+    }
+    if (top < _row - 1) {
+      guess = CellRange(top + 1, _column, _row - 1, _column);
+    } else {
+      var left = _column - 1;
+      while (left >= 0 && numeric(_row, left)) {
+        left--;
+      }
+      if (left < _column - 1) guess = CellRange(_row, left + 1, _row, _column - 1);
+    }
+    if (guess == null) {
+      _openFormulaDialog(fn);
+      return;
+    }
+    _grid.beginEdit('=$fn(${guess.name})');
   }
 
   /// ساختن برگهٔ تازه با دکمهٔ «+» پایین جدول؛ نام خودکار مثل Sheet1.
@@ -83,6 +265,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     if (_busy || !_canEdit) return;
     setState(() => _busy = true);
     try {
+      await _settle();
       final file = await Services.store.absolute(_record.storedPath);
       final bytes = await file.readAsBytes();
       final result = await compute(addXlsxSheet, <String, dynamic>{
@@ -107,6 +290,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
         _row = 0;
         _column = 0;
       });
+      _grid.showSheet(index);
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(
@@ -138,6 +322,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     if (_busy) return false;
     setState(() => _busy = true);
     try {
+      await _settle();
       final file = await Services.store.absolute(_record.storedPath);
       final bytes = await file.readAsBytes();
       final result = await operation(<String, dynamic>{
@@ -201,6 +386,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
       'numberFormat': 'general',
     };
     try {
+      await _settle();
       final file = await Services.store.absolute(_record.storedPath);
       final bytes = await file.readAsBytes();
       current = await compute(readXlsxCellStyle, <String, dynamic>{
@@ -295,7 +481,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
           }
 
           return AlertDialog(
-            title: Text('Format Cells (${_cellName(_column, _row)})'),
+            title: Text('Format Cells (${_range.isSingle ? _cellName(_column, _row) : _range.name})'),
             content: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -459,25 +645,13 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     });
   }
 
+  /// Applies a format to every selected cell.
   Future<void> _saveCellStyle(Map<String, dynamic> style) async {
-    try {
-      final file = await Services.store.absolute(_record.storedPath);
-      final bytes = await file.readAsBytes();
-      final patched = await compute(patchXlsxCell, <String, dynamic>{
-        'bytes': bytes.toList(),
-        'sheet': _sheet,
-        'row': _row,
-        'column': _column,
-        'styleOnly': true,
-        'style': style,
-      });
-      await _applyPatched(patched, '');
-    } catch (_) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Couldn\'t save changes')));
-    }
+    final r = _limitedRange();
+    await _applyStyles([
+      for (var row = r.top; row <= r.bottom; row++)
+        for (var column = r.left; column <= r.right; column++) (row, column, style),
+    ]);
   }
 
   Future<void> _openNumberDialog({
@@ -518,7 +692,11 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     _openNumberDialog(
       title: 'Column Width (${_columnLabel(_column)})',
       label: 'Width (characters)',
-      initial: '12',
+      initial: formatNumber(
+        _grid.sheetModel?.colWidths[_column] ??
+            _grid.sheetModel?.defaultColWidth ??
+            8.43,
+      ),
       onConfirm: (text) {
         final width = double.tryParse(DualDate.persianDigits(text));
         if (width == null) return;
@@ -535,7 +713,11 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     _openNumberDialog(
       title: 'Row Height (row ${_row + 1})',
       label: 'Height (points)',
-      initial: '20',
+      initial: formatNumber(
+        _grid.sheetModel?.rowHeights[_row] ??
+            _grid.sheetModel?.defaultRowHeight ??
+            15,
+      ),
       onConfirm: (text) {
         final height = double.tryParse(DualDate.persianDigits(text));
         if (height == null) return;
@@ -582,6 +764,14 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
   }
 
   Future<void> _openMergeDialog() async {
+    if (!_range.isSingle) {
+      await _runSheetOp(
+        (args) => compute(mergeXlsxCells, args),
+        {'range': _range.name},
+        '',
+      );
+      return;
+    }
     final defaultRange =
         '${_columnLabel(_column)}${_row + 1}:${_columnLabel(_column + 1)}${_row + 1}';
     final controller = TextEditingController(text: defaultRange);
@@ -620,31 +810,43 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
   }
 
   /// نام توابع پشتیبانی‌شده و توضیح کوتاه فارسی برای کادر Insert Function.
-  static const _formulaHelp = <(String, String)>[
-    ('SUM', 'Adds all the numbers in a range'),
-    ('AVERAGE', 'Returns the average of its arguments'),
-    ('COUNT', 'Counts cells that contain numbers'),
-    ('COUNTA', 'Counts cells that are not empty'),
-    ('MIN', 'Returns the smallest value'),
-    ('MAX', 'Returns the largest value'),
-    ('MEDIAN', 'Returns the median'),
-    ('PRODUCT', 'Multiplies all the numbers'),
-    ('COUNTIF', 'Counts cells that meet a condition'),
-    ('SUMIF', 'Adds cells that meet a condition'),
-    ('IF', 'Returns one value if TRUE, another if FALSE'),
-    ('IFERROR', 'Returns a value if the formula is an error'),
-    ('ROUND', 'Rounds a number to given digits'),
-    ('ABS', 'Returns the absolute value'),
-    ('POWER', 'Power'),
-    ('SQRT', 'Returns the square root'),
-    ('INT', 'Rounds down to the nearest integer'),
-    ('MOD', 'Returns the remainder after division'),
-    ('LEN', 'Returns the number of characters'),
-    ('UPPER', 'Converts text to uppercase'),
-    ('LOWER', 'Converts text to lowercase'),
-    ('TRIM', 'Removes extra spaces'),
-    ('CONCAT', 'Joins several text items'),
-  ];
+  static List<(String, String)> get _formulaHelp => [
+        for (final entry in formulaFunctions.entries) (entry.key, entry.value),
+      ];
+
+  /// Argument names for functions the dialog builds generically.
+  static const Map<String, List<String>> _genericArgs = {
+    'VLOOKUP': ['Lookup_value', 'Table_array', 'Col_index_num', 'Range_lookup (FALSE = exact)'],
+    'HLOOKUP': ['Lookup_value', 'Table_array', 'Row_index_num', 'Range_lookup (FALSE = exact)'],
+    'XLOOKUP': ['Lookup_value', 'Lookup_array', 'Return_array', 'If_not_found'],
+    'INDEX': ['Array', 'Row_num', 'Column_num'],
+    'MATCH': ['Lookup_value', 'Lookup_array', 'Match_type (0 = exact)'],
+    'LEFT': ['Text', 'Num_chars'],
+    'RIGHT': ['Text', 'Num_chars'],
+    'MID': ['Text', 'Start_num', 'Num_chars'],
+    'TEXT': ['Value', 'Format_text (e.g. "#,##0.00")'],
+    'SUBSTITUTE': ['Text', 'Old_text', 'New_text'],
+    'AND': ['Logical1', 'Logical2'],
+    'OR': ['Logical1', 'Logical2'],
+    'NOT': ['Logical'],
+    'IFS': ['Logical_test1', 'Value_if_true1', 'Logical_test2', 'Value_if_true2'],
+    'ROUNDUP': ['Number', 'Num_digits'],
+    'ROUNDDOWN': ['Number', 'Num_digits'],
+    'AVERAGEIF': ['Range', 'Criteria (e.g. ">5")', 'Average_range'],
+    'COUNTIFS': ['Criteria_range1', 'Criteria1', 'Criteria_range2', 'Criteria2'],
+    'SUMIFS': ['Sum_range', 'Criteria_range1', 'Criteria1', 'Criteria_range2', 'Criteria2'],
+    'SUMPRODUCT': ['Array1', 'Array2'],
+    'COUNTBLANK': ['Range'],
+    'DATE': ['Year', 'Month', 'Day'],
+    'YEAR': ['Serial_number'],
+    'MONTH': ['Serial_number'],
+    'DAY': ['Serial_number'],
+    'VALUE': ['Text'],
+    'ISBLANK': ['Value'],
+    'ISNUMBER': ['Value'],
+    'ISTEXT': ['Value'],
+    'ISERROR': ['Value'],
+  };
 
   /// کادر Insert Function مثل Excel: جست‌وجو بین توابع و باز کردن فرمول.
   Future<void> _openInsertFunctionDialog() async {
@@ -716,10 +918,16 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
 
   /// کادر فرمول‌های آمادهٔ تب FORMULAS؛ نتیجه در خانهٔ انتخاب‌شده می‌نشیند.
   Future<void> _openFormulaDialog(String fn) async {
+    if (const {'TODAY', 'NOW', 'PI', 'NA'}.contains(fn)) {
+      await _saveCell(_sheet, _row, _column, '=$fn()');
+      return;
+    }
     final columnName = _columnLabel(_column);
-    final range = _row > 0
-        ? '$columnName' '1:$columnName$_row'
-        : '$columnName' '1:${columnName}5';
+    final range = !_range.isSingle
+        ? _range.name
+        : (_row > 0
+            ? '$columnName' '1:$columnName$_row'
+            : '$columnName' '1:${columnName}5');
     final List<String> labels;
     final List<String> defaults;
     switch (fn) {
@@ -754,8 +962,17 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
         labels = ['Value', 'Value_if_error'];
         defaults = ['A1', '0'];
       default:
-        labels = ['Number1'];
-        defaults = [range];
+        final generic = _genericArgs[fn];
+        if (generic != null) {
+          labels = generic;
+          defaults = [
+            for (var i = 0; i < generic.length; i++)
+              i == 0 ? (generic.first.contains('range') || generic.first.contains('Array') ? range : 'A1') : '',
+          ];
+        } else {
+          labels = ['Number1'];
+          defaults = [range];
+        }
     }
     final controllers = [
       for (final text in defaults) TextEditingController(text: text),
@@ -840,7 +1057,16 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
         formula = '=$fn(${isRefLike ? raw : '"${raw.replaceAll('"', '')}"'})';
       default:
         if (values[0].isEmpty) return;
-        formula = '=$fn(${values[0]})';
+        if (_genericArgs.containsKey(fn)) {
+          // Arguments are typed as Excel expects them; drop empty trailing ones.
+          final args = [...values];
+          while (args.isNotEmpty && args.last.isEmpty) {
+            args.removeLast();
+          }
+          formula = '=$fn(${args.join(',')})';
+        } else {
+          formula = '=$fn(${values[0]})';
+        }
     }
     await _saveCell(_sheet, _row, _column, formula);
   }
@@ -881,69 +1107,86 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     return '"${trimmed.replaceAll('"', '')}"';
   }
 
+  /// Copies (or cuts) the selected block: values, formulas and formats.
   Future<void> _copySelected({bool cut = false}) async {
-    try {
-      final file = await Services.store.absolute(_record.storedPath);
-      final bytes = await file.readAsBytes();
-      final style = await compute(readXlsxCellStyle, <String, dynamic>{
-        'bytes': bytes.toList(),
-        'sheet': _sheet,
-        'row': _row,
-        'column': _column,
-      });
-      final tables = await compute(parseXlsxTables, <String, dynamic>{
-        'bytes': bytes.toList(),
-        'maxRows': _row + 1,
-        'maxColumns': _column + 1,
-      });
-      if (!mounted) return;
-      String value = '';
-      if (_sheet < tables.length) {
-        final rows = (tables[_sheet]['rows'] as List).cast<List<String>>();
-        if (_row < rows.length && _column < rows[_row].length) {
-          value = rows[_row][_column];
-        }
-      }
-      setState(() {
-        _clipValue = value;
-        _clipStyle = style;
-        _clipCut = cut;
-        _clipRow = _row;
-        _clipColumn = _column;
-        _formatPainter = false;
-      });
-    } catch (_) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Couldn\'t copy')));
-    }
+    final model = _grid.sheetModel;
+    if (model == null) return;
+    final r = _limitedRange();
+    final inputs = [
+      for (var row = r.top; row <= r.bottom; row++)
+        [for (var column = r.left; column <= r.right; column++) model.input(row, column)],
+    ];
+    final styles = [
+      for (var row = r.top; row <= r.bottom; row++)
+        [for (var column = r.left; column <= r.right; column++) model.style(row, column)],
+    ];
+    // Plain text on the system clipboard too (tab-separated, like Excel).
+    final text = [
+      for (var row = r.top; row <= r.bottom; row++)
+        [for (var column = r.left; column <= r.right; column++) model.value(row, column)].join('\t'),
+    ].join('\n');
+    unawaited(Clipboard.setData(ClipboardData(text: text)));
+    setState(() {
+      _clipRange = r;
+      _clipSheet = _sheet;
+      _clipInputs = inputs;
+      _clipStyles = styles;
+      _clipStyle = model.style(_row, _column);
+      _clipCut = cut;
+      _formatPainter = false;
+    });
   }
 
+  /// Pastes the copied block at the active cell; relative references in
+  /// formulas move with it, like Excel.
   Future<void> _pasteClipboard() async {
-    if (_clipValue == null && _clipStyle == null) {
+    final source = _clipRange;
+    final inputs = _clipInputs;
+    if (source == null || inputs == null || !_grid.isReady) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Copy a cell first')),
       );
       return;
     }
+    final dr = _row - source.top;
+    final dc = _column - source.left;
+    final target = CellRange(_row, _column, _row + source.rowCount - 1, _column + source.columnCount - 1);
     final cut = _clipCut;
-    final sourceRow = _clipRow;
-    final sourceColumn = _clipColumn;
-    final value = _clipValue;
-    final style = _clipStyle;
-    if (cut &&
-        sourceRow != null &&
-        sourceColumn != null &&
-        (sourceRow != _row || sourceColumn != _column)) {
-      await _saveCell(_sheet, sourceRow, sourceColumn, '');
+    if (cut) {
+      final clear = <(int, int), String>{};
+      for (var row = source.top; row <= source.bottom; row++) {
+        for (var column = source.left; column <= source.right; column++) {
+          if (_clipSheet == _sheet && target.contains(row, column)) continue;
+          clear[(row, column)] = '';
+        }
+      }
+      if (clear.isNotEmpty) _grid.setCells(clear, sheet: _clipSheet);
     }
-    if (value != null) await _saveCell(_sheet, _row, _column, value);
-    if (style != null) await _saveCellStyle(Map<String, dynamic>.from(style));
+    final values = <(int, int), String>{};
+    for (var i = 0; i < inputs.length; i++) {
+      for (var j = 0; j < inputs[i].length; j++) {
+        var value = inputs[i][j];
+        if (!cut && value.trimLeft().startsWith('=')) value = shiftFormula(value, dr, dc);
+        values[(_row + i, _column + j)] = value;
+      }
+    }
+    _grid.setCells(values);
+    _grid.select(target);
+    final styles = _clipStyles;
+    if (styles != null) {
+      await _applyStyles([
+        for (var i = 0; i < styles.length; i++)
+          for (var j = 0; j < styles[i].length; j++)
+            if (styles[i][j] != null && styles[i][j]!.isNotEmpty)
+              (_row + i, _column + j, Map<String, dynamic>.from(styles[i][j]!)),
+      ]);
+    }
     if (!mounted) return;
     setState(() {
       if (cut) {
-        _clipValue = null;
+        _clipRange = null;
+        _clipInputs = null;
+        _clipStyles = null;
         _clipStyle = null;
       }
       _clipCut = false;
@@ -952,6 +1195,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
 
   Future<void> _startFormatPainter() async {
     try {
+      await _settle();
       final file = await Services.store.absolute(_record.storedPath);
       final bytes = await file.readAsBytes();
       final style = await compute(readXlsxCellStyle, <String, dynamic>{
@@ -963,7 +1207,6 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
       if (!mounted) return;
       setState(() {
         _clipStyle = style;
-        _clipValue = null;
         _clipCut = false;
         _formatPainter = true;
       });
@@ -1100,6 +1343,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
       return;
     }
     try {
+      await _settle();
       final file = await Services.store.absolute(_record.storedPath);
       final bytes = await file.readAsBytes();
       final result = await compute(setXlsxHyperlink, <String, dynamic>{
@@ -1164,7 +1408,9 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
 
   Future<void> _openChartDialog({String initialKind = 'bar'}) async {
     var kind = initialKind;
-    final controller = TextEditingController(text: 'A1:B5');
+    final controller = TextEditingController(
+      text: _range.isSingle ? 'A1:B5' : _range.name,
+    );
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
@@ -1249,6 +1495,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     final labels = <String>[];
     final values = <double>[];
     try {
+      await _settle();
       final file = await Services.store.absolute(_record.storedPath);
       final bytes = await file.readAsBytes();
       final tables = await compute(parseXlsxTables, <String, dynamic>{
@@ -1740,8 +1987,9 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
   }
 
   Future<void> _openPrintAreaDialog() async {
-    final defaultRange =
-        'A1:${_columnLabel(_column)}${_row + 1}';
+    final defaultRange = _range.isSingle
+        ? 'A1:${_columnLabel(_column)}${_row + 1}'
+        : _range.name;
     final controller = TextEditingController(text: defaultRange);
     final confirmed = await showDialog<bool>(
       context: context,
@@ -1781,6 +2029,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
       return;
     }
     try {
+      await _settle();
       final file = await Services.store.absolute(_record.storedPath);
       final bytes = await file.readAsBytes();
       final result = await compute(setXlsxPrintArea, <String, dynamic>{
@@ -1827,7 +2076,8 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
         maxRow = math.max(maxRow, int.tryParse(m.group(2)!) ?? 1);
       }
       try {
-        final file = await Services.store.absolute(_record.storedPath);
+        await _settle();
+      final file = await Services.store.absolute(_record.storedPath);
         final bytes = await file.readAsBytes();
         final tables = await compute(parseXlsxTables, <String, dynamic>{
           'bytes': bytes.toList(),
@@ -1930,9 +2180,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
 
   Future<void> _openDefineNameDialog() async {
     final nameController = TextEditingController();
-    final rangeController = TextEditingController(
-      text: '${_columnLabel(_column)}${_row + 1}',
-    );
+    final rangeController = TextEditingController(text: _range.name);
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -1978,6 +2226,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     rangeController.dispose();
     if (confirmed != true || name.isEmpty || range.isEmpty) return;
     try {
+      await _settle();
       final file = await Services.store.absolute(_record.storedPath);
       final bytes = await file.readAsBytes();
       final result = await compute(setXlsxDefinedName, <String, dynamic>{
@@ -2010,6 +2259,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
 
   Future<List<Map<String, dynamic>>> _readDefinedNames() async {
     try {
+      await _settle();
       final file = await Services.store.absolute(_record.storedPath);
       final bytes = await file.readAsBytes();
       final result = await compute(listXlsxDefinedNames, <String, dynamic>{
@@ -2031,7 +2281,8 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
         builder: (dialogContext, setDialogState) {
           Future<void> removeName(Map<String, dynamic> item) async {
             try {
-              final file = await Services.store.absolute(_record.storedPath);
+              await _settle();
+      final file = await Services.store.absolute(_record.storedPath);
               final bytes = await file.readAsBytes();
               final result = await compute(
                 deleteXlsxDefinedName,
@@ -2115,9 +2366,23 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
   }
 
   Future<void> _calculateSheet() async {
+    final book = _grid.workbook;
+    if (book != null) {
+      // Recalculate in memory, then store the new cached results.
+      final changes = book.recalculateAll();
+      _queueChanges(changes);
+      setState(() {});
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(changes.isEmpty
+            ? 'All formulas are up to date'
+            : '${changes.length} formulas recalculated'),
+      ));
+      return;
+    }
     if (_busy) return;
     setState(() => _busy = true);
     try {
+      await _settle();
       final file = await Services.store.absolute(_record.storedPath);
       final bytes = await file.readAsBytes();
       final result = await compute(recalculateXlsxSheet, <String, dynamic>{
@@ -2182,6 +2447,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
   Future<void> _refreshViewState() async {
     if (!_canEdit) return;
     try {
+      await _settle();
       final file = await Services.store.absolute(_record.storedPath);
       final bytes = await file.readAsBytes();
       final result = await compute(readXlsxSheetView, <String, dynamic>{
@@ -2206,6 +2472,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
   Future<void> _refreshProtection() async {
     if (!_canEdit) return;
     try {
+      await _settle();
       final file = await Services.store.absolute(_record.storedPath);
       final bytes = await file.readAsBytes();
       final result = await compute(readXlsxProtection, <String, dynamic>{
@@ -2247,6 +2514,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
   Future<void> _openWorkbookStatsDialog() async {
     Map<String, dynamic> stats = const {};
     try {
+      await _settle();
       final file = await Services.store.absolute(_record.storedPath);
       final bytes = await file.readAsBytes();
       stats = await compute(xlsxWorkbookStats, <String, dynamic>{
@@ -2476,7 +2744,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                   if (fn == 'MORE') {
                     _openInsertFunctionDialog();
                   } else {
-                    _openFormulaDialog(fn);
+                    _autoSum(fn);
                   }
                 },
                 itemBuilder: (context) => const [
@@ -2918,23 +3186,9 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
   }
 
   Future<void> _openExternal() async {
-    final file = await Services.store.absolute(_record.storedPath);
+    await _settle();
+      final file = await Services.store.absolute(_record.storedPath);
     if (await file.exists()) await OpenFilex.open(file.path);
-  }
-
-  /// ذخیرهٔ مقدار تازهٔ خانه که از تایپ مستقیم داخل جدول آمده است.
-  Future<void> _editCell(
-    int sheet,
-    int row,
-    int column,
-    String value,
-  ) {
-    // Saves run one after another so fast typing never loses a cell.
-    final next = _saveQueue.then(
-      (_) => _saveCell(sheet, row, column, value),
-    );
-    _saveQueue = next.catchError((Object _) {});
-    return next;
   }
 
   Future<void> _saveQueue = Future<void>.value();
@@ -2955,7 +3209,13 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     int column,
     String value,
   ) async {
+    if (_grid.isReady) {
+      // Through the in-memory workbook: shows at once and recalculates.
+      _grid.setCells({(row, column): value}, sheet: sheet);
+      return;
+    }
     try {
+      await _settle();
       final file = await Services.store.absolute(_record.storedPath);
       final bytes = await file.readAsBytes();
       final patched = await compute(patchXlsxCell, <String, dynamic>{
@@ -2975,7 +3235,11 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
   }
 
   /// بایت‌های تازه را در فایل موقت می‌نویسد و جای فایل اصلی می‌گذارد.
-  Future<void> _applyPatched(List<int> patched, String message) async {
+  Future<void> _applyPatched(
+    List<int> patched,
+    String message, {
+    bool reload = true,
+  }) async {
     final temp = File(
       '${Directory.systemTemp.path}/myarchive_edit_'
       '${DateTime.now().microsecondsSinceEpoch}.${_record.ext}',
@@ -2990,7 +3254,10 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
       await temp.delete();
     } catch (_) {}
     if (!mounted) return;
-    setState(() => _record = updated);
+    setState(() {
+      _record = updated;
+      if (reload) _dataVersion++;
+    });
     // Like Excel, successful edits are silent; only real messages are shown.
     if (message.isEmpty) return;
     ScaffoldMessenger.of(
@@ -2998,25 +3265,18 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     ).showSnackBar(SnackBar(content: Text(message)));
   }
 
-  /// پاک کردن محتوای خانهٔ انتخاب‌شده.
+  /// Clears the contents of the selected cells (formats stay, like Excel).
   Future<void> _clearSelectedCell() async {
-    try {
-      final file = await Services.store.absolute(_record.storedPath);
-      final bytes = await file.readAsBytes();
-      final patched = await compute(patchXlsxCell, <String, dynamic>{
-        'bytes': bytes.toList(),
-        'sheet': _sheet,
-        'row': _row,
-        'column': _column,
-        'value': '',
-      });
-      await _applyPatched(patched, '');
-    } catch (_) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Couldn\'t save changes')));
+    final model = _grid.sheetModel;
+    if (model == null) return;
+    final r = _limitedRange();
+    final inputs = <(int, int), String>{};
+    for (var row = r.top; row <= r.bottom; row++) {
+      for (var column = r.left; column <= r.right; column++) {
+        if (model.input(row, column).isNotEmpty) inputs[(row, column)] = '';
+      }
     }
+    if (inputs.isNotEmpty) _grid.setCells(inputs);
   }
 
   /// حذف ردیف انتخاب‌شده و بالا آمدن ردیف‌های پایین‌تر.
@@ -3042,6 +3302,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
     );
     if (confirmed != true) return;
     try {
+      await _settle();
       final file = await Services.store.absolute(_record.storedPath);
       final bytes = await file.readAsBytes();
       final result = await compute(deleteXlsxRow, <String, dynamic>{
@@ -3084,7 +3345,10 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
       originalName: pickedFile.name,
     );
     if (!mounted) return;
-    setState(() => _record = updated);
+    setState(() {
+      _record = updated;
+      _dataVersion++;
+    });
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('File replaced')),
     );
@@ -3110,7 +3374,11 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
           if (_editing)
             IconButton(
               tooltip: 'Done',
-              onPressed: () => setState(() => _editing = false),
+              onPressed: () {
+                _grid.commitEditing();
+                _flushEdits();
+                setState(() => _editing = false);
+              },
               icon: const Icon(
                 Icons.check_circle,
                 size: 20,
@@ -3242,7 +3510,17 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                     showFormulas: _showFormulas,
                     highlight: widget.highlight,
                     editing: _editing,
-                    onEditCell: _editCell,
+                    controller: _grid,
+                    dataVersion: _dataVersion,
+                    onCellsChanged: _queueChanges,
+                    onResizeColumn: (sheet, column, width) => _patchQuiet(
+                      setXlsxColumnWidth,
+                      {'sheet': sheet, 'column': column, 'width': width},
+                    ),
+                    onResizeRow: (sheet, row, height) => _patchQuiet(
+                      setXlsxRowHeight,
+                      {'sheet': sheet, 'row': row, 'height': height},
+                    ),
                     onSelect: (sheet, row, column) {
                       _sheet = sheet;
                       _row = row;
@@ -3253,6 +3531,12 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> {
                       if (_tab == 6 && sheet != _viewSheet) {
                         _refreshViewState();
                       }
+                    },
+                    onSelectRange: (sheet, range) {
+                      _range = range;
+                      _sheet = sheet;
+                      _row = _grid.activeRow;
+                      _column = _grid.activeColumn;
                       if (_formatPainter && _clipStyle != null) {
                         final style = Map<String, dynamic>.from(_clipStyle!);
                         _formatPainter = false;
