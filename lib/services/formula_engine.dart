@@ -943,9 +943,13 @@ String adjustReferences(
   required bool rows,
   required int at,
   required int count,
+  (int, int)? band,
 }) {
   if (count == 0) return formula;
   final hasEq = formula.trimLeft().startsWith('=');
+  // With a band (Insert/Delete Cells), only references whose perpendicular
+  // span lies inside it move.
+  bool inBand(int lo, int hi) => band == null || (lo >= band.$1 && hi <= band.$2);
   final body = hasEq ? formula.trimLeft().substring(1) : formula;
   List<_Token> tokens;
   try {
@@ -1000,6 +1004,10 @@ String adjustReferences(
       }
       final m1 = RegExp(r'^(\$?)([A-Za-z]{1,3})(\$?)(\d+)$').firstMatch(t.text)!;
       final c1 = columnIndex(m1.group(2)!), r1 = int.parse(m1.group(4)!) - 1;
+      if (second == null && !inBand(rows ? c1 : r1, rows ? c1 : r1)) {
+        i++;
+        continue;
+      }
       if (second == null) {
         final moved = move(rows ? r1 : c1);
         out.write(body.substring(cursor, moved == null ? t.start : addressStart));
@@ -1016,6 +1024,10 @@ String adjustReferences(
       }
       final m2 = RegExp(r'^(\$?)([A-Za-z]{1,3})(\$?)(\d+)$').firstMatch(second.text)!;
       final c2 = columnIndex(m2.group(2)!), r2 = int.parse(m2.group(4)!) - 1;
+      if (!(rows ? inBand(math.min(c1, c2), math.max(c1, c2)) : inBand(math.min(r1, r2), math.max(r1, r2)))) {
+        i += 3;
+        continue;
+      }
       final span = rows ? moveSpan(math.min(r1, r2), math.max(r1, r2)) : moveSpan(math.min(c1, c2), math.max(c1, c2));
       if (span == null) {
         out.write(body.substring(cursor, t.start));
@@ -1032,7 +1044,7 @@ String adjustReferences(
       i += 3;
       continue;
     }
-    if (t.type == _T.colRange && !rows && applies(t.sheet)) {
+    if (t.type == _T.colRange && !rows && band == null && applies(t.sheet)) {
       final addressStart = t.end - t.text.length;
       final parts = t.text.split(':');
       final a = columnIndex(parts[0].replaceAll(r'$', ''));

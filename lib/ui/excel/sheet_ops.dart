@@ -86,10 +86,33 @@ CellRange? _moveRange(CellRange r, bool rows, int at, int count) {
 /// Inserts ([count] > 0) or deletes ([count] < 0) whole rows or columns of
 /// [sheetIndex] at [at], moving every cell, format, note, link, merge,
 /// rule, filter, object and every reference to the sheet in the workbook.
-void shiftCells(WorkbookModel book, int sheetIndex, {required bool rows, required int at, required int count}) {
+///
+/// With [band] (an inclusive span of columns when [rows] is true, of rows
+/// otherwise) only the cells in that band shift: Insert Cells / Delete
+/// Cells with "Shift cells down/up/right/left". Row heights and column
+/// widths then stay, and references, merges and rules move only when they
+/// lie inside the band.
+void shiftCells(WorkbookModel book, int sheetIndex, {required bool rows, required int at, required int count, (int, int)? band}) {
   if (count == 0) return;
   final sheet = book.sheets[sheetIndex];
+  bool inBand(int r, int c) {
+    if (band == null) return true;
+    final i = rows ? c : r;
+    return i >= band.$1 && i <= band.$2;
+  }
+
+  // A range moves when it lies inside the band; others stay.
+  CellRange? moveRange(CellRange r) {
+    if (band != null) {
+      final lo = rows ? r.left : r.top;
+      final hi = rows ? r.right : r.bottom;
+      if (lo < band.$1 || hi > band.$2) return r;
+    }
+    return _moveRange(r, rows, at, count);
+  }
+
   (int, int)? move(int r, int c) {
+    if (!inBand(r, c)) return (r, c);
     if (rows) {
       final nr = _moveIndex(r, at, count);
       return nr == null ? null : (nr, c);
@@ -123,7 +146,7 @@ void shiftCells(WorkbookModel book, int sheetIndex, {required bool rows, require
   if (count > 0 && at > 0) {
     sheet.styleIds.forEach((key, xf) {
       final p = parseCellName(key)!;
-      if ((rows ? p.$1 : p.$2) != at - 1) return;
+      if ((rows ? p.$1 : p.$2) != at - 1 || !inBand(p.$1, p.$2)) return;
       for (var k = 0; k < count; k++) {
         inherited[rows ? cellName(at + k, p.$2) : cellName(p.$1, at + k)] = xf;
       }
@@ -145,7 +168,9 @@ void shiftCells(WorkbookModel book, int sheetIndex, {required bool rows, require
         cellName(move(parseCellName(key)!.$1, parseCellName(key)!.$2)!.$1, move(parseCellName(key)!.$1, parseCellName(key)!.$2)!.$2),
   };
   int? mi(int i) => _moveIndex(i, at, count);
-  if (rows) {
+  if (band != null) {
+    // Sizes belong to whole rows/columns: unchanged by a cell shift.
+  } else if (rows) {
     sheet.rowHeights = _remapIndex(sheet.rowHeights, mi);
     sheet.rowAttrs = _remapIndex(sheet.rowAttrs, mi);
     sheet.hiddenRows = {for (final r in sheet.hiddenRows) if (mi(r) != null) mi(r)!};
@@ -171,25 +196,25 @@ void shiftCells(WorkbookModel book, int sheetIndex, {required bool rows, require
     final ref = RegExp(r'\bref="([^"]+)"').firstMatch(attrs)?.group(1);
     final range = ref == null ? null : CellRange.tryParse(ref);
     if (range == null) return MapEntry(key, attrs);
-    final moved = _moveRange(range, rows, at, count);
+    final moved = moveRange(range);
     return MapEntry(key, moved == null ? attrs : attrs.replaceFirst(RegExp(r'\bref="[^"]+"'), 'ref="${moved.name}"'));
   });
   sheet.merges = [
     for (final m in sheet.merges)
-      if (_moveRange(m, rows, at, count) case final moved? when moved.cellCount > 1) moved,
+      if (moveRange(m) case final moved? when moved.cellCount > 1) moved,
   ];
   sheet.reindexMerges();
   for (final rule in sheet.cfRules) {
-    rule.ranges = [for (final r in rule.ranges) if (_moveRange(r, rows, at, count) case final m?) m];
+    rule.ranges = [for (final r in rule.ranges) if (moveRange(r) case final m?) m];
   }
   sheet.cfRules.removeWhere((r) => r.ranges.isEmpty);
   for (final rule in sheet.validations) {
-    rule.ranges = [for (final r in rule.ranges) if (_moveRange(r, rows, at, count) case final m?) m];
+    rule.ranges = [for (final r in rule.ranges) if (moveRange(r) case final m?) m];
   }
   sheet.validations.removeWhere((r) => r.ranges.isEmpty);
   final filter = sheet.autoFilter;
   if (filter != null) {
-    final moved = _moveRange(filter.range, rows, at, count);
+    final moved = moveRange(filter.range);
     if (moved == null) {
       sheet.autoFilter = null;
     } else {
@@ -205,7 +230,7 @@ void shiftCells(WorkbookModel book, int sheetIndex, {required bool rows, require
       filter.range = moved;
     }
   }
-  for (final o in sheet.objects) {
+  for (final o in band == null ? sheet.objects : const <SheetObject>[]) {
     final a = o.anchor;
     if (rows) {
       final span = _moveSpan(a.fromRow, a.toRow, at, count);
@@ -224,7 +249,7 @@ void shiftCells(WorkbookModel book, int sheetIndex, {required bool rows, require
 
   // References everywhere in the workbook.
   String adjust(String formula, bool onSheet) =>
-      adjustReferences(formula, sheet: sheet.name, onSheet: onSheet, rows: rows, at: at, count: count);
+      adjustReferences(formula, sheet: sheet.name, onSheet: onSheet, rows: rows, at: at, count: count, band: band);
   for (var s = 0; s < book.sheets.length; s++) {
     final other = book.sheets[s];
     final same = s == sheetIndex;

@@ -520,14 +520,49 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
   }
 
   Future<void> _insertCellsDialog({required bool delete}) async {
-    final choice = await pickOne(context, delete ? 'Delete' : 'Insert', ['Entire row', 'Entire column'], selected: _wholeColumns ? 1 : 0);
+    final options = delete
+        ? ['Shift cells left', 'Shift cells up', 'Entire row', 'Entire column']
+        : ['Shift cells right', 'Shift cells down', 'Entire row', 'Entire column'];
+    final initial = _wholeColumns ? 3 : (_range.columnCount == 16384 ? 2 : 1);
+    final choice = await pickOne(context, delete ? 'Delete' : 'Insert', options, selected: initial);
     if (choice == null) return;
-    if (delete) {
-      choice == 0 ? _deleteRows() : _deleteColumns();
-    } else {
-      choice == 0 ? _insertRows() : _insertColumns();
+    switch (choice) {
+      case 0:
+        _shiftCellsBand(rows: false, delete: delete);
+      case 1:
+        _shiftCellsBand(rows: true, delete: delete);
+      case 2:
+        delete ? _deleteRows() : _insertRows();
+      default:
+        delete ? _deleteColumns() : _insertColumns();
     }
   }
+
+  /// Insert Cells / Delete Cells: only the selected columns (shift down/up)
+  /// or rows (shift right/left) move; formulas, merges, rules, links and
+  /// notes follow like Excel.
+  void _shiftCellsBand({required bool rows, required bool delete}) {
+    final m = _model;
+    if (m == null) return;
+    final r = _sel;
+    final band = rows ? (r.left, r.right) : (r.top, r.bottom);
+    final at = rows ? r.top : r.left;
+    final count = rows ? r.rowCount : r.columnCount;
+    for (final mg in m.merges) {
+      final lo = rows ? mg.left : mg.top;
+      final hi = rows ? mg.right : mg.bottom;
+      final reaches = rows ? mg.bottom >= at : mg.right >= at;
+      final crosses = (lo < band.$1 && hi >= band.$1) || (hi > band.$2 && lo <= band.$2);
+      if (reaches && crosses) {
+        inform(context, 'Microsoft Excel', 'We can\'t do that to a merged cell.');
+        return;
+      }
+    }
+    if (_tableBlockedForCells(r, rows: rows)) return;
+    _change((book, sheet) => shiftCells(book, _sheet, rows: rows, at: at, count: delete ? -count : count, band: band), structure: true);
+  }
+
+  bool _tableBlockedForCells(CellRange r, {required bool rows}) => _tableBlocked();
 
   Future<void> _columnWidth() async {
     final m = _model;
