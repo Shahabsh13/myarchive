@@ -13,6 +13,7 @@ import '../../core/services.dart';
 import '../../data/models/file_record.dart';
 import '../../services/formula_engine.dart';
 import 'grid_painter.dart';
+import 'ooxml_crypto.dart';
 import 'selection.dart';
 import 'sheet_ops.dart';
 import 'table_ops.dart' show computeTableFormats;
@@ -153,7 +154,12 @@ class XlsxViewer extends StatefulWidget {
     this.traceArrows = const [],
     this.validationCircles = const [],
     this.onObjectSelected,
+    this.onPasswordNeeded,
   });
+
+  /// Asks for the password of an encrypted workbook ([retry] after a wrong
+  /// one); null cancels opening.
+  final Future<String?> Function(bool retry)? onPasswordNeeded;
 
   /// A floating object was selected (index) or deselected (null).
   final ValueChanged<int?>? onObjectSelected;
@@ -403,8 +409,31 @@ class _XlsxViewerState extends State<XlsxViewer>
     try {
       final file = await Services.store.absolute(widget.record.storedPath);
       if (!await file.exists()) throw StateError('file missing');
-      final bytes = await file.readAsBytes();
+      var bytes = await file.readAsBytes();
+      String? password;
+      if (isEncryptedOoxml(bytes)) {
+        // Password to open: ask, decrypt in the background, retry if wrong.
+        final ask = widget.onPasswordNeeded;
+        if (ask == null) throw const UnsupportedEncryptionException('This workbook is password-protected.');
+        var retry = false;
+        while (true) {
+          final pw = await ask(retry);
+          if (pw == null) {
+            if (mounted) setState(() => _error = 'This workbook is password-protected.');
+            return;
+          }
+          final result = await compute(decryptOoxmlJob, (bytes, pw));
+          if (result is Uint8List) {
+            bytes = result;
+            password = pw;
+            break;
+          }
+          if (result != 'wrong') throw UnsupportedEncryptionException(result as String);
+          retry = true;
+        }
+      }
       final book = await compute(decodeXlsx, bytes);
+      book.openPassword = password;
       final sheets = book.sheets;
       if (!mounted) return;
       var sheetIndex = sheets.isEmpty ? 0 : _sheet.clamp(0, sheets.length - 1);
@@ -422,6 +451,9 @@ class _XlsxViewerState extends State<XlsxViewer>
       if (pending != null && pending < sheets.length && pending != _sheet) {
         _switchSheet(pending);
       }
+    } on UnsupportedEncryptionException catch (e) {
+      if (!mounted) return;
+      setState(() => _error = e.reason);
     } catch (_) {
       if (!mounted) return;
       setState(() => _error = 'Couldn\'t read this file');

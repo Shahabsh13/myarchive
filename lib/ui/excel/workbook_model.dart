@@ -292,6 +292,10 @@ class WorkbookModel {
   /// Calculation Options: Manual stops live recalculation.
   bool manualCalc = false;
 
+  /// Password to open: the file is saved encrypted when set (kept in
+  /// memory only, never written in the package).
+  String? openPassword;
+
   /// Original package parts (path → bytes) kept for writing back.
   Map<String, Uint8List> parts = {};
 
@@ -314,6 +318,7 @@ class WorkbookModel {
       ..lockStructure = lockStructure
       ..workbookPasswordHash = workbookPasswordHash
       ..manualCalc = manualCalc
+      ..openPassword = openPassword
       ..parts = parts
       ..workbookXml = workbookXml
       ..activeTab = activeTab

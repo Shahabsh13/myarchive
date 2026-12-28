@@ -21,6 +21,7 @@ import 'excel_dialogs.dart';
 import 'excel_grid.dart';
 import 'file_ops.dart';
 import 'grid_painter.dart' show hexToColor, kExcelGreen;
+import 'ooxml_crypto.dart' show encryptOoxmlJob;
 import 'pdf_export.dart';
 import 'sheet_ops.dart';
 import 'spell_check.dart';
@@ -2565,6 +2566,10 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
           _big(Icons.table_rows_outlined, 'Save as CSV', _saveCsv),
           _big(Icons.note_add_outlined, 'New from Template', _newFromTemplate),
         ]),
+        OfficeGroup(caption: 'Protect', children: [
+          _big(Icons.enhanced_encryption_outlined, _book?.openPassword == null ? 'Encrypt with Password' : 'Password to Open (on)', _encryptWithPassword,
+              active: _book?.openPassword != null),
+        ]),
         OfficeGroup(caption: 'Export', children: [
           _big(Icons.picture_as_pdf_outlined, 'Export to PDF', _exportPdf),
           _big(Icons.print_outlined, 'Print', _print),
@@ -2995,7 +3000,65 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
   /// The bytes written for the workbook (encrypted when it has a password).
   Future<Uint8List> _encodeForSave(WorkbookModel book) async {
     final parts = encodeXlsxParts(book);
-    return compute(zipParts, parts);
+    final zipped = await compute(zipParts, parts);
+    final password = book.openPassword;
+    if (password == null || password.isEmpty) return zipped;
+    return compute(encryptOoxmlJob, (zipped, password));
+  }
+
+  /// FILE > Protect Workbook > Encrypt with Password (password to open).
+  Future<void> _encryptWithPassword() async {
+    final book = _book;
+    if (book == null) return;
+    _grid.commitEditing();
+    if (book.openPassword != null) {
+      final choice = await pickOne(context, 'Encrypt with Password', ['Change Password', 'Remove Password']);
+      if (choice == null || !mounted) return;
+      if (choice == 1) {
+        _setOpenPassword(null);
+        _snack('Password removed. The workbook opens without a password.');
+        return;
+      }
+    }
+    final pw = await askNewPassword(context, 'Encrypt Document',
+        note: 'Encrypt the contents of this file. Caution: if you lose or forget the password, it can\'t be recovered. Passwords are case-sensitive.');
+    if (pw == null || pw.isEmpty) return;
+    _setOpenPassword(pw);
+    _snack('A password is now required to open this workbook.');
+  }
+
+  /// Works in Viewer mode too: only the saved file changes.
+  void _setOpenPassword(String? pw) {
+    final book = _book;
+    if (book == null) return;
+    _snapshot();
+    book.openPassword = pw;
+    _markDirty();
+  }
+
+  Future<String?> _askOpenPassword(bool retry) async {
+    if (!mounted) return null;
+    final controller = TextEditingController();
+    return showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Password'),
+        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text('"${_record.originalName}" is protected.', style: const TextStyle(fontSize: 13)),
+          if (retry) const Padding(padding: EdgeInsets.only(top: 6), child: Text('The password you supplied is not correct.', style: TextStyle(color: Colors.red, fontSize: 12))),
+          TextField(
+            key: const ValueKey('open-password'),
+            controller: controller,
+            autofocus: true,
+            obscureText: true,
+            decoration: const InputDecoration(labelText: 'Password'),
+            onSubmitted: (v) => Navigator.pop(ctx, v),
+          ),
+        ]),
+        actions: okCancel(ctx, () => Navigator.pop(ctx, controller.text)),
+      ),
+    );
   }
 
   Future<void> _saveCsv() async {
@@ -3199,6 +3262,8 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
                   await _saveCsv();
                 case 'template':
                   await _newFromTemplate();
+                case 'encrypt':
+                  await _encryptWithPassword();
                 case 'print':
                   await _print();
               }
@@ -3207,6 +3272,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
               PopupMenuItem<String>(value: 'saveAs', child: Text('Save As…')),
               PopupMenuItem<String>(value: 'csv', child: Text('Save as CSV…')),
               PopupMenuItem<String>(value: 'template', child: Text('New from Template…')),
+              PopupMenuItem<String>(value: 'encrypt', child: Text('Encrypt with Password…')),
               PopupMenuItem<String>(value: 'pdf', child: Text('Export to PDF…')),
               PopupMenuItem<String>(value: 'print', child: Text('Print…')),
               PopupMenuDivider(),
@@ -3300,6 +3366,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
                   showFormulaBar: _showFormulaBar,
                   initialSheet: 0,
                   onAddSheet: _canEdit && _editing ? _addSheet : null,
+                  onPasswordNeeded: _askOpenPassword,
                 ),
               ),
             ),
