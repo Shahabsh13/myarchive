@@ -18,6 +18,7 @@ import '../widgets/office_ribbon.dart';
 import 'excel_chart.dart';
 import 'excel_dialogs.dart';
 import 'excel_grid.dart';
+import 'file_ops.dart';
 import 'grid_painter.dart' show hexToColor, kExcelGreen;
 import 'pdf_export.dart';
 import 'sheet_ops.dart';
@@ -114,8 +115,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
     _dirty = false;
     _saveChain = _saveChain.then((_) async {
       try {
-        final parts = encodeXlsxParts(book);
-        final bytes = await compute(zipParts, parts);
+        final bytes = await _encodeForSave(book);
         final temp = File('${Directory.systemTemp.path}/myarchive_edit_${DateTime.now().microsecondsSinceEpoch}.${_record.ext}');
         await temp.writeAsBytes(bytes, flush: true);
         final updated = await Services.files.replaceContent(
@@ -2352,6 +2352,11 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
   // -------------------------------------------------------------------------
 
   List<OfficeGroup> _fileGroups() => [
+        OfficeGroup(caption: 'Save', children: [
+          _big(Icons.save_as_outlined, 'Save As', _saveAs),
+          _big(Icons.table_rows_outlined, 'Save as CSV', _saveCsv),
+          _big(Icons.note_add_outlined, 'New from Template', _newFromTemplate),
+        ]),
         OfficeGroup(caption: 'Export', children: [
           _big(Icons.picture_as_pdf_outlined, 'Export to PDF', _exportPdf),
           _big(Icons.print_outlined, 'Print', _print),
@@ -2437,6 +2442,61 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
       default:
         await _printBytes(bytes);
     }
+  }
+
+  /// Saves a copy under a new name and continues in the copy, like Excel.
+  Future<void> _saveAs() async {
+    final book = _book;
+    if (book == null) return;
+    _grid.commitEditing();
+    final name = await askText(context, 'Save As', 'File name', initial: '$_baseName (copy)');
+    if (name == null || name.trim().isEmpty || !mounted) return;
+    await _save();
+    final ext = _record.ext == 'xlsm' ? 'xlsm' : 'xlsx';
+    final bytes = await _encodeForSave(book);
+    final saved = await _addToFiles(bytes, '${safeFileStem(name)}.$ext');
+    if (saved == null || !mounted) return;
+    _snack('Saved as "${saved.originalName}"');
+    await Navigator.of(context).pushReplacement(MaterialPageRoute<void>(
+      fullscreenDialog: true,
+      builder: (_) => XlsxPreviewPage(record: saved, startEditing: _editing),
+    ));
+  }
+
+  /// The bytes written for the workbook (encrypted when it has a password).
+  Future<Uint8List> _encodeForSave(WorkbookModel book) async {
+    final parts = encodeXlsxParts(book);
+    return compute(zipParts, parts);
+  }
+
+  Future<void> _saveCsv() async {
+    final m = _model;
+    if (m == null) return;
+    _grid.commitEditing();
+    if (_book!.sheets.length > 1) {
+      final ok = await confirm(context, 'Save as CSV',
+          'CSV keeps only the active sheet ("${m.name}") and its values, without formatting or formulas. Continue?');
+      if (!ok) return;
+    }
+    final name = await askText(context, 'Save as CSV', 'File name', initial: m.name == 'Sheet1' ? _baseName : '$_baseName - ${m.name}');
+    if (name == null || name.trim().isEmpty) return;
+    final saved = await _addToFiles(csvBytes(m), '${safeFileStem(name)}.csv');
+    if (saved != null) _snack('Saved "${saved.originalName}" (CSV UTF-8) to Files');
+  }
+
+  Future<void> _newFromTemplate() async {
+    final i = await pickOne(context, 'New from Template', [for (final t in kExcelTemplates) '${t.$2} — ${t.$3}']);
+    if (i == null || !mounted) return;
+    final t = kExcelTemplates[i];
+    final name = await askText(context, t.$2, 'File name', initial: t.$2);
+    if (name == null || name.trim().isEmpty) return;
+    await _save();
+    final saved = await _addToFiles(buildTemplate(t.$1), '${safeFileStem(name)}.xlsx');
+    if (saved == null || !mounted) return;
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      fullscreenDialog: true,
+      builder: (_) => XlsxPreviewPage(record: saved, startEditing: true),
+    ));
   }
 
   Future<void> _print() async {
@@ -2592,11 +2652,20 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
                   await assignProjectToFile(context, _record);
                 case 'pdf':
                   await _exportPdf();
+                case 'saveAs':
+                  await _saveAs();
+                case 'csv':
+                  await _saveCsv();
+                case 'template':
+                  await _newFromTemplate();
                 case 'print':
                   await _print();
               }
             },
             itemBuilder: (menuContext) => const [
+              PopupMenuItem<String>(value: 'saveAs', child: Text('Save As…')),
+              PopupMenuItem<String>(value: 'csv', child: Text('Save as CSV…')),
+              PopupMenuItem<String>(value: 'template', child: Text('New from Template…')),
               PopupMenuItem<String>(value: 'pdf', child: Text('Export to PDF…')),
               PopupMenuItem<String>(value: 'print', child: Text('Print…')),
               PopupMenuDivider(),
