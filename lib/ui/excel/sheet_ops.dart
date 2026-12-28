@@ -275,6 +275,37 @@ void shiftCells(WorkbookModel book, int sheetIndex, {required bool rows, require
   sheet.touch();
 }
 
+/// Grows a row so wrapped and multi-line cells
+/// show every line: lines × font size × 1.32 points, never shrinking below
+/// its current height. Returns the new height or null when unchanged.
+double? autoFitRowForLines(SheetModel sheet, int row) {
+  if (row >= sheet.rows.length) return null;
+  var tallest = 0.0;
+  for (var c = 0; c < sheet.rows[row].length; c++) {
+    final text = sheet.value(row, c);
+    if (text.isEmpty) continue;
+    final style = sheet.style(row, c);
+    final pt = (style?['fontSize'] as num?)?.toDouble() ?? 11;
+    var lines = 1;
+    if (style?['wrap'] == true) {
+      // Explicit lines, plus soft wraps estimated from the column width.
+      final widthPx = (sheet.colWidths[c] ?? sheet.defaultColWidth ?? 8.43) * 7 + 5;
+      final perLine = math.max(1, ((widthPx - 6) / (pt * 96 / 72 * 0.55)).floor());
+      lines = 0;
+      for (final part in text.split('\n')) {
+        lines += math.max(1, (part.length / perLine).ceil());
+      }
+    }
+    tallest = math.max(tallest, lines * pt * 1.32);
+  }
+  // Only grows: a height the user set stays when it is already enough.
+  final current = sheet.rowHeights[row] ?? sheet.defaultRowHeight ?? 15;
+  if (tallest <= current + 0.1) return null;
+  final h = double.parse(tallest.toStringAsFixed(2));
+  sheet.rowHeights[row] = h;
+  return h;
+}
+
 // ===========================================================================
 // Sorting
 // ===========================================================================

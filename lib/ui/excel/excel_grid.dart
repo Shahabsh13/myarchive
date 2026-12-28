@@ -79,6 +79,13 @@ class XlsxGridController {
   /// Zooms so the selection fills the view.
   void zoomToSelection() => _state?._zoomToSelection();
 
+  /// Inserts a line break at the cursor of the cell being edited (Alt+Enter
+  /// in Excel); starts editing the active cell when nothing is edited.
+  void insertLineBreak() => _state?._insertLineBreak();
+
+  /// Whether a cell is being edited.
+  bool get isEditing => _state?._editingRow != null;
+
   /// Commits whatever is being typed in the cell or the formula bar.
   void commitEditing() {
     final state = _state;
@@ -316,6 +323,8 @@ class _XlsxViewerState extends State<XlsxViewer>
     _formulaFocus.addListener(_onFormulaFocusChange);
     _cellFocus.addListener(_onCellFocusChange);
     _formulaController.addListener(_onEditorTextChanged);
+    _cellFocus.onKeyEvent = _onEditorKey;
+    _formulaFocus.onKeyEvent = _onEditorKey;
     _ticker = createTicker(_onFlingTick);
     _load();
   }
@@ -771,6 +780,50 @@ class _XlsxViewerState extends State<XlsxViewer>
     _beginEdit(_activeRow, _activeCol, sheet.input(_activeRow, _activeCol));
   }
 
+  /// Alt+Enter types a line break in the cell, like Excel.
+  KeyEventResult _onEditorKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final enter = event.logicalKey == LogicalKeyboardKey.enter || event.logicalKey == LogicalKeyboardKey.numpadEnter;
+    if (enter && HardwareKeyboard.instance.isAltPressed) {
+      _insertLineBreak();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  void _insertLineBreak() {
+    if (!widget.editing || _book == null) return;
+    if (_editingRow == null) {
+      final text = sheet.input(_activeRow, _activeCol);
+      _beginEdit(_activeRow, _activeCol, '$text\n');
+      return;
+    }
+    final value = _formulaController.value;
+    final sel = value.selection.isValid ? value.selection : TextSelection.collapsed(offset: value.text.length);
+    final text = value.text.replaceRange(sel.start, sel.end, '\n');
+    _formulaController.value = TextEditingValue(text: text, selection: TextSelection.collapsed(offset: sel.start + 1));
+    if (!_formulaFocus.hasFocus && !_cellFocus.hasFocus) _cellFocus.requestFocus();
+    if (mounted) setState(() {});
+  }
+
+  /// Cells typed with line breaks turn on Wrap Text and their row grows to
+  /// show every line, like Excel.
+  void _wrapLineBreaks(int sheetIndex, Map<(int, int), String> inputs) {
+    final book = _book;
+    if (book == null) return;
+    final model = book.sheets[sheetIndex];
+    final rows = <int>{};
+    inputs.forEach((cell, text) {
+      if (!text.contains('\n') || text.trimLeft().startsWith('=')) return;
+      final style = model.style(cell.$1, cell.$2);
+      if (style?['wrap'] != true) book.applyStyle(sheetIndex, [cell], {'wrap': true});
+      rows.add(cell.$1);
+    });
+    for (final row in rows) {
+      autoFitRowForLines(model, row);
+    }
+  }
+
   void _applyInputs(int sheetIndex, Map<(int, int), String> inputs) {
     final book = _book;
     if (book == null || inputs.isEmpty) return;
@@ -801,6 +854,7 @@ class _XlsxViewerState extends State<XlsxViewer>
     if (book == null) return;
     widget.onBeforeChange?.call();
     final changes = book.setCells(sheetIndex, inputs);
+    _wrapLineBreaks(sheetIndex, inputs);
     if (!_disposed) {
       _invalidate();
       if (mounted) setState(() {});
@@ -2005,7 +2059,7 @@ class _XlsxViewerState extends State<XlsxViewer>
     final textStyle = editorTextStyle(style, scale);
     final pad = 2.5 * scale;
     final indent = ((style?['indent'] as num?)?.toDouble() ?? 0) * 9 * scale;
-    final wrap = style?['wrap'] == true;
+    final wrap = style?['wrap'] == true || text.contains('\n');
     final align = editorAlignment(text, style, isText: s.textCells.contains(cellName(row, column)));
     final direction = isRtlText(text) ? TextDirection.rtl : TextDirection.ltr;
     final measure = TextPainter(

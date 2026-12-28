@@ -2085,6 +2085,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
                   _item('format', 'Format Cell Alignment…', Icons.more_horiz),
                 ], (v) => v == 'format' ? _formatCells(tab: 1) : _style({'rotation': int.parse(v)})),
             _big(Icons.wrap_text, 'Wrap Text', () => _toggle('wrap'), active: s['wrap'] == true),
+            _big(Icons.keyboard_return, 'Line Break', _lineBreak),
             _big(Icons.format_indent_decrease, 'Decrease Indent', () => _style({'indent': math.max(0, ((s['indent'] as num?)?.toInt() ?? 0) - 1), if (s['align'] == null) 'align': 'left'})),
             _big(Icons.format_indent_increase, 'Increase Indent', () => _style({'indent': ((s['indent'] as num?)?.toInt() ?? 0) + 1, if (s['align'] == null) 'align': 'left'})),
             _menu<String>(Icons.merge_type, 'Merge & Center', () => [
@@ -2238,6 +2239,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
           OfficeGroup(caption: 'Text', children: [
             _big(Icons.text_fields, 'Text Box', _insertTextBox),
             _big(Icons.emoji_symbols, 'Symbol', _insertSymbol),
+            _big(Icons.keyboard_return, 'Line Break', _lineBreak),
           ]),
           OfficeGroup(caption: 'Links', children: [_big(Icons.link, 'Link', _insertLink)]),
           OfficeGroup(caption: 'Notes', children: [_big(Icons.sticky_note_2_outlined, 'Note', _editNote)]),
@@ -2547,6 +2549,16 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
     } catch (_) {
       _snack('Printing isn\'t available on this device');
     }
+  }
+
+  /// A line break in the cell (Alt+Enter in Excel).
+  void _lineBreak() {
+    if (!_editing || _model == null) return;
+    if (_model!.protection.on && (_book?.isCellLocked(_sheet, _row, _column) ?? false)) {
+      inform(context, 'Microsoft Excel', 'The cell you\'re trying to change is on a protected sheet.');
+      return;
+    }
+    _grid.insertLineBreak();
   }
 
   void _lockCells(bool lock) => _change((book, sheet) => book.applyStyle(_sheet, _cells(_sel), {'locked': lock}));
