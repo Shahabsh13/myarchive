@@ -62,6 +62,9 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
   final XlsxGridController _grid = XlsxGridController();
   int _dataVersion = 0;
   bool _showFormulaBar = true;
+
+  /// Full Screen: no app bar, ribbon or formula bar (Viewer and Editor).
+  bool _fullScreen = false;
   bool _showHeadings = true;
   bool _showFormulas = false;
   List<(int, int, int, int)> _arrows = const [];
@@ -96,8 +99,27 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
   SheetModel? get _model => _grid.sheetModel;
   bool get _canEdit => _record.ext == 'xlsx' || _record.ext == 'xlsm';
 
+  void _setFullScreen(bool on) {
+    if (_fullScreen == on) return;
+    _grid.commitEditing();
+    setState(() => _fullScreen = on);
+    try {
+      SystemChrome.setEnabledSystemUIMode(on ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge);
+    } catch (_) {}
+  }
+
+  void _enterEditor() {
+    if (!_canEdit) return;
+    setState(() => _editing = true);
+  }
+
   @override
   void dispose() {
+    if (_fullScreen) {
+      try {
+        SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+      } catch (_) {}
+    }
     _disposed = true;
     _grid.commitEditing();
     if (_dirty) _save();
@@ -2532,6 +2554,9 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
   List<OfficeGroup> _viewGroups(SheetModel? m) {
     {
         return [
+          OfficeGroup(caption: 'Window', children: [
+            _big(Icons.fullscreen, 'Full Screen', () => _setFullScreen(true)),
+          ]),
           OfficeGroup(caption: 'Show', children: [
             _big(Icons.short_text, 'Formula Bar', () => setState(() => _showFormulaBar = !_showFormulaBar), active: _showFormulaBar),
             _big(Icons.grid_on, 'Gridlines', () => _toggleSheetView((s) => s.showGridLines = !s.showGridLines), active: m?.showGridLines ?? true),
@@ -3218,8 +3243,26 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
   @override
   Widget build(BuildContext context) {
     final objectSelected = _editing && _selectedObject != null;
-    return Scaffold(
-      appBar: AppBar(
+    return PopScope(
+      canPop: !_fullScreen,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _fullScreen) _setFullScreen(false);
+      },
+      child: Scaffold(
+      floatingActionButton: !_editing && _canEdit && !_fullScreen
+          ? Padding(
+              padding: const EdgeInsets.only(bottom: 64),
+              child: FloatingActionButton(
+                heroTag: null,
+                tooltip: 'Edit',
+                backgroundColor: _green,
+                foregroundColor: Colors.white,
+                onPressed: _enterEditor,
+                child: const Icon(Icons.edit),
+              ),
+            )
+          : null,
+      appBar: _fullScreen ? null : AppBar(
         backgroundColor: _editing ? _green : null,
         foregroundColor: _editing ? Colors.white : null,
         title: Text(_record.originalName, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
@@ -3228,8 +3271,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
             IconButton(tooltip: 'Undo', onPressed: _undo.isEmpty ? null : _undoStep, icon: const Icon(Icons.undo, size: 20)),
             IconButton(tooltip: 'Redo', onPressed: _redo.isEmpty ? null : _redoStep, icon: const Icon(Icons.redo, size: 20)),
           ],
-          if (_canEdit && !_editing)
-            IconButton(tooltip: 'Edit', onPressed: () => setState(() => _editing = true), icon: const Icon(Icons.edit_outlined, size: 20)),
+          if (!_editing) IconButton(tooltip: 'Full Screen', onPressed: () => _setFullScreen(true), icon: const Icon(Icons.fullscreen, size: 22)),
           if (_editing)
             IconButton(
               tooltip: 'Done',
@@ -3286,11 +3328,12 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
       ),
       // The grid's status bar pads itself above the system navigation bar.
       body: SafeArea(
-        top: false,
+        top: _fullScreen,
         bottom: false,
-        child: Column(
+        child: Stack(children: [
+        Positioned.fill(child: Column(
           children: [
-            if (_editing)
+            if (_editing && !_fullScreen)
               OfficeRibbon(
                 accent: _green,
                 tabs: _tabNames,
@@ -3363,7 +3406,8 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
                   },
                   showGrid: true,
                   showHeadings: _showHeadings,
-                  showFormulaBar: _showFormulaBar,
+                  // A clean Viewer: the formula bar shows only in the Editor.
+                  showFormulaBar: _showFormulaBar && _editing && !_fullScreen,
                   initialSheet: 0,
                   onAddSheet: _canEdit && _editing ? _addSheet : null,
                   onPasswordNeeded: _askOpenPassword,
@@ -3371,8 +3415,25 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
               ),
             ),
           ],
-        ),
+        )),
+        if (_fullScreen)
+          Positioned(
+            top: 6,
+            right: 6,
+            child: Material(
+              color: Colors.black.withValues(alpha: 0.45),
+              shape: const CircleBorder(),
+              child: IconButton(
+                tooltip: 'Exit Full Screen',
+                color: Colors.white,
+                onPressed: () => _setFullScreen(false),
+                icon: const Icon(Icons.fullscreen_exit),
+              ),
+            ),
+          ),
+        ]),
       ),
+    ),
     );
   }
 
