@@ -4,8 +4,9 @@ import '../../services/formula_engine.dart';
 import 'excel_chart.dart';
 import 'grid_painter.dart' show kExcelGreen, hexToColor;
 import 'selection.dart';
-import 'sheet_ops.dart' show FindOptions;
+import 'sheet_ops.dart' show FindOptions, cfRuleDescription, cfRulesByPriority, renumberCfPriorities, setCfStopIfTrue;
 import 'workbook_model.dart';
+import 'xlsx_io.dart' show parseSqref, sqrefOf;
 
 // ---------------------------------------------------------------------------
 // Small building blocks
@@ -946,6 +947,307 @@ Future<(List<String>, int)?> showCfValueDialog(BuildContext context, String titl
             final values = [if (valueCount >= 1) a.text.trim(), if (valueCount >= 2) b.text.trim()];
             if (values.any((v) => v.isEmpty)) return;
             Navigator.pop(ctx, (values, preset));
+          }),
+        )),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Conditional Formatting Rules Manager
+// ---------------------------------------------------------------------------
+
+/// The formula Excel stores for a text rule.
+String cfTextFormula(String type, String text, String topLeft) {
+  final t = text.replaceAll('"', '""');
+  switch (type) {
+    case 'notContainsText':
+      return 'ISERROR(SEARCH("$t",$topLeft))';
+    case 'beginsWith':
+      return 'LEFT($topLeft,LEN("$t"))="$t"';
+    case 'endsWith':
+      return 'RIGHT($topLeft,LEN("$t"))="$t"';
+    default:
+      return 'NOT(ISERROR(SEARCH("$t",$topLeft)))';
+  }
+}
+
+Widget _cfPreview(WorkbookModel book, CfRule rule) {
+  if (rule.type == 'colorScale' || rule.type == 'dataBar') {
+    final colors = rule.colors.isEmpty ? ['638EC6'] : rule.colors;
+    return Container(
+      width: 64,
+      height: 22,
+      decoration: BoxDecoration(
+        gradient: colors.length > 1 ? LinearGradient(colors: [for (final c in colors) hexToColor(c) ?? Colors.white]) : null,
+        color: colors.length == 1 ? hexToColor(colors.first) : null,
+        border: Border.all(color: const Color(0xFFD0D0D0)),
+      ),
+    );
+  }
+  if (rule.raw != null && rule.dxfId == null) {
+    return const SizedBox(width: 64, height: 22, child: Center(child: Text('—', style: TextStyle(fontSize: 12))));
+  }
+  final dxf = book.styles.renderDxf(rule.dxfId);
+  return Container(
+    width: 64,
+    height: 22,
+    alignment: Alignment.center,
+    decoration: BoxDecoration(
+      color: hexToColor(dxf['fill']) ?? Colors.white,
+      border: Border.all(color: hexToColor(dxf['borderColor']) ?? const Color(0xFFD0D0D0)),
+    ),
+    child: Text('AaBbCc',
+        style: TextStyle(
+          fontSize: 11,
+          color: hexToColor(dxf['color']) ?? Colors.black,
+          fontWeight: dxf['bold'] == true ? FontWeight.w700 : FontWeight.w400,
+          fontStyle: dxf['italic'] == true ? FontStyle.italic : FontStyle.normal,
+        )),
+  );
+}
+
+/// Excel's Conditional Formatting Rules Manager: shows the rules of the
+/// selection or the sheet in priority order; edit, delete, move up/down
+/// and Stop If True. Returns the sheet's new rule list (priorities 1..n)
+/// or null when cancelled.
+Future<List<CfRule>?> showCfRulesManager(BuildContext context, WorkbookModel book, int sheetIndex, CellRange selection) {
+  final sheet = book.sheets[sheetIndex];
+  final rules = [for (final r in cfRulesByPriority(sheet)) r.clone()];
+  var scope = rules.any((r) => r.ranges.any((x) => x.intersects(selection))) ? 0 : 1;
+  CfRule? selected;
+  return showDialog<List<CfRule>>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(builder: (ctx, setState) {
+      final shown = [for (final r in rules) if (scope == 1 || r.ranges.any((x) => x.intersects(selection))) r];
+      if (selected != null && !shown.contains(selected)) selected = null;
+      void move(int delta) {
+        final rule = selected;
+        if (rule == null) return;
+        // Move past the neighbour shown in the list (hidden rules keep
+        // their relative place).
+        final shownIndex = shown.indexOf(rule);
+        final target = shownIndex + delta;
+        if (target < 0 || target >= shown.length) return;
+        final other = shown[target];
+        final a = rules.indexOf(rule), b = rules.indexOf(other);
+        rules[a] = other;
+        rules[b] = rule;
+        setState(() {});
+      }
+
+      return AlertDialog(
+        title: const Text('Conditional Formatting Rules Manager'),
+        contentPadding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+        content: SizedBox(
+          width: 520,
+          height: 380,
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(children: [
+              const Text('Show formatting rules for: ', style: TextStyle(fontSize: 13)),
+              Expanded(
+                child: DropdownButton<int>(
+                  isExpanded: true,
+                  value: scope,
+                  items: const [
+                    DropdownMenuItem(value: 0, child: Text('Current Selection', style: TextStyle(fontSize: 13))),
+                    DropdownMenuItem(value: 1, child: Text('This Worksheet', style: TextStyle(fontSize: 13))),
+                  ],
+                  onChanged: (v) => setState(() => scope = v ?? 0),
+                ),
+              ),
+            ]),
+            Wrap(spacing: 4, children: [
+              TextButton.icon(
+                onPressed: selected == null
+                    ? null
+                    : () async {
+                        final edited = await showCfRuleEditor(ctx, book, selected!);
+                        if (edited != null) setState(() => rules[rules.indexOf(selected!)] = selected = edited);
+                      },
+                icon: const Icon(Icons.edit_outlined, size: 18),
+                label: const Text('Edit Rule…'),
+              ),
+              TextButton.icon(
+                onPressed: selected == null ? null : () => setState(() => rules.remove(selected)),
+                icon: const Icon(Icons.delete_outline, size: 18),
+                label: const Text('Delete Rule'),
+              ),
+              IconButton(tooltip: 'Move Up', onPressed: selected == null ? null : () => move(-1), icon: const Icon(Icons.arrow_upward, size: 18)),
+              IconButton(tooltip: 'Move Down', onPressed: selected == null ? null : () => move(1), icon: const Icon(Icons.arrow_downward, size: 18)),
+            ]),
+            const Divider(height: 1),
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 4),
+              child: Row(children: [
+                Expanded(flex: 5, child: Text('Rule (applied in order shown)', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700))),
+                SizedBox(width: 70, child: Text('Format', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700))),
+                Expanded(flex: 3, child: Text('Applies to', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700))),
+                SizedBox(width: 56, child: Text('Stop If True', style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700))),
+              ]),
+            ),
+            Expanded(
+              child: shown.isEmpty
+                  ? const Center(child: Text('No rules', style: TextStyle(color: Colors.black54)))
+                  : ListView(children: [
+                      for (final rule in shown)
+                        Material(
+                          color: identical(rule, selected) ? kExcelGreen.withValues(alpha: 0.12) : Colors.transparent,
+                          child: InkWell(
+                            onTap: () => setState(() => selected = rule),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 4),
+                              child: Row(children: [
+                                Expanded(flex: 5, child: Text(cfRuleDescription(rule), style: const TextStyle(fontSize: 12.5))),
+                                SizedBox(width: 70, child: Align(alignment: Alignment.centerLeft, child: _cfPreview(book, rule))),
+                                Expanded(flex: 3, child: Text('=${sqrefOf(rule.ranges)}', textDirection: TextDirection.ltr, style: const TextStyle(fontSize: 12))),
+                                SizedBox(
+                                  width: 56,
+                                  child: Checkbox(
+                                    value: rule.stopIfTrue,
+                                    onChanged: (v) => setState(() => setCfStopIfTrue(rule, v ?? false)),
+                                  ),
+                                ),
+                              ]),
+                            ),
+                          ),
+                        ),
+                    ]),
+            ),
+          ]),
+        ),
+        actions: okCancel(ctx, () {
+          renumberCfPriorities(rules);
+          Navigator.pop(ctx, rules);
+        }),
+      );
+    }),
+  );
+}
+
+/// Edit Formatting Rule: the range it applies to, its values and format.
+Future<CfRule?> showCfRuleEditor(BuildContext context, WorkbookModel book, CfRule source) {
+  final rule = source.clone();
+  final range = TextEditingController(text: sqrefOf(rule.ranges));
+  final v1 = TextEditingController(text: rule.type == 'top10' ? '${rule.rank ?? 10}' : (rule.formulas.isNotEmpty ? rule.formulas[0] : ''));
+  final v2 = TextEditingController(text: rule.formulas.length > 1 ? rule.formulas[1] : '');
+  final text = TextEditingController(text: rule.text ?? '');
+  var op = rule.operator ?? 'between';
+  int? preset;
+  final hasFormat = rule.raw == null && rule.type != 'colorScale' && rule.type != 'dataBar';
+  const textTypes = {'containsText', 'notContainsText', 'beginsWith', 'endsWith'};
+  const ops = ['between', 'notBetween', 'equal', 'notEqual', 'greaterThan', 'lessThan', 'greaterThanOrEqual', 'lessThanOrEqual'];
+  const opNames = ['between', 'not between', 'equal to', 'not equal to', 'greater than', 'less than', 'greater than or equal to', 'less than or equal to'];
+  String? error;
+  return showDialog<CfRule>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(builder: (ctx, setState) => AlertDialog(
+          title: const Text('Edit Formatting Rule'),
+          content: SizedBox(
+            width: 380,
+            child: SingleChildScrollView(
+              child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(cfRuleDescription(rule), style: const TextStyle(fontWeight: FontWeight.w600)),
+                _section('Applies to'),
+                TextField(controller: range, textDirection: TextDirection.ltr, decoration: const InputDecoration(isDense: true, hintText: 'A1:B10')),
+                if (rule.raw == null && rule.type == 'cellIs') ...[
+                  _section('Format only cells with Cell Value'),
+                  DropdownButton<String>(
+                    isExpanded: true,
+                    value: op,
+                    items: [for (var i = 0; i < ops.length; i++) DropdownMenuItem(value: ops[i], child: Text(opNames[i]))],
+                    onChanged: (v) => setState(() => op = v ?? op),
+                  ),
+                  TextField(controller: v1, textDirection: TextDirection.ltr, decoration: const InputDecoration(isDense: true)),
+                  if (op == 'between' || op == 'notBetween') ...[
+                    const Text('and'),
+                    TextField(controller: v2, textDirection: TextDirection.ltr, decoration: const InputDecoration(isDense: true)),
+                  ],
+                ],
+                if (rule.raw == null && textTypes.contains(rule.type)) ...[
+                  _section('Text'),
+                  TextField(controller: text, decoration: const InputDecoration(isDense: true)),
+                ],
+                if (rule.raw == null && rule.type == 'top10') ...[
+                  _section(rule.percent ? 'Percent' : 'Items'),
+                  TextField(controller: v1, keyboardType: TextInputType.number, decoration: const InputDecoration(isDense: true)),
+                ],
+                if (rule.raw == null && rule.type == 'expression') ...[
+                  _section('Format values where this formula is true'),
+                  TextField(controller: v1, textDirection: TextDirection.ltr, decoration: const InputDecoration(isDense: true, prefixText: '=')),
+                ],
+                if (hasFormat) ...[
+                  _section('Format'),
+                  DropdownButton<int?>(
+                    isExpanded: true,
+                    value: preset,
+                    hint: Row(children: [_cfPreview(book, rule), const SizedBox(width: 8), const Text('Keep current format')]),
+                    items: [
+                      const DropdownMenuItem<int?>(value: null, child: Text('Keep current format')),
+                      for (var i = 0; i < kCfPresets.length; i++) DropdownMenuItem<int?>(value: i, child: Text(kCfPresets[i].$1, style: TextStyle(color: hexToColor(kCfPresets[i].$2), backgroundColor: hexToColor(kCfPresets[i].$3)))),
+                    ],
+                    onChanged: (v) => setState(() => preset = v),
+                  ),
+                ],
+                _section(''),
+                CheckboxListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  value: rule.stopIfTrue,
+                  title: const Text('Stop If True'),
+                  onChanged: (v) => setState(() => setCfStopIfTrue(rule, v ?? false)),
+                ),
+                if (error != null) Text(error!, style: const TextStyle(color: Colors.red, fontSize: 12)),
+              ]),
+            ),
+          ),
+          actions: okCancel(ctx, () {
+            final ranges = parseSqref(range.text.replaceAll(r'$', '').replaceAll(',', ' ').trim().toUpperCase());
+            if (ranges.isEmpty) {
+              setState(() => error = 'Enter a valid range, like A1:B10.');
+              return;
+            }
+            final oldTopLeft = cellName(rule.ranges.first.top, rule.ranges.first.left);
+            rule.ranges = ranges;
+            final topLeft = cellName(ranges.first.top, ranges.first.left);
+            String value(String v) {
+              final t = v.trim();
+              if (t.startsWith('=')) return t.substring(1);
+              final n = parseNumber(t);
+              if (n != null) return formatNumber(n);
+              if (t.startsWith('"') || RegExp(r'^\$?[A-Za-z]{1,3}\$?\d+$').hasMatch(t)) return t;
+              return '"${t.replaceAll('"', '""')}"';
+            }
+
+            if (rule.raw == null) switch (rule.type) {
+              case 'cellIs':
+                if (v1.text.trim().isEmpty) {
+                  setState(() => error = 'Enter a value.');
+                  return;
+                }
+                rule.operator = op;
+                rule.formulas = [value(v1.text), if (op == 'between' || op == 'notBetween') value(v2.text.isEmpty ? v1.text : v2.text)];
+              case 'top10':
+                rule.rank = int.tryParse(v1.text.trim()) ?? rule.rank;
+              case 'expression':
+                final f = v1.text.trim();
+                rule.formulas = [f.startsWith('=') ? f.substring(1) : f];
+              default:
+                if (textTypes.contains(rule.type)) {
+                  rule.text = text.text;
+                  rule.formulas = [cfTextFormula(rule.type, text.text, topLeft)];
+                } else if (rule.formulas.isNotEmpty && oldTopLeft != topLeft && rule.raw == null) {
+                  // Keep relative formulas pointing at the new top-left.
+                  final first = parseCellName(oldTopLeft)!;
+                  rule.formulas = [
+                    for (final f in rule.formulas) shiftFormula('=$f', ranges.first.top - first.$1, ranges.first.left - first.$2).substring(1),
+                  ];
+                }
+            }
+            if (preset != null) {
+              final p = kCfPresets[preset!];
+              rule.dxfId = book.styles.addDxf(fontColor: p.$2, fill: p.$3, borderColor: p.$4);
+            }
+            Navigator.pop(ctx, rule);
           }),
         )),
   );

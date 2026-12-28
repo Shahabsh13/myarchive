@@ -1431,10 +1431,10 @@ List<String> validationList(WorkbookModel book, int sheetIndex, DvRule rule) {
 
 /// Checks typed input against the cell's validation rule; null when valid,
 /// else the rule that failed.
-DvRule? validateInput(WorkbookModel book, int sheetIndex, int row, int column, String input) {
+DvRule? validateInput(WorkbookModel book, int sheetIndex, int row, int column, String input, {bool ignoreShowError = false}) {
   final sheet = book.sheets[sheetIndex];
   final rule = sheet.validationAt(row, column);
-  if (rule == null || rule.type == 'any' || !rule.showError) return null;
+  if (rule == null || rule.type == 'any' || (!rule.showError && !ignoreShowError)) return null;
   final text = input.trim();
   if (text.isEmpty) return rule.allowBlank ? null : rule;
   if (text.startsWith('=')) return null;
@@ -1493,3 +1493,128 @@ DvRule? validateInput(WorkbookModel book, int sheetIndex, int row, int column, S
 
 /// `Sheet1!$A$1:$B$2` for [range] on [sheet].
 String absoluteRef(WorkbookModel book, int sheet, CellRange range) => sheetRangeRef(book.sheets[sheet].name, range);
+
+
+// ===========================================================================
+// Circle Invalid Data
+// ===========================================================================
+
+/// Cells whose current value breaks their data validation rule (Excel's
+/// Circle Invalid Data), within the used range. At most [limit] cells.
+List<(int, int)> invalidCells(WorkbookModel book, int sheetIndex, {int limit = 255}) {
+  final sheet = book.sheets[sheetIndex];
+  final out = <(int, int)>[];
+  final seen = <int>{};
+  for (final rule in sheet.validations) {
+    for (final r in rule.ranges) {
+      final bottom = math.min(r.bottom, sheet.usedRows - 1);
+      final right = math.min(r.right, sheet.usedColumns - 1);
+      for (var row = r.top; row <= bottom; row++) {
+        for (var c = r.left; c <= right; c++) {
+          if (!seen.add(row * 20000 + c)) continue;
+          final value = sheet.value(row, c);
+          // Blank cells are only invalid when blanks are not allowed and
+          // Excel would check them; it does not circle empty cells.
+          if (value.isEmpty) continue;
+          if (sheet.validationAt(row, c) != rule) continue;
+          if (validateInput(book, sheetIndex, row, c, value, ignoreShowError: true) != null) {
+            out.add((row, c));
+            if (out.length >= limit) return out;
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+// ===========================================================================
+// Conditional Formatting Rules Manager
+// ===========================================================================
+
+/// Renumbers rule priorities 1..n in list order (the manager's order).
+void renumberCfPriorities(List<CfRule> rules) {
+  for (var i = 0; i < rules.length; i++) {
+    rules[i].priority = i + 1;
+  }
+}
+
+/// The rules sorted by priority (stable).
+List<CfRule> cfRulesByPriority(SheetModel sheet) {
+  final indexed = [for (var i = 0; i < sheet.cfRules.length; i++) (i, sheet.cfRules[i])];
+  indexed.sort((a, b) {
+    final c = a.$2.priority.compareTo(b.$2.priority);
+    return c != 0 ? c : a.$1.compareTo(b.$1);
+  });
+  return [for (final e in indexed) e.$2];
+}
+
+String _cfOperatorText(String? op) => switch (op) {
+      'greaterThan' => '>',
+      'lessThan' => '<',
+      'greaterThanOrEqual' => '>=',
+      'lessThanOrEqual' => '<=',
+      'equal' => '=',
+      'notEqual' => '<>',
+      'notBetween' => 'not between',
+      _ => 'between',
+    };
+
+/// How the Rules Manager names a rule, like Excel.
+String cfRuleDescription(CfRule rule) {
+  String f(int i) => i < rule.formulas.length ? rule.formulas[i] : '';
+  switch (rule.type) {
+    case 'cellIs':
+      final op = rule.operator ?? 'between';
+      if (op == 'between' || op == 'notBetween') return 'Cell Value ${_cfOperatorText(op)} ${f(0)} and ${f(1)}';
+      return 'Cell Value ${_cfOperatorText(op)} ${f(0)}';
+    case 'containsText':
+      return 'Cell Value contains "${rule.text ?? ''}"';
+    case 'notContainsText':
+      return 'Cell Value does not contain "${rule.text ?? ''}"';
+    case 'beginsWith':
+      return 'Cell Value begins with "${rule.text ?? ''}"';
+    case 'endsWith':
+      return 'Cell Value ends with "${rule.text ?? ''}"';
+    case 'duplicateValues':
+      return 'Duplicate Values';
+    case 'uniqueValues':
+      return 'Unique Values';
+    case 'top10':
+      return '${rule.bottom ? 'Bottom' : 'Top'} ${rule.rank ?? 10}${rule.percent ? '%' : ''}';
+    case 'aboveAverage':
+      return rule.aboveAverage == false ? 'Below Average' : 'Above Average';
+    case 'expression':
+      return 'Formula: =${f(0)}';
+    case 'colorScale':
+      return 'Graded Color Scale';
+    case 'dataBar':
+      return 'Data Bar';
+    case 'iconSet':
+      return 'Icon Set';
+    case 'containsBlanks':
+      return 'Blanks';
+    case 'notContainsBlanks':
+      return 'No Blanks';
+    case 'containsErrors':
+      return 'Errors';
+    case 'notContainsErrors':
+      return 'No Errors';
+    case 'timePeriod':
+      return 'Dates Occurring';
+  }
+  return rule.type;
+}
+
+/// Sets Stop If True on a rule, also in the kept XML of rules the app does
+/// not model.
+void setCfStopIfTrue(CfRule rule, bool on) {
+  rule.stopIfTrue = on;
+  final raw = rule.raw;
+  if (raw == null) return;
+  final open = RegExp(r'^<cfRule\b([^>]*?)(/?)>').firstMatch(raw);
+  if (open == null) return;
+  var attrs = open.group(1)!.replaceAll(RegExp(r'\s*\bstopIfTrue="[^"]*"'), '');
+  if (on) attrs = '$attrs stopIfTrue="1"';
+  rule.raw = raw.replaceRange(open.start, open.end, '<cfRule$attrs${open.group(2)}>');
+}

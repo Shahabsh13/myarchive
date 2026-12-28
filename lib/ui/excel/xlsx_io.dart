@@ -1132,7 +1132,10 @@ String _cfXml(SheetModel sheet) {
   if (sheet.cfRules.isEmpty) return '';
   final b = StringBuffer();
   var priority = 1;
-  for (final rule in sheet.cfRules) {
+  // Written in priority order (the Rules Manager's order).
+  final ordered = [for (var i = 0; i < sheet.cfRules.length; i++) (i, sheet.cfRules[i])]
+    ..sort((a, b) => a.$2.priority != b.$2.priority ? a.$2.priority.compareTo(b.$2.priority) : a.$1.compareTo(b.$1));
+  for (final (_, rule) in ordered) {
     if (rule.ranges.isEmpty) continue;
     b.write('<conditionalFormatting sqref="${sqrefOf(rule.ranges)}">');
     if (rule.raw != null) {

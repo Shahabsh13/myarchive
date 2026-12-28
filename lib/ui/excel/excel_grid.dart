@@ -147,6 +147,7 @@ class XlsxViewer extends StatefulWidget {
     this.onObjectsChanged,
     this.objectBuilder,
     this.traceArrows = const [],
+    this.validationCircles = const [],
     this.onObjectSelected,
   });
 
@@ -176,6 +177,9 @@ class XlsxViewer extends StatefulWidget {
 
   /// Trace Precedents/Dependents arrows on the shown sheet.
   final List<(int, int, int, int)> traceArrows;
+
+  /// Circle Invalid Data marks on the shown sheet.
+  final List<(int, int)> validationCircles;
 
   final FileRecord record;
   final int maxRows;
@@ -376,7 +380,8 @@ class _XlsxViewerState extends State<XlsxViewer>
     if (reload) _load();
     if (oldWidget.showHeadings != widget.showHeadings ||
         oldWidget.showGrid != widget.showGrid ||
-        oldWidget.traceArrows != widget.traceArrows) {
+        oldWidget.traceArrows != widget.traceArrows ||
+        oldWidget.validationCircles != widget.validationCircles) {
       _invalidate();
     }
     if (oldWidget.editing && !widget.editing) {
@@ -516,6 +521,9 @@ class _XlsxViewerState extends State<XlsxViewer>
 
   @override
   List<(int, int, int, int)> get traceArrows => widget.traceArrows;
+
+  @override
+  List<(int, int)> get validationCircles => widget.validationCircles;
 
   @override
   CellRange? get fillPreview => _fillPreview;

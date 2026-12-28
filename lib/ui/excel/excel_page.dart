@@ -60,6 +60,10 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
   bool _showHeadings = true;
   bool _showFormulas = false;
   List<(int, int, int, int)> _arrows = const [];
+
+  // Circle Invalid Data marks and the sheet they belong to.
+  List<(int, int)> _circles = const [];
+  int _circleSheet = -1;
   int? _selectedObject;
 
   // Format Painter: 0 off, 1 once, 2 sticky.
@@ -103,6 +107,10 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
 
   void _markDirty() {
     _dirty = true;
+    final book = _book;
+    if (_circles.isNotEmpty && book != null && _circleSheet < book.sheets.length) {
+      _circles = invalidCells(book, _circleSheet);
+    }
     _saveTimer?.cancel();
     _saveTimer = Timer(const Duration(milliseconds: 900), _save);
     if (mounted && !_disposed) setState(() {});
@@ -1050,6 +1058,32 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
       add.priority = 1;
       sheet.cfRules.insert(0, add);
     }, format: true);
+  }
+
+  /// Circle Invalid Data (DATA > Data Validation).
+  void _circleInvalid() {
+    final book = _book;
+    if (book == null) return;
+    final cells = invalidCells(book, _sheet);
+    setState(() {
+      _circles = cells;
+      _circleSheet = _sheet;
+    });
+    if (cells.isEmpty) {
+      _snack(_model!.validations.isEmpty ? 'This sheet has no data validation.' : 'No invalid data found.');
+    } else if (cells.length >= 255) {
+      _snack('Only the first 255 invalid cells are circled.');
+    }
+  }
+
+  /// Conditional Formatting Rules Manager.
+  Future<void> _manageCfRules() async {
+    final book = _book;
+    if (book == null) return;
+    _grid.commitEditing();
+    final rules = await showCfRulesManager(context, book, _sheet, _sel);
+    if (rules == null) return;
+    _change((book, sheet) => sheet.cfRules = rules, format: true);
   }
 
   Future<void> _validation() async {
@@ -2325,10 +2359,16 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
             _big(Icons.playlist_remove, 'Remove Duplicates', _removeDuplicates),
             _menu<String>(Icons.fact_check_outlined, 'Data Validation', () => [
                   _item('dv', 'Data Validation…'),
+                  _item('circle', 'Circle Invalid Data'),
+                  _item('clearCircles', 'Clear Validation Circles'),
                   _item('clear', 'Clear Validation'),
                 ], (v) {
               if (v == 'dv') {
                 _validation();
+              } else if (v == 'circle') {
+                _circleInvalid();
+              } else if (v == 'clearCircles') {
+                setState(() => _circles = const []);
               } else {
                 final target = _sel;
                 _change((book, sheet) => sheet.validations.removeWhere((r) => r.ranges.any((x) => x.intersects(target))));
@@ -2604,7 +2644,9 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
         _header('Clear Rules'),
         _item('clearSelection', 'Clear Rules from Selected Cells'),
         _item('clearSheet', 'Clear Rules from Entire Sheet'),
-      ], _cf);
+        const PopupMenuDivider(),
+        _item('manage', 'Manage Rules…', Icons.list_alt),
+      ], (v) => v == 'manage' ? _manageCfRules() : _cf(v));
 
   String _numberCategoryOf(String code) {
     if (code == 'General') return 'General';
@@ -2781,6 +2823,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
                   onObjectSelected: (i) => setState(() => _selectedObject = i),
                   objectBuilder: _buildObject,
                   traceArrows: _arrows,
+                  validationCircles: _circleSheet == _sheet ? _circles : const [],
                   onSelect: (sheet, row, column) {
                     final changedSheet = sheet != _sheet;
                     _sheet = sheet;

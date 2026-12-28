@@ -225,6 +225,9 @@ abstract class GridSource {
   /// Trace Precedents/Dependents arrows: from cell → to cell.
   List<(int, int, int, int)> get traceArrows;
 
+  /// Circle Invalid Data: cells drawn with a red ellipse.
+  List<(int, int)> get validationCircles;
+
   /// The fill handle drag preview, or null.
   CellRange? get fillPreview;
 
@@ -1026,6 +1029,19 @@ class GridPainter extends CustomPainter {
           ..lineTo((p2 - u * 9 - n * 4.5).dx, (p2 - u * 9 - n * 4.5).dy)
           ..close();
         canvas.drawPath(head, paint);
+      }
+    }
+    // Circle Invalid Data: red ellipses around cells that break their rule.
+    if (src.validationCircles.isNotEmpty) {
+      final paint = Paint()
+        ..color = const Color(0xFFE00000)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.6;
+      for (final (r, c) in src.validationCircles) {
+        final merge = src.sheet.mergeAt(r, c);
+        final rect = _rangeRect(merge ?? CellRange.cell(r, c));
+        if (rect == null || rect.width <= 0 || rect.height <= 0) continue;
+        canvas.drawOval(_m(rect).inflate(math.max(3.0, rect.height * 0.18)), paint);
       }
     }
     canvas.restore();
