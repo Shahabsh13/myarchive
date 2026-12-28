@@ -321,3 +321,102 @@ class DefinedNameModel {
 
   DefinedNameModel clone() => DefinedNameModel(name, value, localSheet: localSheet, hidden: hidden, comment: comment);
 }
+
+/// One column of an Excel table.
+class TableColumnModel {
+  TableColumnModel(this.name, {this.totalsRowFunction, this.totalsRowLabel, this.extraAttrs = '', this.inner = ''});
+
+  String name;
+
+  /// sum, average, count, countNums, max, min, stdDev, var, custom, or null.
+  String? totalsRowFunction;
+  String? totalsRowLabel;
+
+  /// Attributes the app does not model (dataDxfId, ...), kept as read.
+  String extraAttrs;
+
+  /// Child elements kept as read (calculatedColumnFormula, ...).
+  String inner;
+
+  TableColumnModel clone() => TableColumnModel(name,
+      totalsRowFunction: totalsRowFunction, totalsRowLabel: totalsRowLabel, extraAttrs: extraAttrs, inner: inner);
+}
+
+/// An Excel table (ListObject): `xl/tables/tableN.xml`.
+class TableModel {
+  TableModel({
+    required this.name,
+    required this.ref,
+    required this.columns,
+    this.id = 0,
+    String? displayName,
+    this.headerRowCount = 1,
+    this.totalsRowCount = 0,
+    this.styleName = 'TableStyleMedium2',
+    this.showFirstColumn = false,
+    this.showLastColumn = false,
+    this.showRowStripes = true,
+    this.showColumnStripes = false,
+    this.path = '',
+    this.extraAttrs = '',
+    this.rawAutoFilter = '',
+    this.rawSortState = '',
+    this.rawTail = '',
+  }) : displayName = displayName ?? name;
+
+  int id;
+  String name;
+  String displayName;
+  CellRange ref;
+  List<TableColumnModel> columns;
+  int headerRowCount;
+  int totalsRowCount;
+
+  /// TableStyleMedium2 etc.; empty = no style.
+  String styleName;
+  bool showFirstColumn;
+  bool showLastColumn;
+  bool showRowStripes;
+  bool showColumnStripes;
+
+  /// Part path when read from the file.
+  String path;
+
+  /// Root attributes not modeled (tableType, dxf ids, ...).
+  String extraAttrs;
+
+  /// The original `<autoFilter>` (kept while its range is unchanged), the
+  /// original `<sortState>` and elements after `<tableStyleInfo>`.
+  String rawAutoFilter;
+  String rawSortState;
+  String rawTail;
+
+  bool get hasHeader => headerRowCount > 0;
+  bool get hasTotals => totalsRowCount > 0;
+
+  /// Rows holding data (without header and totals).
+  CellRange get dataRange => CellRange(ref.top + headerRowCount, ref.left, ref.bottom - totalsRowCount, ref.right);
+
+  /// The AutoFilter range: header and data, without the totals row.
+  CellRange get filterRange => CellRange(ref.top, ref.left, ref.bottom - totalsRowCount, ref.right);
+
+  TableModel clone() => TableModel(
+        name: name,
+        ref: ref,
+        columns: [for (final c in columns) c.clone()],
+        id: id,
+        displayName: displayName,
+        headerRowCount: headerRowCount,
+        totalsRowCount: totalsRowCount,
+        styleName: styleName,
+        showFirstColumn: showFirstColumn,
+        showLastColumn: showLastColumn,
+        showRowStripes: showRowStripes,
+        showColumnStripes: showColumnStripes,
+        path: path,
+        extraAttrs: extraAttrs,
+        rawAutoFilter: rawAutoFilter,
+        rawSortState: rawSortState,
+        rawTail: rawTail,
+      );
+}

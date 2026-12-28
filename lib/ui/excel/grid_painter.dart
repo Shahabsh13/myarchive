@@ -222,6 +222,9 @@ abstract class GridSource {
   /// Conditional formatting of a cell (`A1` key), or null.
   CfOverlay? cfAt(String key);
 
+  /// The table style look of a cell (`A1` key), under its own formats.
+  CfOverlay? tableAt(String key);
+
   /// Trace Precedents/Dependents arrows: from cell → to cell.
   List<(int, int, int, int)> get traceArrows;
 
@@ -424,7 +427,7 @@ class GridPainter extends CustomPainter {
     if (l.showHeadings) _paintHeaders(canvas, size, mc0, mc1, mr0, mr1, fc1, fr1);
   }
 
-  TextStyle _cellTextStyle(Map<String, dynamic>? style, bool link, [CfOverlay? cf]) {
+  TextStyle _cellTextStyle(Map<String, dynamic>? style, bool link, [CfOverlay? cf, CfOverlay? table]) {
     final l = src.layout;
     final pt = (style?['fontSize'] as num?)?.toDouble() ?? 11;
     final strike = cf?.strike ?? style?['strike'] == true;
@@ -433,8 +436,8 @@ class GridPainter extends CustomPainter {
       fontSize: pt * l.scale,
       height: 1.15,
       fontFamily: style?['fontFamily'] as String?,
-      color: link ? const Color(0xFF0563C1) : (hexToColor(cf?.color) ?? hexToColor(style?['color']) ?? Colors.black),
-      fontWeight: (cf?.bold ?? style?['bold'] == true) ? FontWeight.w700 : FontWeight.w400,
+      color: link ? const Color(0xFF0563C1) : (hexToColor(cf?.color) ?? hexToColor(style?['color']) ?? hexToColor(table?.color) ?? Colors.black),
+      fontWeight: (cf?.bold ?? (style?['bold'] == true || table?.bold == true)) ? FontWeight.w700 : FontWeight.w400,
       fontStyle: (cf?.italic ?? style?['italic'] == true) ? FontStyle.italic : FontStyle.normal,
       decoration: TextDecoration.combine([
         if (underline) TextDecoration.underline,
@@ -745,7 +748,7 @@ class GridPainter extends CustomPainter {
     }
     final cf = src.cfAt(cellName(row, column));
     if (cf?.fill != null) return hexToColor(cf!.fill);
-    return hexToColor(sheet.style(row, column)?['fill']);
+    return hexToColor(sheet.style(row, column)?['fill']) ?? (sheet.tables.isEmpty ? null : hexToColor(src.tableAt(cellName(row, column))?.fill));
   }
 
   /// The text to show in a cell, or `null` when it is empty.
@@ -809,7 +812,7 @@ class GridPainter extends CustomPainter {
     final value = isText ? raw : parseCellValue(raw);
     final isNumber = !src.showFormulas && value is double;
     final centered = value is bool || value is FormulaError;
-    final textStyle = _cellTextStyle(style, hasLink, src.cfAt(cellName(row, column)));
+    final textStyle = _cellTextStyle(style, hasLink, src.cfAt(cellName(row, column)), src.tableAt(cellName(row, column)));
     final indent = ((style?['indent'] as num?)?.toDouble() ?? 0) * 9 * l.scale;
     final pad = 2.5 * l.scale;
     final rotation = (style?['rotation'] as num?)?.toInt() ?? 0;

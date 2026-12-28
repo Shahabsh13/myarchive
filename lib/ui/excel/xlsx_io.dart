@@ -28,6 +28,8 @@ const String ctVml = 'application/vnd.openxmlformats-officedocument.vmlDrawing';
 const String ctDrawing = 'application/vnd.openxmlformats-officedocument.drawing+xml';
 const String ctChart = 'application/vnd.openxmlformats-officedocument.drawingml.chart+xml';
 const String ctStyles = 'application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml';
+const String ctTable = 'application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml';
+const String relTable = '$_relBase/table';
 
 String _typeEnd(String type) => type.split('/').last;
 
@@ -244,6 +246,15 @@ void _readSheet(
             sheet.raw['__drawingRoot'] = parsed.rootAttrs;
             sheet.objects = parsed.objects;
           }
+        }
+      case 'tableParts':
+        for (final m in RegExp(r'<tablePart\b[^>]*?\b[\w]+:id="([^"]*)"').allMatches(text)) {
+          final rel = rels[m.group(1)!];
+          if (rel == null) continue;
+          final path = resolvePartPath(sheet.path, rel.$2);
+          final txml = _text(parts, path);
+          final table = txml == null ? null : parseTableXml(txml, path);
+          if (table != null) sheet.tables.add(table);
         }
       case 'legacyDrawing':
         final id = RegExp(r'\b[\w]+:id="([^"]*)"').firstMatch(text)?.group(1);
@@ -533,6 +544,9 @@ class _Package {
   final Map<String, Uint8List> parts;
   final _ContentTypes types;
 
+  /// Table parts written in this save (paths must be unique).
+  final Set<String> writtenTables = {};
+
   void putText(String path, String text) => parts[path] = Uint8List.fromList(utf8.encode(text));
 
   String? text(String path) => _text(parts, path);
@@ -617,6 +631,21 @@ Map<String, Uint8List> encodeXlsxParts(WorkbookModel book) {
     }
   }
 
+  // Table ids and names are unique in the workbook.
+  final tableIds = <int>{};
+  for (final sheet in book.sheets) {
+    for (final t in sheet.tables) {
+      if (t.id <= 0 || tableIds.contains(t.id)) {
+        var n = 1;
+        while (tableIds.contains(n) || book.sheets.any((s) => s.tables.any((o) => o != t && o.id == n))) {
+          n++;
+        }
+        t.id = n;
+      }
+      tableIds.add(t.id);
+    }
+  }
+
   final takenPaths = <String>{};
   var vmlIdmap = 1;
   for (var i = 0; i < book.sheets.length; i++) {
@@ -632,6 +661,14 @@ Map<String, Uint8List> encodeXlsxParts(WorkbookModel book) {
     }
     pkg.types.set(sheet.path, ctWorksheet);
     _writeSheet(book, i, sheet, pkg, vmlIdmap++);
+  }
+
+  // Table parts no longer used (table converted to a range, sheet deleted).
+  for (final path in pkg.parts.keys.toList()) {
+    if (path.startsWith('xl/tables/') && path.endsWith('.xml') && !path.contains('/_rels/') && !pkg.writtenTables.contains(path)) {
+      final type = pkg.types.overrides['/$path'];
+      if (type == null || type == ctTable) pkg.removePart(path);
+    }
   }
 
   // Unique sheet ids.
@@ -771,7 +808,7 @@ void _writeSheet(WorkbookModel book, int index, SheetModel sheet, _Package pkg, 
   for (final e in rels.entries.toList()) {
     final t = _typeEnd(e.value.$1);
     if (rawIds.contains(e.key)) continue;
-    if (t == 'hyperlink' || t == 'comments' || t == 'vmlDrawing' || t == 'drawing') rels.remove(e.key);
+    if (t == 'hyperlink' || t == 'comments' || t == 'vmlDrawing' || t == 'drawing' || t == 'table') rels.remove(e.key);
   }
   final elements = <String, String>{};
   sheet.raw.forEach((tag, xml) {
@@ -990,6 +1027,28 @@ void _writeSheet(WorkbookModel book, int index, SheetModel sheet, _Package pkg, 
     sheet.commentsPath = '';
     sheet.vmlPath = '';
     elements.remove('legacyDrawing');
+  }
+
+  // Excel tables.
+  if (sheet.tables.isNotEmpty) {
+    final t = StringBuffer('<tableParts count="${sheet.tables.length}">');
+    for (final table in sheet.tables) {
+      syncTableHeaders(sheet, table);
+      final taken = pkg.writtenTables;
+      if (table.path.isEmpty || taken.contains(table.path)) {
+        table.path = pkg.freePath('xl/tables', 'table', 'xml', taken);
+      }
+      taken.add(table.path);
+      pkg.putText(table.path, tableXml(table));
+      pkg.types.set(table.path, ctTable);
+      final id = freeRelId(rels);
+      rels[id] = (relTable, relativeTarget(sheet.path, table.path), '');
+      t.write('<tablePart r:id="$id"/>');
+    }
+    t.write('</tableParts>');
+    elements['tableParts'] = t.toString();
+  } else {
+    elements.remove('tableParts');
   }
 
   var root = sheet.rootAttrs.trim();
@@ -1358,4 +1417,165 @@ List<int> _blankPackage() {
     archive.addFile(ArchiveFile(name, data.length, data));
   });
   return ZipEncoder().encode(archive);
+}
+
+
+// ===========================================================================
+// Excel tables
+// ===========================================================================
+
+String _decodeTableName(String s) => xmlUnescape(s).replaceAllMapped(RegExp(r'_x([0-9A-Fa-f]{4})_'), (m) => String.fromCharCode(int.parse(m.group(1)!, radix: 16)));
+
+String _encodeTableName(String s) => xmlEscape(s.replaceAll('\n', '_x000a_').replaceAll('\r', '_x000d_'));
+
+/// Reads `xl/tables/tableN.xml`.
+TableModel? parseTableXml(String xml, String path) {
+  final root = RegExp(r'<table\b([^>]*)>').firstMatch(xml);
+  if (root == null) return null;
+  final a = root.group(1)!;
+  final ref = CellRange.tryParse(xmlAttr(a, 'ref'));
+  if (ref == null) return null;
+  final columns = <TableColumnModel>[];
+  for (final m in RegExp(r'<tableColumn\b([^>]*?)(?:/>|>([\s\S]*?)</tableColumn>)').allMatches(xml)) {
+    final ca = m.group(1)!;
+    var extra = ca;
+    for (final n in const ['id', 'name', 'totalsRowFunction', 'totalsRowLabel']) {
+      extra = xmlSetAttr(extra, n, null);
+    }
+    columns.add(TableColumnModel(
+      _decodeTableName(xmlAttr(ca, 'name')),
+      totalsRowFunction: xmlAttrOrNull(ca, 'totalsRowFunction'),
+      totalsRowLabel: xmlAttrOrNull(ca, 'totalsRowLabel') == null ? null : xmlUnescape(xmlAttr(ca, 'totalsRowLabel')),
+      extraAttrs: extra.trim().isEmpty ? '' : ' ${extra.trim()}',
+      inner: m.group(2) ?? '',
+    ));
+  }
+  final style = RegExp(r'<tableStyleInfo\b([^>]*?)/?>').firstMatch(xml)?.group(1);
+  bool flag(String name, bool fallback) {
+    if (style == null) return fallback;
+    final v = xmlAttrOrNull(style, name);
+    return v == null ? false : (v == '1' || v == 'true');
+  }
+
+  var extra = a;
+  // Namespace declarations stay so prefixed attributes (xr:uid) stay valid.
+  for (final n in const ['xmlns', 'id', 'name', 'displayName', 'ref', 'headerRowCount', 'totalsRowCount', 'totalsRowShown']) {
+    extra = xmlSetAttr(extra, n, null);
+  }
+  final autoFilter = RegExp(r'<autoFilter\b[^>]*/>|<autoFilter\b[^>]*>[\s\S]*?</autoFilter>').firstMatch(xml)?.group(0) ?? '';
+  final sortState = RegExp(r'<sortState\b[^>]*/>|<sortState\b[^>]*>[\s\S]*?</sortState>').firstMatch(xml)?.group(0) ?? '';
+  final tail = RegExp(r'<extLst\b[\s\S]*?</extLst>').firstMatch(xml)?.group(0) ?? '';
+  final header = int.tryParse(xmlAttr(a, 'headerRowCount')) ?? 1;
+  return TableModel(
+    id: int.tryParse(xmlAttr(a, 'id')) ?? 0,
+    name: xmlUnescape(xmlAttr(a, 'name').isEmpty ? xmlAttr(a, 'displayName') : xmlAttr(a, 'name')),
+    displayName: xmlUnescape(xmlAttr(a, 'displayName').isEmpty ? xmlAttr(a, 'name') : xmlAttr(a, 'displayName')),
+    ref: ref,
+    columns: columns,
+    headerRowCount: header,
+    totalsRowCount: int.tryParse(xmlAttr(a, 'totalsRowCount')) ?? 0,
+    styleName: style == null ? '' : xmlUnescape(xmlAttr(style, 'name')),
+    showFirstColumn: flag('showFirstColumn', false),
+    showLastColumn: flag('showLastColumn', false),
+    showRowStripes: flag('showRowStripes', true),
+    showColumnStripes: flag('showColumnStripes', false),
+    path: path,
+    extraAttrs: extra.trim().isEmpty ? '' : ' ${extra.trim()}',
+    rawAutoFilter: autoFilter,
+    rawSortState: sortState,
+    rawTail: tail,
+  );
+}
+
+/// Column names follow the header cells (Excel requires it); empty or
+/// repeated names get Excel's ColumnN / Name2 form, written back to the
+/// header cells.
+void syncTableHeaders(SheetModel sheet, TableModel table) {
+  final count = table.ref.columnCount;
+  while (table.columns.length < count) {
+    table.columns.add(TableColumnModel(''));
+  }
+  if (table.columns.length > count) table.columns.removeRange(count, table.columns.length);
+  final used = <String>{};
+  for (var i = 0; i < count; i++) {
+    final col = table.columns[i];
+    var name = table.hasHeader ? cellDisplayTextPlain(sheet, table.ref.top, table.ref.left + i) : col.name;
+    if (name.trim().isEmpty) name = 'Column${i + 1}';
+    var unique = name;
+    var n = 2;
+    while (used.contains(unique.toLowerCase())) {
+      unique = '$name$n';
+      n++;
+    }
+    used.add(unique.toLowerCase());
+    col.name = unique;
+    if (table.hasHeader && sheet.value(table.ref.top, table.ref.left + i) != unique) {
+      sheet.setValue(table.ref.top, table.ref.left + i, unique);
+      sheet.formulas.remove(cellName(table.ref.top, table.ref.left + i));
+      sheet.textCells.add(cellName(table.ref.top, table.ref.left + i));
+    }
+  }
+}
+
+/// The text of a cell for a table header: its value as shown.
+String cellDisplayTextPlain(SheetModel sheet, int row, int column) {
+  final v = sheet.value(row, column);
+  if (v.isEmpty || sheet.textCells.contains(cellName(row, column))) return v;
+  final n = parseNumber(v);
+  if (n == null) return v;
+  final code = sheet.styles[cellName(row, column)]?['formatCode'] as String?;
+  if (code != null && code != '@' && code.toLowerCase() != 'general') {
+    try {
+      return formatWithPattern(n, code);
+    } catch (_) {}
+  }
+  return formatNumber(n);
+}
+
+/// Writes `xl/tables/tableN.xml` as Excel does.
+String tableXml(TableModel t) {
+  final b = StringBuffer('$kXmlHead<table xmlns="$kMainNs" id="${t.id}" name="${xmlEscape(t.name)}" displayName="${xmlEscape(t.displayName)}" ref="${t.ref.name}"');
+  if (t.headerRowCount != 1) b.write(' headerRowCount="${t.headerRowCount}"');
+  if (t.totalsRowCount > 0) {
+    b.write(' totalsRowCount="${t.totalsRowCount}"');
+  } else {
+    b.write(' totalsRowShown="0"');
+  }
+  b.write(t.extraAttrs);
+  b.write('>');
+  if (t.hasHeader) {
+    final ref = t.filterRange.name;
+    final raw = t.rawAutoFilter;
+    if (raw.isNotEmpty && xmlAttr(RegExp(r'<autoFilter\b([^>]*)').firstMatch(raw)?.group(1) ?? '', 'ref') == ref) {
+      b.write(raw);
+    } else {
+      b.write('<autoFilter ref="$ref"/>');
+    }
+    if (t.rawSortState.isNotEmpty) {
+      final sortRef = CellRange.tryParse(xmlAttr(RegExp(r'<sortState\b([^>]*)').firstMatch(t.rawSortState)?.group(1) ?? '', 'ref'));
+      if (sortRef != null && t.ref.contains(sortRef.top, sortRef.left) && t.ref.contains(sortRef.bottom, sortRef.right)) b.write(t.rawSortState);
+    }
+  }
+  b.write('<tableColumns count="${t.columns.length}">');
+  for (var i = 0; i < t.columns.length; i++) {
+    final c = t.columns[i];
+    b.write('<tableColumn id="${i + 1}" name="${_encodeTableName(c.name)}"');
+    if (c.totalsRowLabel != null && t.hasTotals) b.write(' totalsRowLabel="${xmlEscape(c.totalsRowLabel!)}"');
+    if (c.totalsRowFunction != null && t.hasTotals) b.write(' totalsRowFunction="${c.totalsRowFunction}"');
+    b.write(c.extraAttrs);
+    if (c.inner.isEmpty) {
+      b.write('/>');
+    } else {
+      b.write('>${c.inner}</tableColumn>');
+    }
+  }
+  b.write('</tableColumns>');
+  if (t.styleName.isNotEmpty) {
+    b.write('<tableStyleInfo name="${xmlEscape(t.styleName)}" showFirstColumn="${t.showFirstColumn ? 1 : 0}" showLastColumn="${t.showLastColumn ? 1 : 0}" showRowStripes="${t.showRowStripes ? 1 : 0}" showColumnStripes="${t.showColumnStripes ? 1 : 0}"/>');
+  } else {
+    b.write('<tableStyleInfo showFirstColumn="${t.showFirstColumn ? 1 : 0}" showLastColumn="${t.showLastColumn ? 1 : 0}" showRowStripes="${t.showRowStripes ? 1 : 0}" showColumnStripes="${t.showColumnStripes ? 1 : 0}"/>');
+  }
+  b.write(t.rawTail);
+  b.write('</table>');
+  return b.toString();
 }

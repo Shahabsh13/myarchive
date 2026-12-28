@@ -7,6 +7,7 @@ import 'package:pdf/widgets.dart' as pw;
 import '../../services/formula_engine.dart';
 import 'selection.dart';
 import 'sheet_ops.dart' show cellDisplayText;
+import 'table_ops.dart' show computeTableFormats;
 import 'workbook_model.dart';
 import 'xml_util.dart';
 
@@ -359,6 +360,7 @@ pw.Widget _pageWidget(
   // A right-to-left sheet prints its first column on the right.
   double sx(double logicalX, double width) => rtl ? availW - offsetX - logicalX - width : offsetX + logicalX;
 
+  final tableLook = sheet.tables.isEmpty ? const {} : computeTableFormats(sheet);
   final colSet = page.columns.toSet();
   final rowSet = page.rows.toSet();
   final colIndex = {for (var i = 0; i < page.columns.length; i++) page.columns[i]: i};
@@ -407,7 +409,7 @@ pw.Widget _pageWidget(
               final firstC = page.columns.firstWhere((x) => x >= merge.left && x <= merge.right, orElse: () => -1);
               if (firstR != r || firstC != c) continue;
             }
-            final fill = _color(sheet.style(merge?.top ?? r, merge?.left ?? c)?['fill']);
+            final fill = _color(sheet.style(merge?.top ?? r, merge?.left ?? c)?['fill']) ?? _color(tableLook[cellName(r, c)]?.fill);
             if (fill == null) continue;
             final rect = rectOf(r, c);
             if (rect == null) continue;
@@ -564,10 +566,10 @@ pw.Widget _pageWidget(
       final fontSize = ((style?['fontSize'] as num?)?.toDouble() ?? 11) * scale;
       final textStyle = pw.TextStyle(
         fontSize: fontSize,
-        color: _color(style?['color']) ?? PdfColors.black,
-        fontWeight: style?['bold'] == true ? pw.FontWeight.bold : pw.FontWeight.normal,
+        color: _color(style?['color']) ?? _color(tableLook[cellName(ar, ac)]?.color) ?? PdfColors.black,
+        fontWeight: style?['bold'] == true || tableLook[cellName(ar, ac)]?.bold == true ? pw.FontWeight.bold : pw.FontWeight.normal,
         fontStyle: style?['italic'] == true ? pw.FontStyle.italic : pw.FontStyle.normal,
-        font: fonts == null ? null : (style?['bold'] == true ? fonts.bold : fonts.regular),
+        font: fonts == null ? null : (style?['bold'] == true || tableLook[cellName(ar, ac)]?.bold == true ? fonts.bold : fonts.regular),
         decoration: style?['underline'] == true
             ? pw.TextDecoration.underline
             : (style?['strike'] == true ? pw.TextDecoration.lineThrough : null),

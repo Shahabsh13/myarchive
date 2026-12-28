@@ -103,6 +103,9 @@ class SheetModel {
   List<CfRule> cfRules = [];
   List<DvRule> validations = [];
   List<SheetObject> objects = [];
+
+  /// Excel tables on this sheet.
+  List<TableModel> tables = [];
   SheetProtectionModel protection = SheetProtectionModel();
 
   /// Worksheet elements the app does not model, by tag, written back as read.
@@ -161,6 +164,7 @@ class SheetModel {
       ..cfRules = [for (final r in cfRules) r.clone()]
       ..validations = [for (final r in validations) r.clone()]
       ..objects = [for (final o in objects) o.clone()]
+      ..tables = [for (final t in tables) t.clone()]
       ..protection = protection.clone()
       ..raw = Map.of(raw)
       ..rootAttrs = rootAttrs
@@ -255,6 +259,14 @@ class SheetModel {
   bool isRowHidden(int row) => hiddenRows.contains(row);
 
   bool isColumnHidden(int column) => hiddenCols.contains(column);
+
+  /// The table containing a cell, or null.
+  TableModel? tableAt(int row, int column) {
+    for (final t in tables) {
+      if (t.ref.contains(row, column)) return t;
+    }
+    return null;
+  }
 
   /// The data validation rule of a cell, or null.
   DvRule? validationAt(int row, int column) {

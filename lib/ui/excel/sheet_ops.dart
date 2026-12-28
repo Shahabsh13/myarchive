@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import '../../services/formula_engine.dart';
 import 'selection.dart';
+import 'table_ops.dart' show shiftTables, uniqueTableName;
 import 'workbook_model.dart';
 import 'xlsx_io.dart' show resolveRefValues, sheetRangeRef;
 
@@ -204,6 +205,7 @@ void shiftCells(WorkbookModel book, int sheetIndex, {required bool rows, require
       if (moveRange(m) case final moved? when moved.cellCount > 1) moved,
   ];
   sheet.reindexMerges();
+  shiftTables(sheet, rows: rows, at: at, count: count, band: band);
   for (final rule in sheet.cfRules) {
     rule.ranges = [for (final r in rule.ranges) if (moveRange(r) case final m?) m];
   }
@@ -1159,6 +1161,21 @@ int copySheet(WorkbookModel book, int index, int to) {
   for (final o in copy.objects) {
     o.rawXml = null; // written as new parts
     o.rawRels.clear();
+  }
+  // Copied tables get their own part, id and name (Table1 → Table1_2).
+  for (final t in copy.tables) {
+    t
+      ..path = ''
+      ..id = 0
+      ..extraAttrs = t.extraAttrs.replaceAll(RegExp(r'\s*\bxr:uid="[^"]*"'), '');
+    var n = 2;
+    while (book.sheets.any((s) => s.tables.any((o) => o.name.toLowerCase() == '${t.name}_$n'.toLowerCase())) ||
+        copy.tables.any((o) => o != t && o.name.toLowerCase() == '${t.name}_$n'.toLowerCase())) {
+      n++;
+    }
+    t.name = '${t.name}_$n';
+    t.displayName = t.name;
+    if (book.definedNames.any((d) => d.name.toLowerCase() == t.name.toLowerCase())) t.name = t.displayName = uniqueTableName(book);
   }
   final locals = [for (final d in book.definedNames) if (d.localSheet == index) d.clone()];
   final at = to.clamp(0, book.sheets.length);

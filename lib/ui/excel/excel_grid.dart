@@ -15,6 +15,7 @@ import '../../services/formula_engine.dart';
 import 'grid_painter.dart';
 import 'selection.dart';
 import 'sheet_ops.dart';
+import 'table_ops.dart' show computeTableFormats;
 import 'workbook_model.dart';
 import 'xlsx_io.dart';
 
@@ -259,6 +260,7 @@ class _XlsxViewerState extends State<XlsxViewer>
   int get _freezeColumns => _book == null ? 0 : sheet.freezeColumns;
   bool get _sheetRtl => _book != null && sheet.rtl;
   Map<String, CfOverlay>? _cfCache;
+  Map<String, CfOverlay>? _tableCache;
   CellRange? _fillPreview;
   int? _selectedObject;
   Offset? _objectDragStart;
@@ -520,6 +522,13 @@ class _XlsxViewerState extends State<XlsxViewer>
   }
 
   @override
+  CfOverlay? tableAt(String key) {
+    if (_book == null || sheet.tables.isEmpty) return null;
+    _tableCache ??= computeTableFormats(sheet);
+    return _tableCache![key];
+  }
+
+  @override
   List<(int, int, int, int)> get traceArrows => widget.traceArrows;
 
   @override
@@ -579,6 +588,7 @@ class _XlsxViewerState extends State<XlsxViewer>
   void _invalidate() {
     _layoutCache = null;
     _cfCache = null;
+    _tableCache = null;
     if (mounted) _repaint.value++;
   }
 

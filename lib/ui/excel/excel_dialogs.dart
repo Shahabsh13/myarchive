@@ -4,6 +4,7 @@ import '../../services/formula_engine.dart';
 import 'excel_chart.dart';
 import 'grid_painter.dart' show kExcelGreen, hexToColor;
 import 'selection.dart';
+import 'table_ops.dart' show kTableStyleNames, tableStylePalette, tableStyleLabel;
 import 'sheet_ops.dart' show FindOptions, cfRuleDescription, cfRulesByPriority, renumberCfPriorities, setCfStopIfTrue;
 import 'workbook_model.dart';
 import 'xlsx_io.dart' show parseSqref, sqrefOf;
@@ -1571,4 +1572,96 @@ Future<(bool, String, double, double?, String)?> showSeriesDialog(BuildContext c
           }),
         )),
   );
+}
+
+// ---------------------------------------------------------------------------
+// Tables
+// ---------------------------------------------------------------------------
+
+/// A small picture of a table style (header, stripes) for the picker.
+Widget tableStyleSwatch(String name, {double width = 56, double rowHeight = 7, bool selected = false}) {
+  final p = tableStylePalette(name);
+  Color? c(String? hex) => hexToColor(hex);
+  Widget row(Color? fill, {Color? line}) => Container(
+        height: rowHeight,
+        decoration: BoxDecoration(color: fill ?? Colors.white, border: Border(bottom: BorderSide(color: line ?? const Color(0x22000000), width: 0.5))),
+      );
+  return Container(
+    width: width,
+    decoration: BoxDecoration(border: Border.all(color: selected ? kExcelGreen : const Color(0xFFBDBDBD), width: selected ? 2 : 1)),
+    child: Column(mainAxisSize: MainAxisSize.min, children: [
+      row(c(p.headerFill) ?? (p.headerColor != null ? Colors.white : null), line: c(p.headerColor)),
+      for (var i = 0; i < 4; i++) row(i.isEven ? (c(p.stripeFill) ?? c(p.bodyFill)) : c(p.bodyFill)),
+    ]),
+  );
+}
+
+/// Picks a built-in table style; returns its name or null.
+Future<String?> showTableStylePicker(BuildContext context, {String? current}) => showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Table Styles'),
+        content: SizedBox(
+          width: 380,
+          height: 420,
+          child: ListView(children: [
+            for (final group in const ['Light', 'Medium', 'Dark']) ...[
+              _section(group),
+              Wrap(spacing: 8, runSpacing: 8, children: [
+                for (final name in kTableStyleNames.where((n) => n.startsWith('TableStyle$group')))
+                  Tooltip(
+                    message: tableStyleLabel(name),
+                    child: InkWell(onTap: () => Navigator.pop(ctx, name), child: tableStyleSwatch(name, selected: name == current)),
+                  ),
+              ]),
+            ],
+          ]),
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel'))],
+      ),
+    );
+
+/// Create Table: the range and "My table has headers".
+Future<(CellRange, bool)?> showCreateTableDialog(BuildContext context, CellRange range, bool hasHeaders) {
+  final text = TextEditingController(text: '=${absoluteA1(range)}');
+  var headers = hasHeaders;
+  String? error;
+  return showDialog<(CellRange, bool)>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(builder: (ctx, setState) => AlertDialog(
+          title: const Text('Create Table'),
+          content: SizedBox(
+            width: 340,
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+              const Text('Where is the data for your table?'),
+              TextField(controller: text, textDirection: TextDirection.ltr, decoration: const InputDecoration(isDense: true)),
+              CheckboxListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                value: headers,
+                title: const Text('My table has headers'),
+                onChanged: (v) => setState(() => headers = v ?? true),
+              ),
+              if (error != null) Text(error!, style: const TextStyle(color: Colors.red, fontSize: 12)),
+            ]),
+          ),
+          actions: okCancel(ctx, () {
+            var t = text.text.trim();
+            if (t.startsWith('=')) t = t.substring(1);
+            if (t.contains('!')) t = t.substring(t.lastIndexOf('!') + 1);
+            final r = CellRange.tryParse(t);
+            if (r == null) {
+              setState(() => error = 'The reference isn\'t valid.');
+              return;
+            }
+            Navigator.pop(ctx, (r, headers));
+          }),
+        )),
+  );
+}
+
+/// `$A$1:$C$5`.
+String absoluteA1(CellRange r) {
+  String cell(int row, int c) => '\$${columnName(c)}\$${row + 1}';
+  return r.isSingle ? cell(r.top, r.left) : '${cell(r.top, r.left)}:${cell(r.bottom, r.right)}';
 }

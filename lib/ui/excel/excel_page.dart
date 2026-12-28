@@ -22,6 +22,7 @@ import 'file_ops.dart';
 import 'grid_painter.dart' show hexToColor, kExcelGreen;
 import 'pdf_export.dart';
 import 'sheet_ops.dart';
+import 'table_ops.dart';
 import 'xlsx_io.dart';
 
 const Color _green = OfficeStyle.excel;
@@ -414,6 +415,10 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
     final m = _model;
     if (m == null) return;
     final r = _sel;
+    if (kind != 'unmerge' && m.tables.any((t) => t.ref.intersects(r))) {
+      inform(context, 'Microsoft Excel', 'This operation isn\'t allowed in a table. To merge cells, convert the table to a range first (TABLE DESIGN > Convert to Range).');
+      return;
+    }
     if (kind == 'unmerge') {
       _change((book, sheet) {
         sheet.merges.removeWhere((x) => x.intersects(r));
@@ -494,35 +499,22 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
   // Cells: insert, delete, size, hide
   // -------------------------------------------------------------------------
 
-  /// Excel tables keep their own ranges; the app does not move them yet.
-  bool _tableBlocked() {
-    final m = _model;
-    if (m == null || !m.raw.containsKey('tableParts')) return false;
-    inform(context, 'Microsoft Excel',
-        'This sheet contains an Excel table. Inserting or deleting rows and columns on it isn\'t supported in this app yet; use Excel for this change.');
-    return true;
-  }
-
   void _insertRows() {
-    if (_tableBlocked()) return;
     final r = _sel;
     _change((book, sheet) => shiftCells(book, _sheet, rows: true, at: r.top, count: r.rowCount), structure: true);
   }
 
   void _insertColumns() {
-    if (_tableBlocked()) return;
     final r = _sel;
     _change((book, sheet) => shiftCells(book, _sheet, rows: false, at: r.left, count: r.columnCount), structure: true);
   }
 
   void _deleteRows() {
-    if (_tableBlocked()) return;
     final r = _sel;
     _change((book, sheet) => shiftCells(book, _sheet, rows: true, at: r.top, count: -r.rowCount), structure: true);
   }
 
   void _deleteColumns() {
-    if (_tableBlocked()) return;
     final r = _sel;
     _change((book, sheet) => shiftCells(book, _sheet, rows: false, at: r.left, count: -r.columnCount), structure: true);
   }
@@ -570,7 +562,14 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
     _change((book, sheet) => shiftCells(book, _sheet, rows: rows, at: at, count: delete ? -count : count, band: band), structure: true);
   }
 
-  bool _tableBlockedForCells(CellRange r, {required bool rows}) => _tableBlocked();
+  bool _tableBlockedForCells(CellRange r, {required bool rows}) {
+    final m = _model;
+    if (m == null) return false;
+    final band = rows ? (r.left, r.right) : (r.top, r.bottom);
+    if (!shiftCutsTable(m, rows: rows, at: rows ? r.top : r.left, band: band)) return false;
+    inform(context, 'Microsoft Excel', 'This operation is not allowed. The operation is attempting to shift cells in a table on your worksheet.');
+    return true;
+  }
 
   Future<void> _columnWidth() async {
     final m = _model;
@@ -827,6 +826,10 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
       return;
     }
     final region = _range.isSingle ? currentRegion(m, _row, _column) : _sel;
+    if (m.tables.any((t) => t.ref.intersects(region))) {
+      inform(context, 'Microsoft Excel', 'Tables have their own filter buttons on the header row. Select cells outside the table to filter a range.');
+      return;
+    }
     _change((book, sheet) => sheet.autoFilter = AutoFilterModel(region));
   }
 
@@ -2002,7 +2005,11 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
         ..._contextualTabs,
       ];
 
-  List<String> get _contextualTabs => const [];
+  TableModel? get _activeTable => _editing ? _model?.tableAt(_row, _column) : null;
+
+  List<String> get _contextualTabs => [
+        if (_activeTable != null) 'TABLE DESIGN',
+      ];
 
   String get _tabName {
     final names = _tabNames;
@@ -2160,6 +2167,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
                   _header('Number Format'),
                   for (final n in ['Comma', 'Currency', 'Percent']) _item(n, n),
                 ], _cellStyle),
+            _big(Icons.table_view_outlined, 'Format as Table', () => _insertTable()),
             _big(Icons.tune, 'Format Cells', () => _formatCells()),
           ]),
           OfficeGroup(caption: 'Cells', children: [
@@ -2266,6 +2274,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
         ];
       case 'INSERT':
         return [
+          OfficeGroup(caption: 'Tables', children: [_big(Icons.table_chart_outlined, 'Table', () => _insertTable(style: 'TableStyleMedium2'))]),
           OfficeGroup(caption: 'Illustrations', children: [_big(Icons.image_outlined, 'Pictures', _insertPicture)]),
           OfficeGroup(caption: 'Charts', children: [
             for (final t in kChartTypes) _big(t.$3, t.$2, () => _insertChart(t.$1)),
@@ -2440,7 +2449,160 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
         ]),
       ];
 
-  List<OfficeGroup> _contextGroups() => const [];
+  List<OfficeGroup> _contextGroups() {
+    switch (_tabName) {
+      case 'TABLE DESIGN':
+        return _tableGroups();
+    }
+    return const [];
+  }
+
+  // -------------------------------------------------------------------------
+  // Tables
+  // -------------------------------------------------------------------------
+
+  /// INSERT > Table and HOME > Format as Table.
+  Future<void> _insertTable({String? style}) async {
+    final m = _model;
+    final book = _book;
+    if (m == null || book == null) return;
+    _grid.commitEditing();
+    if (_activeTable != null && style != null) {
+      // Format as Table inside a table changes its style.
+      _tableChange((t) => t.styleName = style);
+      return;
+    }
+    var chosen = style;
+    if (chosen == null && _tabName == 'HOME') {
+      chosen = await showTableStylePicker(context);
+      if (chosen == null) return;
+    }
+    if (!mounted) return;
+    final region = _range.isSingle ? currentRegion(m, _row, _column) : _sel;
+    final r = await showCreateTableDialog(context, region, guessHeaders(m, region) || region.rowCount > 1);
+    if (r == null || !mounted) return;
+    final error = tableRangeError(m, r.$1);
+    if (error != null) {
+      inform(context, 'Microsoft Excel', error);
+      return;
+    }
+    _change((book, sheet) {
+      final t = createTable(book, _sheet, r.$1, hasHeaders: r.$2, style: chosen ?? 'TableStyleMedium2');
+      _range = t.ref;
+    }, structure: true);
+    _grid.select(_range);
+    final i = _tabNames.indexOf('TABLE DESIGN');
+    if (i >= 0) setState(() => _tab = i);
+  }
+
+  void _tableChange(void Function(TableModel t) action) {
+    final t = _activeTable;
+    if (t == null) return;
+    final index = _model!.tables.indexOf(t);
+    _change((book, sheet) => action(sheet.tables[index]), format: true);
+  }
+
+  void _tableStructure(void Function(WorkbookModel book, TableModel t) action) {
+    final t = _activeTable;
+    if (t == null) return;
+    final index = _model!.tables.indexOf(t);
+    _change((book, sheet) => action(book, sheet.tables[index]), structure: true);
+  }
+
+  Future<void> _renameTable() async {
+    final t = _activeTable;
+    final book = _book;
+    if (t == null || book == null) return;
+    final name = await askText(context, 'Table Name', 'Name', initial: t.name);
+    if (name == null || name.trim() == t.name || !mounted) return;
+    final error = tableNameError(book, name.trim(), except: t);
+    if (error != null) {
+      inform(context, 'Microsoft Excel', error);
+      return;
+    }
+    _tableChange((t) => t
+      ..name = name.trim()
+      ..displayName = name.trim());
+  }
+
+  Future<void> _resizeTable() async {
+    final t = _activeTable;
+    if (t == null) return;
+    final text = await askText(context, 'Resize Table', 'Select the new data range for your table', initial: '=${absoluteA1(t.ref)}');
+    if (text == null || !mounted) return;
+    var body = text.trim();
+    if (body.startsWith('=')) body = body.substring(1);
+    if (body.contains('!')) body = body.substring(body.lastIndexOf('!') + 1);
+    final range = CellRange.tryParse(body);
+    if (range == null) {
+      inform(context, 'Microsoft Excel', 'The reference isn\'t valid.');
+      return;
+    }
+    final probe = t.clone();
+    final error = resizeTable(_model!.clone(), probe, range);
+    if (error != null) {
+      inform(context, 'Microsoft Excel', error);
+      return;
+    }
+    _tableStructure((book, t) => resizeTable(book.sheets[_sheet], t, range));
+  }
+
+  Future<void> _convertToRange() async {
+    final t = _activeTable;
+    if (t == null) return;
+    final ok = await confirm(context, 'Microsoft Excel', 'Do you want to convert the table to a normal range?', ok: 'Yes');
+    if (!ok) return;
+    _tableStructure((book, t) => convertTableToRange(book, _sheet, t));
+    setState(() => _tab = 1);
+  }
+
+  Future<void> _totalsFunction() async {
+    final t = _activeTable;
+    if (t == null || !t.hasTotals || _row != t.ref.bottom) {
+      _snack('Select a cell in the Total Row first.');
+      return;
+    }
+    const names = ['None', 'Average', 'Count', 'Count Numbers', 'Max', 'Min', 'Sum', 'StdDev', 'Var'];
+    const codes = [null, 'average', 'count', 'countNums', 'max', 'min', 'sum', 'stdDev', 'var'];
+    final i = await pickOne(context, 'Total Row', names);
+    if (i == null) return;
+    final index = _column - t.ref.left;
+    _tableStructure((book, t) => setTotalsFunction(book, _sheet, t, index, codes[i]));
+  }
+
+  List<OfficeGroup> _tableGroups() {
+    final t = _activeTable;
+    if (t == null) return const [];
+    return [
+      OfficeGroup(caption: 'Properties', children: [
+        _big(Icons.badge_outlined, 'Table Name: ${t.name}', _renameTable),
+        _big(Icons.open_in_full, 'Resize Table', _resizeTable),
+      ]),
+      OfficeGroup(caption: 'Tools', children: [
+        _big(Icons.grid_off, 'Convert to Range', _convertToRange),
+        _big(Icons.functions, 'Total Row Function', t.hasTotals ? _totalsFunction : null),
+      ]),
+      OfficeGroup(caption: 'Table Style Options', children: [
+        _big(Icons.table_rows, 'Header Row', () => _tableStructure((book, t) => setTableHeader(book, _sheet, t, !t.hasHeader)), active: t.hasHeader),
+        _big(Icons.functions, 'Total Row', () => _tableStructure((book, t) => setTableTotals(book, _sheet, t, !t.hasTotals)), active: t.hasTotals),
+        _big(Icons.reorder, 'Banded Rows', () => _tableChange((t) => t.showRowStripes = !t.showRowStripes), active: t.showRowStripes),
+        _big(Icons.view_week_outlined, 'Banded Columns', () => _tableChange((t) => t.showColumnStripes = !t.showColumnStripes), active: t.showColumnStripes),
+        _big(Icons.border_left, 'First Column', () => _tableChange((t) => t.showFirstColumn = !t.showFirstColumn), active: t.showFirstColumn),
+        _big(Icons.border_right, 'Last Column', () => _tableChange((t) => t.showLastColumn = !t.showLastColumn), active: t.showLastColumn),
+      ]),
+      OfficeGroup(caption: 'Table Styles', children: [
+        OfficeBigButton(
+          leading: tableStyleSwatch(t.styleName, width: 28, rowHeight: 3.6),
+          label: 'Table Styles',
+          accent: _green,
+          onPressed: () async {
+            final name = await showTableStylePicker(context, current: t.styleName);
+            if (name != null) _tableChange((t) => t.styleName = name);
+          },
+        ),
+      ]),
+    ];
+  }
 
   String get _baseName {
     final name = _record.originalName;
