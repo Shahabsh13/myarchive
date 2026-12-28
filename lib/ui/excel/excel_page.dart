@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
+import 'package:printing/printing.dart';
 
 import '../../core/services.dart';
 import '../../data/models/file_record.dart';
@@ -18,6 +19,7 @@ import 'excel_chart.dart';
 import 'excel_dialogs.dart';
 import 'excel_grid.dart';
 import 'grid_painter.dart' show hexToColor, kExcelGreen;
+import 'pdf_export.dart';
 import 'sheet_ops.dart';
 import 'xlsx_io.dart';
 
@@ -45,7 +47,7 @@ class XlsxPreviewPage extends StatefulWidget {
 class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplaceHost {
   late FileRecord _record = widget.record;
   late bool _editing = widget.startEditing;
-  int _tab = 0;
+  int _tab = 1;
   int _sheet = 0;
   CellRange _range = const CellRange.cell(0, 0);
   int _row = 0;
@@ -1924,12 +1926,29 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
         ],
       );
 
+  /// Ribbon tabs: FILE first like Excel mobile, then the standard tabs and
+  /// the contextual tab of the selected object.
+  List<String> get _tabNames => [
+        'FILE', 'HOME', 'INSERT', 'PAGE LAYOUT', 'FORMULAS', 'DATA', 'REVIEW', 'VIEW', //
+        ..._contextualTabs,
+      ];
+
+  List<String> get _contextualTabs => const [];
+
+  String get _tabName {
+    final names = _tabNames;
+    if (_tab >= names.length) _tab = 1;
+    return names[_tab];
+  }
+
   List<OfficeGroup> _groups() {
     final m = _model;
     final s = _activeStyle;
     final protected = m?.protection.on ?? false;
-    switch (_tab) {
-      case 0:
+    switch (_tabName) {
+      case 'FILE':
+        return _fileGroups();
+      case 'HOME':
         return [
           OfficeGroup(caption: 'Undo', children: [
             _big(Icons.undo, 'Undo', _undo.isEmpty ? null : _undoStep),
@@ -2175,7 +2194,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
                 ], (v) => v == 'goto' ? _goToDialog() : showFindReplaceDialog(context, this, replace: v == 'replace')),
           ]),
         ];
-      case 1:
+      case 'INSERT':
         return [
           OfficeGroup(caption: 'Illustrations', children: [_big(Icons.image_outlined, 'Pictures', _insertPicture)]),
           OfficeGroup(caption: 'Charts', children: [
@@ -2188,7 +2207,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
           OfficeGroup(caption: 'Links', children: [_big(Icons.link, 'Link', _insertLink)]),
           OfficeGroup(caption: 'Notes', children: [_big(Icons.sticky_note_2_outlined, 'Note', _editNote)]),
         ];
-      case 2:
+      case 'PAGE LAYOUT':
         final setup = m?.raw['pageSetup'] ?? '';
         final printOpts = m?.raw['printOptions'] ?? '';
         return [
@@ -2213,7 +2232,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
             _big(Icons.format_textdirection_r_to_l, 'Sheet Right-to-Left', () => _toggleSheetView((s) => s.rtl = !s.rtl), active: m?.rtl ?? false),
           ]),
         ];
-      case 3:
+      case 'FORMULAS':
         return [
           OfficeGroup(caption: 'Function Library', children: [
             _big(Icons.functions, 'Insert Function', () => _insertFunction()),
@@ -2254,7 +2273,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
             _big(Icons.table_view, 'Calculate Sheet', () => _calculate(sheetOnly: true)),
           ]),
         ];
-      case 4:
+      case 'DATA':
         return [
           OfficeGroup(caption: 'Sort & Filter', children: [
             _big(Icons.arrow_upward, 'Sort A to Z', () => _quickSort(true)),
@@ -2280,7 +2299,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
             }),
           ]),
         ];
-      case 5:
+      case 'REVIEW':
         return [
           OfficeGroup(caption: 'Proofing', children: [_big(Icons.analytics_outlined, 'Workbook Statistics', _workbookStatistics)]),
           OfficeGroup(caption: 'Notes', children: [
@@ -2294,7 +2313,15 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
             _big(Icons.shield_outlined, 'Protect Workbook', _toggleWorkbookProtection, active: _book?.lockStructure ?? false),
           ]),
         ];
+      case 'VIEW':
+        return _viewGroups(m);
       default:
+        return _contextGroups();
+    }
+  }
+
+  List<OfficeGroup> _viewGroups(SheetModel? m) {
+    {
         return [
           OfficeGroup(caption: 'Show', children: [
             _big(Icons.short_text, 'Formula Bar', () => setState(() => _showFormulaBar = !_showFormulaBar), active: _showFormulaBar),
@@ -2317,6 +2344,113 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
                 ], _freeze, active: (m?.freezeRows ?? 0) > 0 || (m?.freezeColumns ?? 0) > 0),
           ]),
         ];
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // FILE tab: export, print, save as, templates, protection
+  // -------------------------------------------------------------------------
+
+  List<OfficeGroup> _fileGroups() => [
+        OfficeGroup(caption: 'Export', children: [
+          _big(Icons.picture_as_pdf_outlined, 'Export to PDF', _exportPdf),
+          _big(Icons.print_outlined, 'Print', _print),
+        ]),
+      ];
+
+  List<OfficeGroup> _contextGroups() => const [];
+
+  String get _baseName {
+    final name = _record.originalName;
+    final dot = name.lastIndexOf('.');
+    return dot > 0 ? name.substring(0, dot) : name;
+  }
+
+  static PdfFonts? _fontsCache;
+
+  Future<PdfFonts?> _pdfFonts() async {
+    if (_fontsCache != null) return _fontsCache;
+    try {
+      final regular = await rootBundle.load('assets/fonts/Vazirmatn-Regular.ttf');
+      final bold = await rootBundle.load('assets/fonts/Vazirmatn-Bold.ttf');
+      return _fontsCache = PdfFonts.fromBytes(regular, bold);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Asks what to print (sheet, workbook, selection) and builds the PDF.
+  Future<Uint8List?> _buildPdf(String title) async {
+    final book = _book;
+    if (book == null) return null;
+    _grid.commitEditing();
+    final choice = await pickOne(context, title, ['Print Active Sheet', 'Print Entire Workbook', 'Print Selection'], selected: 0);
+    if (choice == null || !mounted) return null;
+    final fonts = await _pdfFonts();
+    try {
+      final bytes = await buildWorkbookPdf(
+        book,
+        sheets: choice == 1 ? null : [_sheet],
+        selection: choice == 2 ? _sel : null,
+        fonts: fonts,
+      );
+      return bytes;
+    } catch (_) {
+      _snack('Couldn\'t create the PDF');
+      return null;
+    }
+  }
+
+  /// Adds a new file (PDF, CSV, copy) to the app's files.
+  Future<FileRecord?> _addToFiles(Uint8List bytes, String name) async {
+    final temp = File('${Directory.systemTemp.path}/myarchive_export_${DateTime.now().microsecondsSinceEpoch}_${name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_')}');
+    try {
+      await temp.writeAsBytes(bytes, flush: true);
+      final added = await Services.files.addFile(sourcePath: temp.path, originalName: name);
+      return added.file;
+    } catch (_) {
+      _snack('Couldn\'t save $name');
+      return null;
+    } finally {
+      try {
+        await temp.delete();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _exportPdf() async {
+    final bytes = await _buildPdf('Export to PDF');
+    if (bytes == null || !mounted) return;
+    final name = '$_baseName.pdf';
+    final action = await pickOne(context, 'Export to PDF', ['Save to Files', 'Share…', 'Preview and Print…'], selected: 0);
+    if (action == null) return;
+    switch (action) {
+      case 0:
+        final saved = await _addToFiles(bytes, name);
+        if (saved != null) _snack('Saved "${saved.originalName}" to Files');
+      case 1:
+        try {
+          await Printing.sharePdf(bytes: bytes, filename: name);
+        } catch (_) {
+          _snack('Couldn\'t share the PDF');
+        }
+      default:
+        await _printBytes(bytes);
+    }
+  }
+
+  Future<void> _print() async {
+    final bytes = await _buildPdf('Print');
+    if (bytes == null) return;
+    await _printBytes(bytes);
+  }
+
+  Future<void> _printBytes(Uint8List bytes) async {
+    try {
+      // Android's print dialog shows the page preview and printer choice.
+      await Printing.layoutPdf(name: _baseName, onLayout: (_) async => bytes);
+    } catch (_) {
+      _snack('Printing isn\'t available on this device');
     }
   }
 
@@ -2456,9 +2590,16 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
                   await _openExternal();
                 case 'project':
                   await assignProjectToFile(context, _record);
+                case 'pdf':
+                  await _exportPdf();
+                case 'print':
+                  await _print();
               }
             },
             itemBuilder: (menuContext) => const [
+              PopupMenuItem<String>(value: 'pdf', child: Text('Export to PDF…')),
+              PopupMenuItem<String>(value: 'print', child: Text('Print…')),
+              PopupMenuDivider(),
               PopupMenuItem<String>(value: 'replace', child: Text('Replace File…')),
               PopupMenuItem<String>(value: 'open', child: Text('Open in Another App')),
               PopupMenuItem<String>(value: 'project', child: Text('Move to Project…')),
@@ -2476,8 +2617,8 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
             if (_editing)
               OfficeRibbon(
                 accent: _green,
-                tabs: const ['HOME', 'INSERT', 'PAGE LAYOUT', 'FORMULAS', 'DATA', 'REVIEW', 'VIEW'],
-                selected: _tab,
+                tabs: _tabNames,
+                selected: _tabNames.indexOf(_tabName),
                 onSelect: (i) => setState(() => _tab = i),
                 groups: _groups(),
               ),

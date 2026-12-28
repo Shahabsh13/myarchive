@@ -46,6 +46,10 @@ dependencies:
   speech_to_text: ^7.5.0
   flutter_quill: ^11.6.0
   dart_quill_delta: ^10.8.3
+  pdf: ^3.14.0
+  printing: ^6.0.0
+  image_picker: ^1.2.4
+  pointycastle: ^3.9.1
 
 dev_dependencies:
   flutter_test:
