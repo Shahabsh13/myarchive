@@ -77,7 +77,13 @@ class _RootShellState extends State<RootShell> {
       }
       final record = await _createBlankOffice(word: kind == CreateKind.word);
       if (!mounted) return;
-      await FilePreviewSheet.show(context, record, startEditing: true);
+      // A new blank Excel sheet closed while still empty is not kept.
+      await FilePreviewSheet.show(
+        context,
+        record,
+        startEditing: true,
+        discardIfEmpty: kind == CreateKind.excel,
+      );
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(

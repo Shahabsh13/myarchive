@@ -144,6 +144,7 @@ class FilePreviewSheet extends StatefulWidget {
     FileRecord record, {
     String? highlight,
     bool startEditing = false,
+    bool discardIfEmpty = false,
   }) {
     // اکسل، Word و PDF تمام‌صفحه باز می‌شوند.
     final group = extGroupOf(record.ext);
@@ -153,6 +154,7 @@ class FilePreviewSheet extends StatefulWidget {
         record: record,
         highlight: highlight,
         startEditing: startEditing,
+        discardIfEmpty: discardIfEmpty,
       );
     } else if (group == 'word') {
       page = WordPreviewPage(

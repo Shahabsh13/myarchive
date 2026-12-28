@@ -59,6 +59,9 @@ class XlsxGridController {
   /// Selects a range on the shown sheet and scrolls it into view.
   void select(CellRange range) => _state?._selectRange(range, reveal: true);
 
+  /// Selects the whole sheet, like a tap on the corner of the headings.
+  void selectAll() => _state?._selectAllCells();
+
   /// Opens the inline editor on the active cell with [text].
   void beginEdit(String text) {
     final state = _state;
@@ -708,6 +711,12 @@ class _XlsxViewerState extends State<XlsxViewer>
     _repaint.value++;
     if (reveal) _ensureVisible(anchorRow, anchorCol);
     _notifySelection();
+  }
+
+  void _selectAllCells() {
+    if (_editingRow != null) _commitEdit();
+    final l = layout;
+    _selectRange(CellRange(0, 0, l.rowOf(l.displayRowCount - 1), l.columnCount - 1));
   }
 
   void _selectRange(CellRange range, {int? activeRow, int? activeCol, bool reveal = false}) {

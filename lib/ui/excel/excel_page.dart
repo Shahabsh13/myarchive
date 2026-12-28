@@ -32,12 +32,27 @@ import 'xlsx_io.dart';
 const Color _green = OfficeStyle.excel;
 
 /// Full-screen Excel page: the sheet grid with Excel's ribbon.
+/// A workbook counts as empty when no sheet has a value, formula, note,
+/// link, table or floating object (formatting alone doesn't count).
+bool workbookIsEmpty(WorkbookModel book) {
+  for (final sheet in book.sheets) {
+    if (sheet.objects.isNotEmpty || sheet.tables.isNotEmpty || sheet.formulas.isNotEmpty || sheet.notes.isNotEmpty || sheet.links.isNotEmpty) return false;
+    for (final row in sheet.rows) {
+      for (final v in row) {
+        if (v.isNotEmpty) return false;
+      }
+    }
+  }
+  return true;
+}
+
 class XlsxPreviewPage extends StatefulWidget {
   const XlsxPreviewPage({
     super.key,
     required this.record,
     this.highlight,
     this.startEditing = false,
+    this.discardIfEmpty = false,
   });
 
   final FileRecord record;
@@ -45,6 +60,10 @@ class XlsxPreviewPage extends StatefulWidget {
 
   /// Opens straight in editing mode.
   final bool startEditing;
+
+  /// A new blank workbook: deleted from the archive when it is closed
+  /// without any content.
+  final bool discardIfEmpty;
 
   @override
   State<XlsxPreviewPage> createState() => _XlsxPreviewPageState();
@@ -94,6 +113,13 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
   bool _dirty = false;
   Future<void> _saveChain = Future<void>.value();
   bool _disposed = false;
+
+  /// Set once a file action (Replace File, Encrypt, Move to Project) shows
+  /// the user means to keep the new blank workbook even while it is empty.
+  bool _keepFile = false;
+
+  /// Set when the empty new blank workbook was discarded on close.
+  bool _discarded = false;
 
   WorkbookModel? get _book => _grid.workbook;
   SheetModel? get _model => _grid.sheetModel;
@@ -174,6 +200,40 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
         ],
       ),
     );
+  }
+
+  /// Top-bar buttons on the green editing bar: a dark green icon on a light
+  /// circle when active; a translucent white circle with a faded white icon
+  /// when disabled or [muted].
+  ButtonStyle _barButtonStyle({bool muted = false}) {
+    const activeBg = Color(0xFFE6F2EA);
+    const mutedBg = Color(0x33FFFFFF);
+    const mutedFg = Color(0x99FFFFFF);
+    return IconButton.styleFrom(
+      backgroundColor: muted ? mutedBg : activeBg,
+      foregroundColor: muted ? mutedFg : _green,
+      disabledBackgroundColor: mutedBg,
+      disabledForegroundColor: mutedFg,
+    );
+  }
+
+  /// A new blank workbook (from the + button) that is closed while still
+  /// empty is not kept: its file and archive record are deleted, like an
+  /// empty new note. Runs while the page is popping, before the grid goes.
+  void _discardIfEmptyOnClose() {
+    if (!widget.discardIfEmpty || _keepFile || _discarded) return;
+    _grid.commitEditing();
+    final book = _book;
+    if (book == null || !workbookIsEmpty(book)) return;
+    _discarded = true;
+    _saveTimer?.cancel();
+    _dirty = false;
+    final id = _record.id;
+    _saveChain = _saveChain.then((_) async {
+      try {
+        await Services.files.delete(id);
+      } catch (_) {}
+    });
   }
 
   void _setFullScreen(bool on) {
@@ -1568,25 +1628,52 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
     return Anchor(col, r.top, col + width, r.top + height);
   }
 
-  Future<void> _insertChart(String type) async {
+  /// INSERT > Chart; with [newSheet] (INSERT > Chart in New Sheet) the chart
+  /// is placed on a new worksheet of its own, like CHART > Chart in New Sheet.
+  Future<void> _insertChart(String type, {bool newSheet = false}) async {
     final book = _book;
     final m = _model;
     if (book == null || m == null) return;
+    if (newSheet && !_workbookAllowed()) return;
     final range = _range.isSingle ? currentRegion(m, _row, _column) : _sel;
     final result = await showChartDialog(context, book, _sheet, range, type);
     if (result == null) return;
     final (chartType, title, data, byRows) = result;
+    if (!newSheet) {
+      _change((book, sheet) {
+        sheet.objects.add(SheetObject(
+          kind: 'chart',
+          anchor: _anchorBesideSelection(7, 15),
+          chartType: chartType,
+          title: title,
+          dataSheet: sheet.name,
+          seriesInRows: byRows,
+          seriesRefs: seriesRefsForRange(book, _sheet, data.top, data.left, data.bottom, data.right, byRows: byRows),
+        ));
+      });
+      return;
+    }
+    var target = 0;
     _change((book, sheet) {
-      sheet.objects.add(SheetObject(
+      var n = 1;
+      while (book.sheetIndex('Chart$n') >= 0) {
+        n++;
+      }
+      final chart = SheetObject(
         kind: 'chart',
-        anchor: _anchorBesideSelection(7, 15),
+        anchor: Anchor(0, 0, 11, 24),
         chartType: chartType,
         title: title,
         dataSheet: sheet.name,
         seriesInRows: byRows,
         seriesRefs: seriesRefsForRange(book, _sheet, data.top, data.left, data.bottom, data.right, byRows: byRows),
-      ));
-    });
+      );
+      target = addSheet(book, name: 'Chart$n', index: _sheet + 1);
+      book.sheets[target]
+        ..showGridLines = false
+        ..objects.add(chart);
+    }, structure: true);
+    _grid.showSheet(target);
   }
 
   Future<void> _insertTextBox() async {
@@ -2205,11 +2292,13 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
         ],
       );
 
-  /// Ribbon tabs: the standard tabs and the contextual tab of the selected
-  /// object. File commands (Save As, CSV, templates, password, PDF, print)
-  /// live only in the top bar's ⋮ menu to keep the ribbon short.
+  /// Ribbon tabs, laid out like OfficeSuite Sheets: the standard tabs and the
+  /// contextual tab of the selected object. File commands (Save As, CSV,
+  /// templates, password, PDF, print) and Undo/Redo live only in the top bar
+  /// and its ⋮ menu, never in a tab. Excel-only extras that OfficeSuite lacks
+  /// sit at the end of the closest tab in a "More" group.
   List<String> get _tabNames => [
-        'HOME', 'INSERT', 'PAGE LAYOUT', 'FORMULAS', 'DATA', 'REVIEW', 'VIEW', //
+        'HOME', 'INSERT', 'FORMAT', 'FORMULAS', 'DATA', 'VIEW', 'REVIEW', //
         ..._contextualTabs,
       ];
 
@@ -2236,421 +2325,428 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
 
   List<OfficeGroup> _groups() {
     final m = _model;
-    final s = _activeStyle;
-    final protected = m?.protection.on ?? false;
     switch (_tabName) {
       case 'HOME':
-        return [
-          OfficeGroup(caption: 'Clipboard', children: [
-            _menu<String>(Icons.content_paste, 'Paste', () => [
-                  _item('all', 'Paste', Icons.content_paste),
-                  _item('formulas', 'Formulas', Icons.functions),
-                  _item('values', 'Values', Icons.looks_one_outlined),
-                  _item('formats', 'Formatting', Icons.format_paint_outlined),
-                  _item('transpose', 'Transpose', Icons.swap_horiz),
-                  _item('special', 'Paste Special…', Icons.more_horiz),
-                ], (v) async {
-              if (v == 'special') {
-                final r = await showPasteSpecialDialog(context);
-                if (r != null) _paste(what: r.$1, transpose: r.$2, skipBlanks: r.$3);
-              } else if (v == 'transpose') {
-                _paste(transpose: true);
-              } else {
-                _paste(what: v);
-              }
-            }),
-            _big(Icons.content_cut, 'Cut', () => _copy(cut: true)),
-            _big(Icons.content_copy, 'Copy', _copy),
-            _PainterButton(mode: _painterMode, onTap: _formatPainterTap, onDoubleTap: _formatPainterDouble),
-          ]),
-          OfficeGroup(caption: 'Font', children: [
-            _menu<String>(Icons.font_download_outlined, (s['fontFamily'] as String?) ?? 'Calibri',
-                () => [for (final f in kFontNames) _item(f, f)], (v) => _style({'fontName': v})),
-            _menu<String>(Icons.format_size, formatNumber((s['fontSize'] as num?)?.toDouble() ?? 11),
-                () => [for (final z in kFontSizes) _item(formatNumber(z), formatNumber(z))], (v) => _style({'fontSize': double.parse(v)})),
-            _big(Icons.text_increase, 'Increase Font Size', () => _fontSizeStep(1)),
-            _big(Icons.text_decrease, 'Decrease Font Size', () => _fontSizeStep(-1)),
-            _letter('B', 'Bold', s['bold'] == true, () => _toggle('bold'), bold: true),
-            _letter('I', 'Italic', s['italic'] == true, () => _toggle('italic'), italic: true),
-            _letter('U', 'Underline', s['underline'] == true, () => _toggle('underline'), underline: true),
-            _big(Icons.strikethrough_s, 'Strikethrough', () => _toggle('strike'), active: s['strike'] == true),
-            _menu<String>(Icons.border_all, 'Borders', () => [
-                  _item('bottom', 'Bottom Border', Icons.border_bottom),
-                  _item('top', 'Top Border', Icons.border_top),
-                  _item('left', 'Left Border', Icons.border_left),
-                  _item('right', 'Right Border', Icons.border_right),
-                  const PopupMenuDivider(),
-                  _item('none', 'No Border', Icons.border_clear),
-                  _item('all', 'All Borders', Icons.border_all),
-                  _item('outside', 'Outside Borders', Icons.border_outer),
-                  _item('thickBox', 'Thick Outside Borders', Icons.check_box_outline_blank),
-                  const PopupMenuDivider(),
-                  _item('bottomDouble', 'Bottom Double Border', Icons.border_bottom),
-                  _item('thickBottom', 'Thick Bottom Border', Icons.border_bottom),
-                  _item('topBottom', 'Top and Bottom Border', Icons.border_horizontal),
-                  _item('topDoubleBottom', 'Top and Double Bottom Border', Icons.border_horizontal),
-                  const PopupMenuDivider(),
-                  _item('color', 'Line Color…', Icons.color_lens_outlined),
-                  _item('style', 'Line Style…', Icons.line_style),
-                  _item('more', 'More Borders…', Icons.more_horiz),
-                ], (v) async {
-              if (v == 'color') {
-                final c = await pickColor(context, 'Line Color', noneLabel: 'Automatic');
-                if (c != null) setState(() => _borderColor = c.isEmpty ? null : c);
-              } else if (v == 'style') {
-                const styles = ['thin', 'medium', 'thick', 'double', 'dashed', 'dotted', 'hair', 'mediumDashed', 'dashDot'];
-                final i = await pickOne(context, 'Line Style', styles, selected: styles.indexOf(_borderStyle));
-                if (i != null) setState(() => _borderStyle = styles[i]);
-              } else if (v == 'more') {
-                _formatCells();
-              } else {
-                _borders(v);
-              }
-            }),
-            _colorButton(Icons.format_color_fill, 'Fill Color', _fillColor, () => _style({'fill': _fillColor}), () async {
-              final c = await pickColor(context, 'Fill Color');
-              if (c == null) return;
-              if (c.isNotEmpty) setState(() => _fillColor = c);
-              _style({'fill': c});
-            }),
-            _colorButton(Icons.format_color_text, 'Font Color', _fontColor, () => _style({'color': _fontColor}), () async {
-              final c = await pickColor(context, 'Font Color', noneLabel: 'Automatic');
-              if (c == null) return;
-              if (c.isNotEmpty) setState(() => _fontColor = c);
-              _style({'color': c});
-            }),
-          ]),
-          OfficeGroup(caption: 'Alignment', children: [
-            _big(Icons.vertical_align_top, 'Top Align', () => _style({'valign': 'top'}), active: s['valign'] == 'top'),
-            _big(Icons.vertical_align_center, 'Middle Align', () => _style({'valign': 'center'}), active: s['valign'] == 'center'),
-            _big(Icons.vertical_align_bottom, 'Bottom Align', () => _style({'valign': 'bottom'}), active: s['valign'] == null),
-            _big(Icons.format_align_left, 'Align Left', () => _style({'align': 'left'}), active: s['align'] == 'left'),
-            _big(Icons.format_align_center, 'Center', () => _style({'align': 'center'}), active: s['align'] == 'center'),
-            _big(Icons.format_align_right, 'Align Right', () => _style({'align': 'right'}), active: s['align'] == 'right'),
-            _menu<String>(Icons.text_rotate_up, 'Orientation', () => [
-                  _item('45', 'Angle Counterclockwise', Icons.text_rotation_angleup),
-                  _item('135', 'Angle Clockwise', Icons.text_rotation_angledown),
-                  _item('255', 'Vertical Text', Icons.text_rotate_vertical),
-                  _item('90', 'Rotate Text Up', Icons.text_rotate_up),
-                  _item('180', 'Rotate Text Down', Icons.text_rotation_down),
-                  _item('0', 'No Rotation', Icons.text_rotation_none),
-                  _item('format', 'Format Cell Alignment…', Icons.more_horiz),
-                ], (v) => v == 'format' ? _formatCells(tab: 1) : _style({'rotation': int.parse(v)})),
-            _big(Icons.wrap_text, 'Wrap Text', () => _toggle('wrap'), active: s['wrap'] == true),
-            _big(Icons.keyboard_return, 'Line Break', _lineBreak),
-            _big(Icons.format_indent_decrease, 'Decrease Indent', () => _style({'indent': math.max(0, ((s['indent'] as num?)?.toInt() ?? 0) - 1), if (s['align'] == null) 'align': 'left'})),
-            _big(Icons.format_indent_increase, 'Increase Indent', () => _style({'indent': ((s['indent'] as num?)?.toInt() ?? 0) + 1, if (s['align'] == null) 'align': 'left'})),
-            _menu<String>(Icons.merge_type, 'Merge & Center', () => [
-                  _item('center', 'Merge & Center', Icons.merge_type),
-                  _item('across', 'Merge Across', Icons.table_rows_outlined),
-                  _item('cells', 'Merge Cells', Icons.crop_square),
-                  _item('unmerge', 'Unmerge Cells', Icons.call_split),
-                ], _merge),
-          ]),
-          OfficeGroup(caption: 'Number', children: [
-            _menu<String>(Icons.tag, _numberCategoryOf(_activeFormat), () => [
-                  for (final c in kNumberCategories.where((c) => c != 'Custom')) _item(c, '$c   ${_preview(c)}'),
-                  _item('more', 'More Number Formats…'),
-                ], (v) => v == 'more' ? _formatCells() : _style({'formatCode': formatForCategory(v)})),
-            _menu<String>(Icons.attach_money, 'Accounting', () => [
-                  _header('Accounting'),
-                  for (final c in kCurrencies) _item('acc:${c.$1}', '${c.$1}  Accounting'),
-                  _header('Currency'),
-                  for (final c in kCurrencies) _item('cur:${c.$1}', '${c.$1}  Currency'),
-                ], (v) {
-              final symbol = v.substring(4);
-              _style({'formatCode': v.startsWith('acc') ? accountingFormat(symbol) : currencyFormat(symbol)});
-            }),
-            _big(Icons.percent, 'Percent Style', () => _style({'formatCode': '0%'})),
-            _big(Icons.more_horiz, 'Comma Style', () => _style({'formatCode': '_(* #,##0.00_);_(* \\(#,##0.00\\);_(* "-"??_);_(@_)'})),
-            _big(Icons.exposure_plus_1, 'Increase Decimal', () => _decimals(1)),
-            _big(Icons.exposure_neg_1, 'Decrease Decimal', () => _decimals(-1)),
-          ]),
-          OfficeGroup(caption: 'Styles', children: [
-            _cfMenu(),
-            _menu<String>(Icons.palette_outlined, 'Cell Styles', () => [
-                  _header('Good, Bad and Neutral'),
-                  for (final n in ['Normal', 'Bad', 'Good', 'Neutral']) _item(n, n),
-                  _header('Data and Model'),
-                  for (final n in ['Calculation', 'Input', 'Output', 'Note', 'Warning Text']) _item(n, n),
-                  _header('Titles and Headings'),
-                  for (final n in ['Title', 'Heading 1', 'Heading 2', 'Total']) _item(n, n),
-                  _header('Number Format'),
-                  for (final n in ['Comma', 'Currency', 'Percent']) _item(n, n),
-                ], _cellStyle),
-            _big(Icons.table_view_outlined, 'Format as Table', () => _insertTable()),
-            _big(Icons.tune, 'Format Cells', () => _formatCells()),
-          ]),
-          OfficeGroup(caption: 'Cells', children: [
-            _menu<String>(Icons.add_box_outlined, 'Insert', () => [
-                  _item('cells', 'Insert Cells…'),
-                  _item('rows', 'Insert Sheet Rows'),
-                  _item('columns', 'Insert Sheet Columns'),
-                  _item('sheet', 'Insert Sheet'),
-                ], (v) => switch (v) {
-                  'cells' => _insertCellsDialog(delete: false),
-                  'rows' => _insertRows(),
-                  'columns' => _insertColumns(),
-                  _ => _addSheet(),
-                }),
-            _menu<String>(Icons.indeterminate_check_box_outlined, 'Delete', () => [
-                  _item('cells', 'Delete Cells…'),
-                  _item('rows', 'Delete Sheet Rows'),
-                  _item('columns', 'Delete Sheet Columns'),
-                  _item('sheet', 'Delete Sheet'),
-                ], (v) => switch (v) {
-                  'cells' => _insertCellsDialog(delete: true),
-                  'rows' => _deleteRows(),
-                  'columns' => _deleteColumns(),
-                  _ => _sheetAction('delete', _sheet),
-                }),
-            _menu<String>(Icons.view_column_outlined, 'Format', () => [
-                  _header('Cell Size'),
-                  _item('rowHeight', 'Row Height…'),
-                  _item('autoRow', 'AutoFit Row Height'),
-                  _item('colWidth', 'Column Width…'),
-                  _item('autoCol', 'AutoFit Column Width'),
-                  _header('Visibility'),
-                  _item('hideRows', 'Hide Rows'),
-                  _item('hideCols', 'Hide Columns'),
-                  _item('unhideRows', 'Unhide Rows'),
-                  _item('unhideCols', 'Unhide Columns'),
-                  _item('hideSheet', 'Hide Sheet'),
-                  _item('unhideSheet', 'Unhide Sheet…'),
-                  _header('Organize Sheets'),
-                  _item('rename', 'Rename Sheet'),
-                  _item('move', 'Move or Copy Sheet…'),
-                  _item('tab', 'Tab Color'),
-                  _header('Protection'),
-                  _item('protect', protected ? 'Unprotect Sheet…' : 'Protect Sheet…'),
-                  _item('lock', s['locked'] == false ? 'Lock Cell' : 'Unlock Cell'),
-                  _item('format', 'Format Cells…'),
-                ], (v) => switch (v) {
-                  'rowHeight' => _rowHeight(),
-                  'autoRow' => _autoFitRows(),
-                  'colWidth' => _columnWidth(),
-                  'autoCol' => _autoFitColumns(),
-                  'hideRows' => _hide(rows: true, hide: true),
-                  'hideCols' => _hide(rows: false, hide: true),
-                  'unhideRows' => _hide(rows: true, hide: false),
-                  'unhideCols' => _hide(rows: false, hide: false),
-                  'hideSheet' => _sheetAction('hide', _sheet),
-                  'unhideSheet' => _sheetAction('unhide', _sheet),
-                  'rename' => _sheetAction('rename', _sheet),
-                  'move' => _sheetAction('move', _sheet),
-                  'tab' => _sheetAction('color', _sheet),
-                  'protect' => _toggleSheetProtection(),
-                  'lock' => _lockCells(s['locked'] == false),
-                  _ => _formatCells(),
-                }),
-          ]),
-          OfficeGroup(caption: 'Editing', children: [
-            _autoSumMenu(),
-            _menu<String>(Icons.south, 'Fill', () => [
-                  _item('down', 'Down', Icons.south),
-                  _item('right', 'Right', Icons.east),
-                  _item('up', 'Up', Icons.north),
-                  _item('left', 'Left', Icons.west),
-                  _item('series', 'Series…', Icons.linear_scale),
-                ], (v) => v == 'series' ? _fillSeriesDialog() : _fill(v)),
-            _menu<String>(Icons.cleaning_services_outlined, 'Clear', () => [
-                  _item('all', 'Clear All'),
-                  _item('formats', 'Clear Formats'),
-                  _item('contents', 'Clear Contents'),
-                  _item('notes', 'Clear Comments and Notes'),
-                  _item('links', 'Clear Hyperlinks'),
-                ], _clear),
-            _menu<String>(Icons.sort_by_alpha, 'Sort & Filter', () => [
-                  _item('asc', 'Sort A to Z', Icons.arrow_upward),
-                  _item('desc', 'Sort Z to A', Icons.arrow_downward),
-                  _item('custom', 'Custom Sort…', Icons.sort),
-                  const PopupMenuDivider(),
-                  _item('filter', m?.autoFilter == null ? 'Filter' : 'Filter (turn off)', Icons.filter_alt_outlined),
-                  _item('clear', 'Clear', Icons.filter_alt_off_outlined),
-                  _item('reapply', 'Reapply', Icons.refresh),
-                ], (v) => switch (v) {
-                  'asc' => _quickSort(true),
-                  'desc' => _quickSort(false),
-                  'custom' => _customSort(),
-                  'filter' => _toggleFilter(),
-                  'clear' => _clearFilter(),
-                  _ => _reapplyFilter(),
-                }),
-            _menu<String>(Icons.search, 'Find & Select', () => [
-                  _item('find', 'Find…', Icons.search),
-                  _item('replace', 'Replace…', Icons.find_replace),
-                  _item('goto', 'Go To…', Icons.near_me_outlined),
-                ], (v) => v == 'goto' ? _goToDialog() : showFindReplaceDialog(context, this, replace: v == 'replace')),
-          ]),
-        ];
+        return _homeGroups(m);
       case 'INSERT':
-        return [
-          OfficeGroup(caption: 'Tables', children: [_big(Icons.table_chart_outlined, 'Table', () => _insertTable(style: 'TableStyleMedium2'))]),
-          OfficeGroup(caption: 'Illustrations', children: [
-            _big(Icons.image_outlined, 'Pictures', _insertPicture),
-            _big(Icons.photo_camera_outlined, 'Camera', () => _insertPicture(camera: true)),
-          ]),
-          OfficeGroup(caption: 'Charts', children: [
-            for (final t in kChartTypes) _big(t.$3, t.$2, () => _insertChart(t.$1)),
-          ]),
-          OfficeGroup(caption: 'Text', children: [
-            _big(Icons.text_fields, 'Text Box', _insertTextBox),
-            _big(Icons.emoji_symbols, 'Symbol', _insertSymbol),
-            _big(Icons.keyboard_return, 'Line Break', _lineBreak),
-          ]),
-          OfficeGroup(caption: 'Links', children: [_big(Icons.link, 'Link', _insertLink)]),
-          OfficeGroup(caption: 'Notes', children: [_big(Icons.sticky_note_2_outlined, 'Note', _editNote)]),
-        ];
-      case 'PAGE LAYOUT':
-        final setup = m?.raw['pageSetup'] ?? '';
-        final printOpts = m?.raw['printOptions'] ?? '';
-        return [
-          OfficeGroup(caption: 'Page Setup', children: [
-            _menu<String>(Icons.margin, 'Margins', () => [_item('Normal', 'Normal'), _item('Wide', 'Wide'), _item('Narrow', 'Narrow')], (v) => _pageSetup(margins: v)),
-            _menu<String>(Icons.crop_portrait, 'Orientation', () => [_item('portrait', 'Portrait', Icons.crop_portrait), _item('landscape', 'Landscape', Icons.crop_landscape)],
-                (v) => _pageSetup(orientation: v), active: setup.contains('landscape')),
-            _menu<String>(Icons.description_outlined, 'Size', () => [_item('1', 'Letter'), _item('5', 'Legal'), _item('9', 'A4'), _item('8', 'A3'), _item('11', 'A5')],
-                (v) => _pageSetup(paper: int.parse(v))),
-            _menu<String>(Icons.print_outlined, 'Print Area', () => [_item('set', 'Set Print Area'), _item('clear', 'Clear Print Area')],
-                (v) => _setPrintArea(clear: v == 'clear')),
-            _big(Icons.title, 'Print Titles', _printTitles),
-          ]),
-          OfficeGroup(caption: 'Scale to Fit', children: [
-            _big(Icons.fit_screen_outlined, 'Fit to 1 Page Wide', () => _pageSetup(fitWidth: !setup.contains('fitToWidth')), active: setup.contains('fitToWidth')),
-          ]),
-          OfficeGroup(caption: 'Sheet Options', children: [
-            _big(Icons.grid_on, 'Gridlines View', () => _toggleSheetView((s) => s.showGridLines = !s.showGridLines), active: m?.showGridLines ?? true),
-            _big(Icons.grid_4x4, 'Gridlines Print', () => _pageSetup(printGrid: !printOpts.contains('gridLines="1"')), active: printOpts.contains('gridLines="1"')),
-            _big(Icons.view_headline, 'Headings View', () => _toggleSheetView((s) => s.showHeadings = !s.showHeadings), active: m?.showHeadings ?? true),
-            _big(Icons.print, 'Headings Print', () => _pageSetup(printHeadings: !printOpts.contains('headings="1"')), active: printOpts.contains('headings="1"')),
-            _big(Icons.format_textdirection_r_to_l, 'Sheet Right-to-Left', () => _toggleSheetView((s) => s.rtl = !s.rtl), active: m?.rtl ?? false),
-          ]),
-        ];
+        return _insertGroups();
+      case 'FORMAT':
+        return _formatGroups(m);
       case 'FORMULAS':
-        return [
-          OfficeGroup(caption: 'Function Library', children: [
-            _big(Icons.functions, 'Insert Function', () => _insertFunction()),
-            _autoSumMenu(),
-            for (final c in const [('Financial', Icons.account_balance_outlined), ('Logical', Icons.rule), ('Text', Icons.text_snippet_outlined), ('Date & Time', Icons.event_outlined), ('Lookup & Reference', Icons.manage_search), ('Math & Trig', Icons.calculate_outlined)])
-              _big(c.$2, c.$1, () => _insertFunction(category: c.$1)),
-            _menu<String>(Icons.more_horiz, 'More Functions', () => [_item('Statistical', 'Statistical'), _item('Information', 'Information'), _item('Database', 'Database')], (v) => _insertFunction(category: v)),
-          ]),
-          OfficeGroup(caption: 'Defined Names', children: [
-            _big(Icons.label_outline, 'Define Name', () => _defineName()),
-            _big(Icons.list_alt, 'Name Manager', _nameManager),
-            _menu<String>(Icons.input, 'Use in Formula', () => [
-                  for (final d in (_book?.definedNames ?? const <DefinedNameModel>[]).where((d) => !d.hidden && !d.name.startsWith('_xlnm.'))) _item(d.name, d.name),
-                ], (v) {
-              final current = m?.input(_row, _column) ?? '';
-              _grid.beginEdit(current.startsWith('=') ? '$current$v' : '=$v');
-            }),
-          ]),
-          OfficeGroup(caption: 'Formula Auditing', children: [
-            _big(Icons.call_received, 'Trace Precedents', () => _trace(precedents: true)),
-            _big(Icons.call_made, 'Trace Dependents', () => _trace(precedents: false)),
-            _big(Icons.highlight_off, 'Remove Arrows', _arrows.isEmpty ? null : () => setState(() => _arrows = const [])),
-            _big(Icons.code, 'Show Formulas', () => setState(() => _showFormulas = !_showFormulas), active: _showFormulas),
-            _big(Icons.error_outline, 'Error Checking', _errorChecking),
-            _big(Icons.visibility_outlined, 'Watch Window', _watchWindow),
-          ]),
-          OfficeGroup(caption: 'Calculation', children: [
-            _menu<String>(Icons.settings_outlined, 'Calculation Options', () => [
-                  CheckedPopupMenuItem(value: 'auto', checked: !(_book?.manualCalc ?? false), child: const Text('Automatic')),
-                  CheckedPopupMenuItem(value: 'manual', checked: _book?.manualCalc ?? false, child: const Text('Manual')),
-                ], (v) {
-              _change((book, sheet) {
-                book.manualCalc = v == 'manual';
-                if (!book.manualCalc) book.recalculateAll();
-              });
-            }),
-            _big(Icons.calculate, 'Calculate Now', () => _calculate()),
-            _big(Icons.table_view, 'Calculate Sheet', () => _calculate(sheetOnly: true)),
-          ]),
-        ];
+        return _formulaGroups(m);
       case 'DATA':
-        return [
-          OfficeGroup(caption: 'Sort & Filter', children: [
-            _big(Icons.arrow_upward, 'Sort A to Z', () => _quickSort(true)),
-            _big(Icons.arrow_downward, 'Sort Z to A', () => _quickSort(false)),
-            _big(Icons.sort, 'Sort', _customSort),
-            _big(Icons.filter_alt_outlined, 'Filter', _toggleFilter, active: m?.autoFilter != null),
-            _big(Icons.filter_alt_off_outlined, 'Clear', m?.autoFilter?.hasConditions == true ? _clearFilter : null),
-            _big(Icons.refresh, 'Reapply', m?.autoFilter == null ? null : _reapplyFilter),
-          ]),
-          OfficeGroup(caption: 'Data Tools', children: [
-            _big(Icons.view_week_outlined, 'Text to Columns', _textToColumns),
-            _big(Icons.playlist_remove, 'Remove Duplicates', _removeDuplicates),
-            _menu<String>(Icons.fact_check_outlined, 'Data Validation', () => [
-                  _item('dv', 'Data Validation…'),
-                  _item('circle', 'Circle Invalid Data'),
-                  _item('clearCircles', 'Clear Validation Circles'),
-                  _item('clear', 'Clear Validation'),
-                ], (v) {
-              if (v == 'dv') {
-                _validation();
-              } else if (v == 'circle') {
-                _circleInvalid();
-              } else if (v == 'clearCircles') {
-                setState(() => _circles = const []);
-              } else {
-                final target = _sel;
-                _change((book, sheet) => sheet.validations.removeWhere((r) => r.ranges.any((x) => x.intersects(target))));
-              }
-            }),
-          ]),
-        ];
-      case 'REVIEW':
-        return [
-          OfficeGroup(caption: 'Proofing', children: [
-            _big(Icons.spellcheck, 'Spelling', _checkSpelling),
-            _big(Icons.analytics_outlined, 'Workbook Statistics', _workbookStatistics),
-          ]),
-          OfficeGroup(caption: 'Notes', children: [
-            _big(Icons.sticky_note_2_outlined, m?.note(_row, _column) == null ? 'New Note' : 'Edit Note', _editNote),
-            _big(Icons.delete_outline, 'Delete Note', m?.note(_row, _column) == null ? null : _deleteNote),
-            _big(Icons.skip_previous_outlined, 'Previous Note', () => _nextNote(-1)),
-            _big(Icons.skip_next_outlined, 'Next Note', () => _nextNote(1)),
-          ]),
-          OfficeGroup(caption: 'Protect', children: [
-            _big(protected ? Icons.lock_open : Icons.lock_outline, protected ? 'Unprotect Sheet' : 'Protect Sheet', _toggleSheetProtection, active: protected),
-            _big(Icons.shield_outlined, 'Protect Workbook', _toggleWorkbookProtection, active: _book?.lockStructure ?? false),
-          ]),
-        ];
+        return _dataGroups(m);
       case 'VIEW':
         return _viewGroups(m);
+      case 'REVIEW':
+        return _reviewGroups(m);
       default:
         return _contextGroups();
     }
   }
 
-  List<OfficeGroup> _viewGroups(SheetModel? m) {
-    {
-        return [
-          OfficeGroup(caption: 'Window', children: [
-            _big(Icons.fullscreen, 'Full Screen', () => _setFullScreen(true)),
-          ]),
-          OfficeGroup(caption: 'Show', children: [
-            _big(Icons.short_text, 'Formula Bar', () => setState(() => _showFormulaBar = !_showFormulaBar), active: _showFormulaBar),
-            _big(Icons.grid_on, 'Gridlines', () => _toggleSheetView((s) => s.showGridLines = !s.showGridLines), active: m?.showGridLines ?? true),
-            _big(Icons.view_headline, 'Headings', () => setState(() => _showHeadings = !_showHeadings), active: _showHeadings),
-          ]),
-          OfficeGroup(caption: 'Zoom', children: [
-            _menu<String>(Icons.zoom_in, 'Zoom', () => [for (final z in const [50, 75, 100, 125, 150, 200]) _item('$z', '$z%')], (v) => _setZoom(int.parse(v) / 100)),
-            _big(Icons.crop_free, '100%', () => _setZoom(1)),
-            _big(Icons.center_focus_strong_outlined, 'Zoom to Selection', _grid.zoomToSelection),
-            _big(Icons.zoom_out, 'Zoom Out', () => _setZoom(_zoom.value - 0.1)),
-            _big(Icons.zoom_in, 'Zoom In', () => _setZoom(_zoom.value + 0.1)),
-          ]),
-          OfficeGroup(caption: 'Window', children: [
-            _menu<String>(Icons.ac_unit, 'Freeze Panes', () => [
-                  _item('panes', 'Freeze Panes'),
-                  _item('top', 'Freeze Top Row'),
-                  _item('first', 'Freeze First Column'),
-                  _item('none', 'Unfreeze Panes'),
-                ], _freeze, active: (m?.freezeRows ?? 0) > 0 || (m?.freezeColumns ?? 0) > 0),
-          ]),
-        ];
+  List<OfficeGroup> _homeGroups(SheetModel? m) {
+    final s = _activeStyle;
+    return [
+      OfficeGroup(caption: 'Clipboard', children: [
+        _menu<String>(Icons.content_paste, 'Paste', () => [
+              _item('all', 'Paste', Icons.content_paste),
+              _item('formulas', 'Formulas', Icons.functions),
+              _item('values', 'Values', Icons.looks_one_outlined),
+              _item('formats', 'Formatting', Icons.format_paint_outlined),
+              _item('transpose', 'Transpose', Icons.swap_horiz),
+              _item('special', 'Paste Special…', Icons.more_horiz),
+            ], (v) async {
+          if (v == 'special') {
+            final r = await showPasteSpecialDialog(context);
+            if (r != null) _paste(what: r.$1, transpose: r.$2, skipBlanks: r.$3);
+          } else if (v == 'transpose') {
+            _paste(transpose: true);
+          } else {
+            _paste(what: v);
+          }
+        }),
+        _big(Icons.content_cut, 'Cut', () => _copy(cut: true)),
+        _big(Icons.content_copy, 'Copy', _copy),
+        _PainterButton(mode: _painterMode, onTap: _formatPainterTap, onDoubleTap: _formatPainterDouble),
+      ]),
+      OfficeGroup(caption: 'Font', children: [
+        _menu<String>(Icons.font_download_outlined, (s['fontFamily'] as String?) ?? 'Calibri',
+            () => [for (final f in kFontNames) _item(f, f)], (v) => _style({'fontName': v})),
+        _menu<String>(Icons.format_size, formatNumber((s['fontSize'] as num?)?.toDouble() ?? 11),
+            () => [for (final z in kFontSizes) _item(formatNumber(z), formatNumber(z))], (v) => _style({'fontSize': double.parse(v)})),
+        _colorButton(Icons.format_color_text, 'Font Color', _fontColor, () => _style({'color': _fontColor}), () async {
+          final c = await pickColor(context, 'Font Color', noneLabel: 'Automatic');
+          if (c == null) return;
+          if (c.isNotEmpty) setState(() => _fontColor = c);
+          _style({'color': c});
+        }),
+        _letter('B', 'Bold', s['bold'] == true, () => _toggle('bold'), bold: true),
+        _letter('I', 'Italic', s['italic'] == true, () => _toggle('italic'), italic: true),
+        _letter('U', 'Underline', s['underline'] == true, () => _toggle('underline'), underline: true),
+        _big(Icons.strikethrough_s, 'Strikethrough', () => _toggle('strike'), active: s['strike'] == true),
+        _menu<String>(Icons.border_all, 'Borders', () => [
+              _item('bottom', 'Bottom Border', Icons.border_bottom),
+              _item('top', 'Top Border', Icons.border_top),
+              _item('left', 'Left Border', Icons.border_left),
+              _item('right', 'Right Border', Icons.border_right),
+              const PopupMenuDivider(),
+              _item('none', 'No Border', Icons.border_clear),
+              _item('all', 'All Borders', Icons.border_all),
+              _item('outside', 'Outside Borders', Icons.border_outer),
+              _item('thickBox', 'Thick Outside Borders', Icons.check_box_outline_blank),
+              const PopupMenuDivider(),
+              _item('bottomDouble', 'Bottom Double Border', Icons.border_bottom),
+              _item('thickBottom', 'Thick Bottom Border', Icons.border_bottom),
+              _item('topBottom', 'Top and Bottom Border', Icons.border_horizontal),
+              _item('topDoubleBottom', 'Top and Double Bottom Border', Icons.border_horizontal),
+              const PopupMenuDivider(),
+              _item('color', 'Line Color…', Icons.color_lens_outlined),
+              _item('style', 'Line Style…', Icons.line_style),
+              _item('more', 'More Borders…', Icons.more_horiz),
+            ], (v) async {
+          if (v == 'color') {
+            final c = await pickColor(context, 'Line Color', noneLabel: 'Automatic');
+            if (c != null) setState(() => _borderColor = c.isEmpty ? null : c);
+          } else if (v == 'style') {
+            const styles = ['thin', 'medium', 'thick', 'double', 'dashed', 'dotted', 'hair', 'mediumDashed', 'dashDot'];
+            final i = await pickOne(context, 'Line Style', styles, selected: styles.indexOf(_borderStyle));
+            if (i != null) setState(() => _borderStyle = styles[i]);
+          } else if (v == 'more') {
+            _formatCells();
+          } else {
+            _borders(v);
+          }
+        }),
+        _colorButton(Icons.format_color_fill, 'Fill Color', _fillColor, () => _style({'fill': _fillColor}), () async {
+          final c = await pickColor(context, 'Fill Color');
+          if (c == null) return;
+          if (c.isNotEmpty) setState(() => _fillColor = c);
+          _style({'fill': c});
+        }),
+      ]),
+      OfficeGroup(caption: 'Alignment', children: [
+        _big(Icons.vertical_align_top, 'Top Align', () => _style({'valign': 'top'}), active: s['valign'] == 'top'),
+        _big(Icons.vertical_align_center, 'Middle Align', () => _style({'valign': 'center'}), active: s['valign'] == 'center'),
+        _big(Icons.vertical_align_bottom, 'Bottom Align', () => _style({'valign': 'bottom'}), active: s['valign'] == null),
+        _big(Icons.format_align_left, 'Align Left', () => _style({'align': 'left'}), active: s['align'] == 'left'),
+        _big(Icons.format_align_center, 'Center', () => _style({'align': 'center'}), active: s['align'] == 'center'),
+        _big(Icons.format_align_right, 'Align Right', () => _style({'align': 'right'}), active: s['align'] == 'right'),
+        _big(Icons.wrap_text, 'Wrap Text', () => _toggle('wrap'), active: s['wrap'] == true),
+        _menu<String>(Icons.merge_type, 'Merge & Center', () => [
+              _item('center', 'Merge & Center', Icons.merge_type),
+              _item('across', 'Merge Across', Icons.table_rows_outlined),
+              _item('cells', 'Merge Cells', Icons.crop_square),
+              _item('unmerge', 'Unmerge Cells', Icons.call_split),
+            ], _merge),
+      ]),
+      OfficeGroup(caption: 'Number', children: [
+        _menu<String>(Icons.attach_money, 'Accounting', () => [
+              _header('Accounting'),
+              for (final c in kCurrencies) _item('acc:${c.$1}', '${c.$1}  Accounting'),
+              _header('Currency'),
+              for (final c in kCurrencies) _item('cur:${c.$1}', '${c.$1}  Currency'),
+            ], (v) {
+          final symbol = v.substring(4);
+          _style({'formatCode': v.startsWith('acc') ? accountingFormat(symbol) : currencyFormat(symbol)});
+        }),
+        _big(Icons.percent, 'Percent Style', () => _style({'formatCode': '0%'})),
+      ]),
+      OfficeGroup(caption: 'Editing', children: [
+        _autoSumMenu(),
+      ]),
+      OfficeGroup(caption: 'Cells', children: [
+        _menu<String>(Icons.add_box_outlined, 'Insert', () => [
+              _item('rows', 'Insert Sheet Rows'),
+              _item('columns', 'Insert Sheet Columns'),
+              _item('sheet', 'Insert Sheet'),
+            ], (v) => switch (v) {
+              'rows' => _insertRows(),
+              'columns' => _insertColumns(),
+              _ => _addSheet(),
+            }),
+        _menu<String>(Icons.indeterminate_check_box_outlined, 'Delete', () => [
+              _item('rows', 'Delete Sheet Rows'),
+              _item('columns', 'Delete Sheet Columns'),
+              _item('sheet', 'Delete Sheet'),
+            ], (v) => switch (v) {
+              'rows' => _deleteRows(),
+              'columns' => _deleteColumns(),
+              _ => _sheetAction('delete', _sheet),
+            }),
+        _menu<String>(Icons.grid_view, 'Cells', () => [
+              _item('insert', 'Insert Cells…', Icons.add_box_outlined),
+              _item('delete', 'Delete Cells…', Icons.indeterminate_check_box_outlined),
+            ], (v) => _insertCellsDialog(delete: v == 'delete')),
+        _menu<String>(Icons.search, 'Find & Replace', () => [
+              _item('find', 'Find…', Icons.search),
+              _item('replace', 'Replace…', Icons.find_replace),
+            ], (v) => showFindReplaceDialog(context, this, replace: v == 'replace')),
+      ]),
+      OfficeGroup(caption: 'More', children: [
+        _big(Icons.text_increase, 'Increase Font Size', () => _fontSizeStep(1)),
+        _big(Icons.text_decrease, 'Decrease Font Size', () => _fontSizeStep(-1)),
+        _menu<String>(Icons.text_rotate_up, 'Orientation', () => [
+              _item('45', 'Angle Counterclockwise', Icons.text_rotation_angleup),
+              _item('135', 'Angle Clockwise', Icons.text_rotation_angledown),
+              _item('255', 'Vertical Text', Icons.text_rotate_vertical),
+              _item('90', 'Rotate Text Up', Icons.text_rotate_up),
+              _item('180', 'Rotate Text Down', Icons.text_rotation_down),
+              _item('0', 'No Rotation', Icons.text_rotation_none),
+              _item('format', 'Format Cell Alignment…', Icons.more_horiz),
+            ], (v) => v == 'format' ? _formatCells(tab: 1) : _style({'rotation': int.parse(v)})),
+        _big(Icons.keyboard_return, 'Line Break', _lineBreak),
+        _big(Icons.format_indent_decrease, 'Decrease Indent', () => _style({'indent': math.max(0, ((s['indent'] as num?)?.toInt() ?? 0) - 1), if (s['align'] == null) 'align': 'left'})),
+        _big(Icons.format_indent_increase, 'Increase Indent', () => _style({'indent': ((s['indent'] as num?)?.toInt() ?? 0) + 1, if (s['align'] == null) 'align': 'left'})),
+        _menu<String>(Icons.tag, _numberCategoryOf(_activeFormat), () => [
+              for (final c in kNumberCategories.where((c) => c != 'Custom')) _item(c, '$c   ${_preview(c)}'),
+              _item('more', 'More Number Formats…'),
+            ], (v) => v == 'more' ? _formatCells() : _style({'formatCode': formatForCategory(v)})),
+        _big(Icons.more_horiz, 'Comma Style', () => _style({'formatCode': '_(* #,##0.00_);_(* \\(#,##0.00\\);_(* "-"??_);_(@_)'})),
+        _big(Icons.exposure_plus_1, 'Increase Decimal', () => _decimals(1)),
+        _big(Icons.exposure_neg_1, 'Decrease Decimal', () => _decimals(-1)),
+        _menu<String>(Icons.south, 'Fill', () => [
+              _item('down', 'Down', Icons.south),
+              _item('right', 'Right', Icons.east),
+              _item('up', 'Up', Icons.north),
+              _item('left', 'Left', Icons.west),
+              _item('series', 'Series…', Icons.linear_scale),
+            ], (v) => v == 'series' ? _fillSeriesDialog() : _fill(v)),
+      ]),
+    ];
+  }
+
+  List<OfficeGroup> _insertGroups() => [
+        OfficeGroup(caption: 'Tables', children: [_big(Icons.table_chart_outlined, 'Table', () => _insertTable(style: 'TableStyleMedium2'))]),
+        OfficeGroup(caption: 'Illustrations', children: [
+          _big(Icons.image_outlined, 'Pictures', _insertPicture),
+          _big(Icons.photo_camera_outlined, 'Camera', () => _insertPicture(camera: true)),
+        ]),
+        OfficeGroup(caption: 'Charts', children: [
+          _menu<String>(Icons.insert_chart_outlined, 'Chart', () => [for (final t in kChartTypes) _item(t.$1, t.$2, t.$3)], (v) => _insertChart(v)),
+          _menu<String>(Icons.drive_file_move_outline, 'Chart in New Sheet', () => [for (final t in kChartTypes) _item(t.$1, t.$2, t.$3)],
+              (v) => _insertChart(v, newSheet: true)),
+        ]),
+        OfficeGroup(caption: 'Links', children: [_big(Icons.link, 'Link', _insertLink)]),
+        OfficeGroup(caption: 'Notes', children: [_big(Icons.sticky_note_2_outlined, 'Note', _editNote)]),
+        OfficeGroup(caption: 'Text', children: [_big(Icons.text_fields, 'Text Box', _insertTextBox)]),
+        OfficeGroup(caption: 'More', children: [_big(Icons.emoji_symbols, 'Symbol', _insertSymbol)]),
+      ];
+
+  List<OfficeGroup> _formatGroups(SheetModel? m) {
+    final s = _activeStyle;
+    final setup = m?.raw['pageSetup'] ?? '';
+    final printOpts = m?.raw['printOptions'] ?? '';
+    return [
+      OfficeGroup(caption: 'Format Cells', children: [
+        _big(Icons.tag, 'Number Format', () => _formatCells()),
+        _big(Icons.format_align_center, 'Alignment', () => _formatCells(tab: 1)),
+        _big(Icons.font_download_outlined, 'Cell Font', () => _formatCells(tab: 2)),
+      ]),
+      OfficeGroup(caption: 'Rows & Columns', children: [
+        _big(Icons.visibility_off_outlined, 'Hide Rows', () => _hide(rows: true, hide: true)),
+        _big(Icons.visibility_outlined, 'Unhide Rows', () => _hide(rows: true, hide: false)),
+        _big(Icons.visibility_off, 'Hide Columns', () => _hide(rows: false, hide: true)),
+        _big(Icons.visibility, 'Unhide Columns', () => _hide(rows: false, hide: false)),
+        _menu<String>(Icons.fit_screen_outlined, 'AutoFit', () => [
+              _item('col', 'AutoFit Column Width'),
+              _item('row', 'AutoFit Row Height'),
+            ], (v) => v == 'col' ? _autoFitColumns() : _autoFitRows()),
+        _menu<String>(Icons.height, 'Row Height / Column Width', () => [
+              _item('row', 'Row Height…'),
+              _item('col', 'Column Width…'),
+            ], (v) => v == 'row' ? _rowHeight() : _columnWidth()),
+      ]),
+      OfficeGroup(caption: 'Sheet', children: [
+        _big(Icons.drive_file_rename_outline, 'Rename Sheet', () => _sheetAction('rename', _sheet)),
+      ]),
+      OfficeGroup(caption: 'Styles', children: [
+        _cfMenu(),
+        _big(Icons.edit_note, 'Edit Link', m?.link(_row, _column) == null ? null : _insertLink),
+        _menu<String>(Icons.cleaning_services_outlined, 'Clear', () => [
+              _item('all', 'Clear All'),
+              _item('formats', 'Clear Formats'),
+              _item('contents', 'Clear Contents'),
+              _item('notes', 'Clear Comments and Notes'),
+              _item('links', 'Clear Hyperlinks'),
+            ], _clear),
+      ]),
+      OfficeGroup(caption: 'More', children: [
+        _menu<String>(Icons.palette_outlined, 'Cell Styles', () => [
+              _header('Good, Bad and Neutral'),
+              for (final n in ['Normal', 'Bad', 'Good', 'Neutral']) _item(n, n),
+              _header('Data and Model'),
+              for (final n in ['Calculation', 'Input', 'Output', 'Note', 'Warning Text']) _item(n, n),
+              _header('Titles and Headings'),
+              for (final n in ['Title', 'Heading 1', 'Heading 2', 'Total']) _item(n, n),
+              _header('Number Format'),
+              for (final n in ['Comma', 'Currency', 'Percent']) _item(n, n),
+            ], _cellStyle),
+        _big(Icons.table_view_outlined, 'Format as Table', () => _insertTable(pickStyle: true)),
+        _big(Icons.color_lens_outlined, 'Tab Color', () => _sheetAction('color', _sheet)),
+        _big(Icons.tab_unselected, 'Hide Sheet', () => _sheetAction('hide', _sheet)),
+        _big(Icons.tab, 'Unhide Sheet', () => _sheetAction('unhide', _sheet)),
+        _big(Icons.drive_file_move_outline, 'Move or Copy Sheet', () => _sheetAction('move', _sheet)),
+        _big(s['locked'] == false ? Icons.lock_outline : Icons.lock_open, s['locked'] == false ? 'Lock Cell' : 'Unlock Cell', () => _lockCells(s['locked'] == false)),
+      ]),
+      OfficeGroup(caption: 'Page Setup', children: [
+        _menu<String>(Icons.margin, 'Margins', () => [_item('Normal', 'Normal'), _item('Wide', 'Wide'), _item('Narrow', 'Narrow')], (v) => _pageSetup(margins: v)),
+        _menu<String>(Icons.crop_portrait, 'Page Orientation', () => [_item('portrait', 'Portrait', Icons.crop_portrait), _item('landscape', 'Landscape', Icons.crop_landscape)],
+            (v) => _pageSetup(orientation: v), active: setup.contains('landscape')),
+        _menu<String>(Icons.description_outlined, 'Size', () => [_item('1', 'Letter'), _item('5', 'Legal'), _item('9', 'A4'), _item('8', 'A3'), _item('11', 'A5')],
+            (v) => _pageSetup(paper: int.parse(v))),
+        _menu<String>(Icons.print_outlined, 'Print Area', () => [_item('set', 'Set Print Area'), _item('clear', 'Clear Print Area')],
+            (v) => _setPrintArea(clear: v == 'clear')),
+        _big(Icons.title, 'Print Titles', _printTitles),
+        _big(Icons.fit_screen_outlined, 'Fit to 1 Page Wide', () => _pageSetup(fitWidth: !setup.contains('fitToWidth')), active: setup.contains('fitToWidth')),
+        _big(Icons.grid_4x4, 'Gridlines Print', () => _pageSetup(printGrid: !printOpts.contains('gridLines="1"')), active: printOpts.contains('gridLines="1"')),
+        _big(Icons.view_headline, 'Headings View', () => _toggleSheetView((s) => s.showHeadings = !s.showHeadings), active: m?.showHeadings ?? true),
+        _big(Icons.print, 'Headings Print', () => _pageSetup(printHeadings: !printOpts.contains('headings="1"')), active: printOpts.contains('headings="1"')),
+        _big(Icons.format_textdirection_r_to_l, 'Sheet Right-to-Left', () => _toggleSheetView((s) => s.rtl = !s.rtl), active: m?.rtl ?? false),
+      ]),
+    ];
+  }
+
+  List<OfficeGroup> _formulaGroups(SheetModel? m) => [
+        OfficeGroup(caption: 'Function Library', children: [
+          _autoSumMenu(),
+          for (final c in const [('Financial', Icons.account_balance_outlined), ('Logical', Icons.rule), ('Text', Icons.text_snippet_outlined), ('Date & Time', Icons.event_outlined), ('Lookup & Reference', Icons.manage_search), ('Math & Trig', Icons.calculate_outlined)])
+            _big(c.$2, c.$1, () => _insertFunction(category: c.$1)),
+          _menu<String>(Icons.more_horiz, 'More Functions', () => [_item('Statistical', 'Statistical'), _item('Information', 'Information'), _item('Database', 'Database')], (v) => _insertFunction(category: v)),
+        ]),
+        OfficeGroup(caption: 'Defined Names', children: [
+          _big(Icons.label_outline, 'Define Name', () => _defineName()),
+          _big(Icons.list_alt, 'Name Manager', _nameManager),
+        ]),
+        OfficeGroup(caption: 'Calculation', children: [
+          _big(Icons.calculate, 'Calculate Now', () => _calculate()),
+          _big(Icons.functions, 'Insert Function', () => _insertFunction()),
+        ]),
+        OfficeGroup(caption: 'More', children: [
+          _menu<String>(Icons.input, 'Use in Formula', () => [
+                for (final d in (_book?.definedNames ?? const <DefinedNameModel>[]).where((d) => !d.hidden && !d.name.startsWith('_xlnm.'))) _item(d.name, d.name),
+              ], (v) {
+            final current = m?.input(_row, _column) ?? '';
+            _grid.beginEdit(current.startsWith('=') ? '$current$v' : '=$v');
+          }),
+          _big(Icons.table_view, 'Calculate Sheet', () => _calculate(sheetOnly: true)),
+          _menu<String>(Icons.settings_outlined, 'Calculation Options', () => [
+                CheckedPopupMenuItem(value: 'auto', checked: !(_book?.manualCalc ?? false), child: const Text('Automatic')),
+                CheckedPopupMenuItem(value: 'manual', checked: _book?.manualCalc ?? false, child: const Text('Manual')),
+              ], (v) {
+            _change((book, sheet) {
+              book.manualCalc = v == 'manual';
+              if (!book.manualCalc) book.recalculateAll();
+            });
+          }),
+          _big(Icons.call_received, 'Trace Precedents', () => _trace(precedents: true)),
+          _big(Icons.call_made, 'Trace Dependents', () => _trace(precedents: false)),
+          _big(Icons.highlight_off, 'Remove Arrows', _arrows.isEmpty ? null : () => setState(() => _arrows = const [])),
+          _big(Icons.code, 'Show Formulas', () => setState(() => _showFormulas = !_showFormulas), active: _showFormulas),
+          _big(Icons.error_outline, 'Error Checking', _errorChecking),
+          _big(Icons.visibility_outlined, 'Watch Window', _watchWindow),
+        ]),
+      ];
+
+  List<OfficeGroup> _dataGroups(SheetModel? m) => [
+        OfficeGroup(caption: 'Sort & Filter', children: [
+          _big(Icons.arrow_upward, 'Sort A to Z', () => _quickSort(true)),
+          _big(Icons.arrow_downward, 'Sort Z to A', () => _quickSort(false)),
+          _big(Icons.sort, 'Sort', _customSort),
+          _big(Icons.filter_alt_outlined, 'Filter', _toggleFilter, active: m?.autoFilter != null),
+          _big(Icons.filter_alt_off_outlined, 'Clear', m?.autoFilter?.hasConditions == true ? _clearFilter : null),
+          _big(Icons.refresh, 'Reapply', m?.autoFilter == null ? null : _reapplyFilter),
+        ]),
+        OfficeGroup(caption: 'Data Tools', children: [
+          _big(Icons.fact_check_outlined, 'Data Validation', _validation),
+          _big(Icons.radio_button_unchecked, 'Circle Invalid Data', _circleInvalid),
+          _big(Icons.layers_clear_outlined, 'Clear Validation Circles', () => setState(() => _circles = const [])),
+        ]),
+        OfficeGroup(caption: 'More', children: [
+          _big(Icons.playlist_remove, 'Remove Duplicates', _removeDuplicates),
+          _big(Icons.view_week_outlined, 'Text to Columns', _textToColumns),
+          _big(Icons.rule_folder_outlined, 'Clear Validation', () {
+            final target = _sel;
+            _change((book, sheet) => sheet.validations.removeWhere((r) => r.ranges.any((x) => x.intersects(target))));
+          }),
+        ]),
+      ];
+
+  List<OfficeGroup> _viewGroups(SheetModel? m) => [
+        OfficeGroup(caption: 'Navigate', children: [
+          _big(Icons.near_me_outlined, 'Go to Cell', _goToDialog),
+        ]),
+        OfficeGroup(caption: 'Zoom', children: [
+          _menu<String>(Icons.zoom_in, 'Zoom', () => [for (final z in const [50, 75, 100, 125, 150, 200]) _item('$z', '$z%')], (v) => _setZoom(int.parse(v) / 100)),
+          _big(Icons.crop_free, 'Zoom to 100%', () => _setZoom(1)),
+        ]),
+        OfficeGroup(caption: 'Window', children: [
+          _big(Icons.fullscreen, 'Full Screen', () => _setFullScreen(true)),
+          _menu<String>(Icons.ac_unit, 'Freeze Panes', () => [
+                _item('panes', 'Freeze Panes'),
+                _item('top', 'Freeze Top Row'),
+                _item('first', 'Freeze First Column'),
+                _item('none', 'Unfreeze Panes'),
+              ], _freeze, active: (m?.freezeRows ?? 0) > 0 || (m?.freezeColumns ?? 0) > 0),
+        ]),
+        OfficeGroup(caption: 'Show', children: [
+          _big(Icons.grid_on, 'Gridlines', () => _toggleSheetView((s) => s.showGridLines = !s.showGridLines), active: m?.showGridLines ?? true),
+          _big(Icons.insert_chart_outlined, 'Charts', _chartList),
+          _big(Icons.select_all, 'Select All', _grid.selectAll),
+        ]),
+        OfficeGroup(caption: 'More', children: [
+          _big(Icons.short_text, 'Formula Bar', () => setState(() => _showFormulaBar = !_showFormulaBar), active: _showFormulaBar),
+          _big(Icons.view_headline, 'Headings', () => setState(() => _showHeadings = !_showHeadings), active: _showHeadings),
+          _big(Icons.center_focus_strong_outlined, 'Zoom to Selection', _grid.zoomToSelection),
+          _big(Icons.zoom_in, 'Zoom In', () => _setZoom(_zoom.value + 0.1)),
+          _big(Icons.zoom_out, 'Zoom Out', () => _setZoom(_zoom.value - 0.1)),
+        ]),
+      ];
+
+  List<OfficeGroup> _reviewGroups(SheetModel? m) {
+    final protected = m?.protection.on ?? false;
+    return [
+      OfficeGroup(caption: 'Proofing', children: [
+        _big(Icons.spellcheck, 'Spelling', _checkSpelling),
+      ]),
+      OfficeGroup(caption: 'Notes', children: [
+        _big(Icons.sticky_note_2_outlined, m?.note(_row, _column) == null ? 'New Note' : 'Edit Note', _editNote),
+        _big(Icons.delete_outline, 'Delete Note', m?.note(_row, _column) == null ? null : _deleteNote),
+        _big(Icons.skip_previous_outlined, 'Previous Note', () => _nextNote(-1)),
+        _big(Icons.skip_next_outlined, 'Next Note', () => _nextNote(1)),
+      ]),
+      OfficeGroup(caption: 'Protect', children: [
+        _big(protected ? Icons.lock_open : Icons.lock_outline, protected ? 'Unprotect Sheet' : 'Protect Sheet', _toggleSheetProtection, active: protected),
+        _big(Icons.shield_outlined, 'Protect Workbook', _toggleWorkbookProtection, active: _book?.lockStructure ?? false),
+      ]),
+      OfficeGroup(caption: 'More', children: [
+        _big(Icons.analytics_outlined, 'Workbook Statistics', _workbookStatistics),
+      ]),
+    ];
+  }
+
+  /// VIEW > Charts: lists every chart in the workbook and opens the picked
+  /// one full screen.
+  Future<void> _chartList() async {
+    final book = _book;
+    if (book == null) return;
+    final charts = <(int, SheetObject)>[];
+    for (var i = 0; i < book.sheets.length; i++) {
+      for (final o in book.sheets[i].objects) {
+        if (o.kind == 'chart') charts.add((i, o));
+      }
     }
+    if (charts.isEmpty) {
+      _snack('This workbook has no charts.');
+      return;
+    }
+    final labels = [
+      for (var k = 0; k < charts.length; k++)
+        '${book.sheets[charts[k].$1].name}: ${charts[k].$2.title.isEmpty ? 'Chart ${k + 1}' : charts[k].$2.title}',
+    ];
+    final pick = await pickOne(context, 'Charts', labels);
+    if (pick == null || !mounted) return;
+    _chartFullScreen(charts[pick].$2, charts[pick].$1);
   }
 
   List<OfficeGroup> _contextGroups() {
@@ -2758,11 +2854,11 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
     _grid.showSheet(target);
   }
 
-  void _chartFullScreen([SheetObject? chart]) {
+  void _chartFullScreen([SheetObject? chart, int? sheetIndex]) {
     final o = chart ?? _selectedChart;
     final book = _book;
     if (o == null || book == null) return;
-    final sheet = _sheet;
+    final sheet = sheetIndex ?? _sheet;
     Navigator.of(context).push(MaterialPageRoute<void>(
       fullscreenDialog: true,
       builder: (context) => Scaffold(
@@ -2833,8 +2929,9 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
   // Tables
   // -------------------------------------------------------------------------
 
-  /// INSERT > Table and HOME > Format as Table.
-  Future<void> _insertTable({String? style}) async {
+  /// INSERT > Table and FORMAT > Format as Table ([pickStyle] shows the
+  /// table style gallery first).
+  Future<void> _insertTable({String? style, bool pickStyle = false}) async {
     final m = _model;
     final book = _book;
     if (m == null || book == null) return;
@@ -2845,7 +2942,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
       return;
     }
     var chosen = style;
-    if (chosen == null && _tabName == 'HOME') {
+    if (chosen == null && pickStyle) {
       chosen = await showTableStylePicker(context);
       if (chosen == null) return;
     }
@@ -3299,6 +3396,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
       canPop: !_fullScreen,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop && _fullScreen) _setFullScreen(false);
+        if (didPop) _discardIfEmptyOnClose();
       },
       child: Scaffold(
       floatingActionButton: !_editing && _canEdit && !_fullScreen
@@ -3320,13 +3418,17 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
         title: Text(_record.originalName, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
         actions: [
           if (_editing) ...[
-            IconButton(tooltip: 'Undo', onPressed: _undo.isEmpty ? null : _undoStep, icon: const Icon(Icons.undo, size: 20)),
-            IconButton(tooltip: 'Redo', onPressed: _redo.isEmpty ? null : _redoStep, icon: const Icon(Icons.redo, size: 20)),
+            IconButton(tooltip: 'Undo', style: _barButtonStyle(), onPressed: _undo.isEmpty ? null : _undoStep, icon: const Icon(Icons.undo, size: 20)),
+            IconButton(tooltip: 'Redo', style: _barButtonStyle(), onPressed: _redo.isEmpty ? null : _redoStep, icon: const Icon(Icons.redo, size: 20)),
           ],
           if (!_editing) IconButton(tooltip: 'Full Screen', onPressed: () => _setFullScreen(true), icon: const Icon(Icons.fullscreen, size: 22)),
           if (_editing)
             IconButton(
               tooltip: 'Done',
+              // Active (green on light) while there are unsaved changes,
+              // greyed once everything is saved; it always stays tappable
+              // because it also leaves editing mode.
+              style: _barButtonStyle(muted: !_dirty),
               onPressed: () {
                 _grid.commitEditing();
                 _save();
@@ -3335,18 +3437,21 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
                   _painterMode = 0;
                 });
               },
-              icon: const Icon(Icons.check_circle, size: 20, color: Colors.white),
+              icon: const Icon(Icons.check, size: 22),
             ),
           PopupMenuButton<String>(
             tooltip: 'More Options',
+            style: _editing ? _barButtonStyle() : null,
             icon: const Icon(Icons.more_vert, size: 20),
             onSelected: (value) async {
               switch (value) {
                 case 'replace':
+                  _keepFile = true;
                   await _replaceVersion();
                 case 'open':
                   await _openExternal();
                 case 'project':
+                  _keepFile = true;
                   await assignProjectToFile(context, _record);
                 case 'pdf':
                   await _exportPdf();
@@ -3357,6 +3462,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
                 case 'template':
                   await _newFromTemplate();
                 case 'encrypt':
+                  _keepFile = true;
                   await _encryptWithPassword();
                 case 'sheets':
                   await _sheetList();
