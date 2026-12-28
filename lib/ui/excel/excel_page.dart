@@ -23,6 +23,7 @@ import 'grid_painter.dart' show hexToColor, kExcelGreen;
 import 'pdf_export.dart';
 import 'sheet_ops.dart';
 import 'table_ops.dart';
+import 'drawing_xml.dart' show kChartPalettes, chartLegendPos;
 import 'xlsx_io.dart';
 
 const Color _green = OfficeStyle.excel;
@@ -1546,7 +1547,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
     switch (o.kind) {
       case 'chart':
         if (book == null) return const SizedBox.shrink();
-        return IgnorePointer(child: ExcelChartView(type: o.chartType, title: o.title, data: ChartData.of(book, o, sheet)));
+        return IgnorePointer(child: ExcelChartView(type: o.chartType, title: o.title, data: ChartData.of(book, o, sheet), options: o));
       case 'picture':
         final image = o.image;
         return image == null ? const ColoredBox(color: Color(0xFFEFEFEF)) : Image.memory(image, fit: BoxFit.fill, gaplessPlayback: true);
@@ -2007,8 +2008,17 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
 
   TableModel? get _activeTable => _editing ? _model?.tableAt(_row, _column) : null;
 
+  SheetObject? get _selectedChart {
+    final i = _selectedObject;
+    final m = _model;
+    if (!_editing || i == null || m == null || i >= m.objects.length) return null;
+    final o = m.objects[i];
+    return o.kind == 'chart' ? o : null;
+  }
+
   List<String> get _contextualTabs => [
-        if (_activeTable != null) 'TABLE DESIGN',
+        if (_activeTable != null && _selectedChart == null) 'TABLE DESIGN',
+        if (_selectedChart != null) 'CHART',
       ];
 
   String get _tabName {
@@ -2453,8 +2463,176 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
     switch (_tabName) {
       case 'TABLE DESIGN':
         return _tableGroups();
+      case 'CHART':
+        return _chartGroups();
     }
     return const [];
+  }
+
+  // -------------------------------------------------------------------------
+  // CHART tab
+  // -------------------------------------------------------------------------
+
+  /// Changes the selected chart; charts read from a file are written anew
+  /// from the chart's settings after an edit.
+  void _chartChange(void Function(SheetObject o) action) {
+    final i = _selectedObject;
+    if (_selectedChart == null || i == null) return;
+    _change((book, sheet) {
+      final o = sheet.objects[i];
+      action(o);
+      o.rawXml = null;
+      o.rawRels.clear();
+      o.foreignChart = false;
+    });
+  }
+
+  Future<void> _chartSelectData() async {
+    final o = _selectedChart;
+    final book = _book;
+    if (o == null || book == null) return;
+    final r = await showSelectDataDialog(context, book, _sheet, o);
+    if (r == null) return;
+    _chartChange((o) {
+      o.seriesRefs = r.$1;
+      o.seriesInRows = r.$2;
+    });
+  }
+
+  void _chartSwitchRowColumn() {
+    final o = _selectedChart;
+    final book = _book;
+    if (o == null || book == null) return;
+    final range = chartDataRange(o);
+    if (range == null) return;
+    final sheet = math.max(0, book.sheetIndex(range.$1));
+    final r = range.$2;
+    _chartChange((o) {
+      o.seriesInRows = !o.seriesInRows;
+      o.seriesRefs = seriesRefsForRange(book, sheet, r.top, r.left, r.bottom, r.right, byRows: o.seriesInRows);
+    });
+  }
+
+  Future<void> _chartTitles() async {
+    final o = _selectedChart;
+    if (o == null) return;
+    final title = await askText(context, 'Chart Title', 'Title (empty = none)', initial: o.title);
+    if (title == null) return;
+    _chartChange((o) => o.title = title.trim());
+  }
+
+  Future<void> _chartAxisTitles() async {
+    final o = _selectedChart;
+    if (o == null) return;
+    if (o.chartType == 'pie' || o.chartType == 'doughnut') {
+      _snack('Pie charts have no axes.');
+      return;
+    }
+    final x = await askText(context, 'Axis Titles', 'Category (horizontal) axis title', initial: o.xTitle);
+    if (x == null || !mounted) return;
+    final y = await askText(context, 'Axis Titles', 'Value (vertical) axis title', initial: o.yTitle);
+    if (y == null) return;
+    _chartChange((o) {
+      o.xTitle = x.trim();
+      o.yTitle = y.trim();
+    });
+  }
+
+  /// Chart in New Sheet: the chart moves to a new worksheet of its own
+  /// (a worksheet, not a chart sheet, so the file stays editable here and
+  /// valid in Excel).
+  void _chartToNewSheet() {
+    final i = _selectedObject;
+    final o = _selectedChart;
+    final book = _book;
+    if (o == null || i == null || book == null || !_workbookAllowed()) return;
+    var target = 0;
+    _change((book, sheet) {
+      var n = 1;
+      while (book.sheetIndex('Chart$n') >= 0) {
+        n++;
+      }
+      final moved = sheet.objects.removeAt(i);
+      if (moved.dataSheet.isEmpty) moved.dataSheet = sheet.name;
+      moved.anchor = Anchor(0, 0, 11, 24);
+      target = addSheet(book, name: 'Chart$n', index: _sheet + 1);
+      book.sheets[target]
+        ..showGridLines = false
+        ..objects.add(moved);
+    }, structure: true);
+    setState(() => _selectedObject = null);
+    _grid.showSheet(target);
+  }
+
+  void _chartFullScreen([SheetObject? chart]) {
+    final o = chart ?? _selectedChart;
+    final book = _book;
+    if (o == null || book == null) return;
+    final sheet = _sheet;
+    Navigator.of(context).push(MaterialPageRoute<void>(
+      fullscreenDialog: true,
+      builder: (context) => Scaffold(
+        backgroundColor: Colors.white,
+        appBar: AppBar(title: Text(o.title.isEmpty ? 'Chart' : o.title, style: const TextStyle(fontSize: 15))),
+        body: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(8),
+            child: ExcelChartView(type: o.chartType, title: '', data: ChartData.of(book, o, sheet), options: o, scale: 1.35),
+          ),
+        ),
+      ),
+    ));
+  }
+
+  List<OfficeGroup> _chartGroups() {
+    final o = _selectedChart;
+    if (o == null) return const [];
+    final current = kChartSubtypes.indexWhere((t) => t.$2 == o.chartType && t.$3 == o.grouping && t.$4 == o.markers);
+    return [
+      OfficeGroup(caption: 'Type', children: [
+        _menu<String>(Icons.insert_chart_outlined, 'Change Chart Type', () => [
+              for (var i = 0; i < kChartSubtypes.length; i++)
+                CheckedPopupMenuItem<String>(value: '$i', checked: i == current, child: Text(kChartSubtypes[i].$1, style: const TextStyle(fontSize: 13.5))),
+            ], (v) {
+          final t = kChartSubtypes[int.parse(v)];
+          _chartChange((o) {
+            o.chartType = t.$2;
+            o.grouping = t.$3;
+            o.markers = t.$4;
+          });
+        }),
+      ]),
+      OfficeGroup(caption: 'Data', children: [
+        _big(Icons.dataset_outlined, 'Select Data', _chartSelectData),
+        _big(Icons.swap_horiz, 'Switch Row/Column', _chartSwitchRowColumn),
+      ]),
+      OfficeGroup(caption: 'Chart Elements', children: [
+        _big(Icons.title, 'Chart Title', _chartTitles),
+        _big(Icons.straighten, 'Axis Titles', _chartAxisTitles),
+        _menu<String>(Icons.legend_toggle, 'Legend', () => [
+              for (final e in const [('none', 'None'), ('r', 'Right'), ('t', 'Top'), ('l', 'Left'), ('b', 'Bottom')])
+                CheckedPopupMenuItem<String>(value: e.$1, checked: chartLegendPos(o, o.seriesRefs.length) == e.$1, child: Text(e.$2)),
+            ], (v) => _chartChange((o) => o.legendPos = v)),
+        _big(Icons.label_outline, 'Data Labels', () => _chartChange((o) => o.dataLabels = !o.dataLabels), active: o.dataLabels),
+      ]),
+      OfficeGroup(caption: 'Chart Styles', children: [
+        _menu<String>(Icons.palette_outlined, 'Change Colors', () => [
+              for (var i = 0; i < kChartPalettes.length; i++)
+                PopupMenuItem<String>(
+                  value: '$i',
+                  child: Row(children: [
+                    for (final c in kChartPalettes[i].$2.take(5)) Container(width: 12, height: 12, margin: const EdgeInsets.only(right: 2), color: hexToColor(c)),
+                    const SizedBox(width: 8),
+                    Text(kChartPalettes[i].$1, style: TextStyle(fontSize: 13, fontWeight: i == o.colorStyle ? FontWeight.w700 : FontWeight.w400)),
+                  ]),
+                ),
+            ], (v) => _chartChange((o) => o.colorStyle = int.parse(v))),
+      ]),
+      OfficeGroup(caption: 'Location', children: [
+        _big(Icons.drive_file_move_outline, 'Chart in New Sheet', _chartToNewSheet),
+        _big(Icons.fullscreen, 'Full Screen', () => _chartFullScreen()),
+      ]),
+    ];
   }
 
   // -------------------------------------------------------------------------
@@ -2982,7 +3160,11 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
                   onValidationList: _onValidationList,
                   onSheetTabLongPress: _editing ? _sheetMenu : null,
                   onObjectsChanged: _markDirty,
-                  onObjectSelected: (i) => setState(() => _selectedObject = i),
+                  onObjectSelected: (i) => setState(() {
+                    _selectedObject = i;
+                    // A selected chart opens its CHART tab, like Excel.
+                    if (_selectedChart != null) _tab = _tabNames.indexOf('CHART');
+                  }),
                   objectBuilder: _buildObject,
                   traceArrows: _arrows,
                   validationCircles: _circleSheet == _sheet ? _circles : const [],

@@ -236,18 +236,45 @@ class SheetObject {
     this.name = '',
     this.foreignChart = false,
     List<List<String>>? seriesRefs,
+    this.grouping = 'standard',
+    this.markers = false,
+    this.legendPos = '',
+    this.dataLabels = false,
+    this.xTitle = '',
+    this.yTitle = '',
+    this.colorStyle = 0,
   })  : rawRels = rawRels ?? {},
         seriesRefs = seriesRefs ?? [];
 
+  /// Chart subtype: standard (clustered), stacked or percentStacked.
+  String grouping;
+
+  /// Line chart markers.
+  bool markers;
+
+  /// Legend position: r, b, t, l, none; empty = Excel's default.
+  String legendPos;
+
+  /// Data labels with values.
+  bool dataLabels;
+
+  /// Category (horizontal) and value (vertical) axis titles.
+  String xTitle;
+  String yTitle;
+
+  /// Chart color style: index into the chart palettes (0 = Office colors).
+  int colorStyle;
+
   /// Chart series as [name ref, category ref, value ref] (sheet-qualified
-  /// A1 references, any may be empty).
+  /// A1 references, any may be empty). A name in double quotes is a typed
+  /// name instead of a reference.
   List<List<String>> seriesRefs;
 
   /// chart, textbox, picture, raw.
   String kind;
   Anchor anchor;
 
-  /// column, bar, line, pie, area, scatter.
+  /// column, bar, line, pie, doughnut, area, scatter.
   String chartType;
   String title;
 
@@ -290,6 +317,13 @@ class SheetObject {
         name: name,
         foreignChart: foreignChart,
         seriesRefs: [for (final s in seriesRefs) List.of(s)],
+        grouping: grouping,
+        markers: markers,
+        legendPos: legendPos,
+        dataLabels: dataLabels,
+        xTitle: xTitle,
+        yTitle: yTitle,
+        colorStyle: colorStyle,
       );
 }
 

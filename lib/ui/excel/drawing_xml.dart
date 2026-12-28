@@ -111,15 +111,44 @@ void _readChart(String xml, SheetObject o) {
     o.chartType = RegExp(r'<c:barDir val="bar"').hasMatch(plot) ? 'bar' : 'column';
   } else if (t.startsWith('line') || t == 'radar') {
     o.chartType = 'line';
-  } else if (t.startsWith('pie') || t == 'doughnut') {
+  } else if (t == 'doughnut') {
+    o.chartType = 'doughnut';
+  } else if (t.startsWith('pie')) {
     o.chartType = 'pie';
   } else if (t.startsWith('area')) {
     o.chartType = 'area';
   } else {
     o.chartType = 'scatter';
   }
-  final title = RegExp(r'<c:title>([\s\S]*?)</c:title>').firstMatch(xml)?.group(1);
+  // The chart title is the <c:title> outside the plot area (axes have their own).
+  final outside = xml.replaceFirst(RegExp(r'<c:plotArea>[\s\S]*?</c:plotArea>'), '');
+  final title = RegExp(r'<c:title>([\s\S]*?)</c:title>').firstMatch(outside)?.group(1);
   o.title = title == null ? '' : xmlTextRuns(title);
+  final grouping = RegExp(r'<c:grouping val="(\w+)"').firstMatch(plot)?.group(1) ?? 'standard';
+  o.grouping = grouping == 'stacked' || grouping == 'percentStacked' ? grouping : 'standard';
+  if (o.chartType == 'line') {
+    o.markers = RegExp(r'<c:marker>\s*<c:symbol val="(?!none)').hasMatch(plot) ||
+        (RegExp(r'<c:marker val="1"/>').hasMatch(plot) && !RegExp(r'<c:symbol val="none"').hasMatch(plot));
+  }
+  o.legendPos = RegExp(r'<c:legend>').hasMatch(xml) ? (RegExp(r'<c:legendPos val="(\w+)"').firstMatch(xml)?.group(1) ?? 'r') : 'none';
+  o.dataLabels = RegExp(r'<c:dLbls>[\s\S]*?<c:showVal val="1"').hasMatch(plot);
+  String axisTitle(String tag) {
+    final ax = RegExp('<c:$tag>([\\s\\S]*?)</c:$tag>').allMatches(plot).map((m) => m.group(1)!).toList();
+    for (final body in ax) {
+      final t = RegExp(r'<c:title>([\s\S]*?)</c:title>').firstMatch(body)?.group(1);
+      if (t != null) return xmlTextRuns(t);
+    }
+    return '';
+  }
+  if (o.chartType == 'scatter') {
+    final vals = RegExp(r'<c:valAx>([\s\S]*?)</c:valAx>').allMatches(plot).map((m) => m.group(1)!).toList();
+    String t(int i) => i < vals.length ? xmlTextRuns(RegExp(r'<c:title>([\s\S]*?)</c:title>').firstMatch(vals[i])?.group(1) ?? '') : '';
+    o.xTitle = t(0);
+    o.yTitle = t(1);
+  } else {
+    o.xTitle = axisTitle('catAx');
+    o.yTitle = axisTitle('valAx');
+  }
   o.seriesRefs = [];
   for (final s in RegExp(r'<c:ser>([\s\S]*?)</c:ser>').allMatches(plot)) {
     final body = s.group(1)!;
@@ -194,13 +223,31 @@ class ChartSeriesData {
   final List<double?> values;
 }
 
-/// A DrawingML chart part (`xl/charts/chartN.xml`).
-String chartXml(String type, String title, List<ChartSeriesData> series) {
+/// Chart color styles (Excel's Change Colors): Colorful, then monochromatic
+/// palettes.
+const List<(String, List<String>)> kChartPalettes = [
+  ('Colorful', ['4472C4', 'ED7D31', 'A5A5A5', 'FFC000', '5B9BD5', '70AD47', '264478', '9E480E']),
+  ('Colorful 2', ['ED7D31', 'FFC000', '70AD47', '5B9BD5', '4472C4', 'A5A5A5', '9E480E', '636363']),
+  ('Monochromatic Blue', ['2F5597', '4472C4', '8FAADC', 'B4C7E7', '1F3864', '6A8ED2', 'D6E0F2', '264478']),
+  ('Monochromatic Orange', ['C55A11', 'ED7D31', 'F4B183', 'F8CBAD', '843C0C', 'F09A5F', 'FBE5D6', '9E480E']),
+  ('Monochromatic Green', ['548235', '70AD47', 'A9D18E', 'C5E0B4', '375623', '8BC26A', 'E2F0D9', '43682B']),
+  ('Monochromatic Gray', ['404040', '7F7F7F', 'A6A6A6', 'BFBFBF', '262626', '595959', 'D9D9D9', '0D0D0D']),
+];
+
+String _richTitle(String text) => '<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>${xmlEscapeText(text)}</a:t></a:r></a:p>'
+    '</c:rich></c:tx><c:overlay val="0"/></c:title>';
+
+/// A DrawingML chart part (`xl/charts/chartN.xml`) for a chart object:
+/// type and subtype, title, axis titles, legend, data labels and colors.
+String chartXml(SheetObject o, List<ChartSeriesData> series) {
+  final type = o.chartType;
+  final title = o.title;
+  final palette = o.colorStyle > 0 && o.colorStyle < kChartPalettes.length ? kChartPalettes[o.colorStyle].$2 : null;
+  final pie = type == 'pie' || type == 'doughnut';
   final b = StringBuffer('$kXmlHead<c:chartSpace xmlns:c="$_cNs" xmlns:a="$_aNs" xmlns:r="$kRelNs">'
       '<c:roundedCorners val="0"/><c:chart>');
   if (title.isNotEmpty) {
-    b.write('<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>${xmlEscapeText(title)}</a:t></a:r></a:p>'
-        '</c:rich></c:tx><c:overlay val="0"/></c:title><c:autoTitleDeleted val="0"/>');
+    b.write('${_richTitle(title)}<c:autoTitleDeleted val="0"/>');
   } else {
     b.write('<c:autoTitleDeleted val="${series.length == 1 ? 0 : 1}"/>');
   }
@@ -225,6 +272,11 @@ String chartXml(String type, String title, List<ChartSeriesData> series) {
         '<c:ptCount val="${values.length}"/>$pts</c:numCache></c:numRef>';
   }
 
+  String fill(String hex) => '<c:spPr><a:solidFill><a:srgbClr val="$hex"/></a:solidFill></c:spPr>';
+  String lineFill(String hex) => '<c:spPr><a:ln w="28575" cap="rnd"><a:solidFill><a:srgbClr val="$hex"/></a:solidFill><a:round/></a:ln></c:spPr>';
+  const labels = '<c:dLbls><c:showLegendKey val="0"/><c:showVal val="1"/><c:showCatName val="0"/><c:showSerName val="0"/>'
+      '<c:showPercent val="0"/><c:showBubbleSize val="0"/></c:dLbls>';
+
   String ser(int i, ChartSeriesData s, {bool scatter = false, bool line = false}) {
     final out = StringBuffer('<c:ser><c:idx val="$i"/><c:order val="$i"/>');
     if (s.nameRef.isNotEmpty) {
@@ -232,10 +284,21 @@ String chartXml(String type, String title, List<ChartSeriesData> series) {
     } else if (s.name.isNotEmpty) {
       out.write('<c:tx><c:v>${xmlEscapeText(s.name)}</c:v></c:tx>');
     }
+    if (palette != null && !pie) {
+      final color = palette[i % palette.length];
+      out.write(line || scatter ? lineFill(color) : fill(color));
+    }
     if (type == 'column' || type == 'bar') out.write('<c:invertIfNegative val="0"/>');
-    if (line) out.write('<c:marker><c:symbol val="none"/></c:marker>');
+    if (line) {
+      out.write(o.markers ? '<c:marker><c:symbol val="circle"/><c:size val="5"/></c:marker>' : '<c:marker><c:symbol val="none"/></c:marker>');
+    }
+    if (scatter) out.write('<c:marker><c:symbol val="circle"/><c:size val="5"/></c:marker>');
+    if (pie && palette != null) {
+      for (var p = 0; p < s.values.length; p++) {
+        out.write('<c:dPt><c:idx val="$p"/><c:bubble3D val="0"/>${fill(palette[p % palette.length])}</c:dPt>');
+      }
+    }
     if (scatter) {
-      out.write('<c:marker><c:symbol val="circle"/><c:size val="5"/></c:marker>');
       if (s.catRef.isNotEmpty) {
         final xs = s.categories.map((c) => double.tryParse(c)).toList();
         out.write(xs.every((x) => x != null) ? '<c:xVal>${numRef(s.catRef, xs)}</c:xVal>' : '<c:xVal>${strRef(s.catRef, s.categories)}</c:xVal>');
@@ -250,65 +313,88 @@ String chartXml(String type, String title, List<ChartSeriesData> series) {
     return out.toString();
   }
 
+  final grouping = switch (o.grouping) {
+    'stacked' => 'stacked',
+    'percentStacked' => 'percentStacked',
+    _ => 'standard',
+  };
+  final dl = o.dataLabels ? labels : '';
   final axes = StringBuffer();
   switch (type) {
     case 'pie':
       b.write('<c:pieChart><c:varyColors val="1"/>');
-      for (var i = 0; i < series.length && i < 1; i++) {
+      if (series.isNotEmpty) b.write(ser(0, series[0]));
+      b.write('$dl<c:firstSliceAng val="0"/></c:pieChart>');
+    case 'doughnut':
+      b.write('<c:doughnutChart><c:varyColors val="1"/>');
+      for (var i = 0; i < series.length; i++) {
         b.write(ser(i, series[i]));
       }
-      b.write('<c:firstSliceAng val="0"/></c:pieChart>');
+      b.write('$dl<c:firstSliceAng val="0"/><c:holeSize val="50"/></c:doughnutChart>');
     case 'line':
-      b.write('<c:lineChart><c:grouping val="standard"/><c:varyColors val="0"/>');
+      b.write('<c:lineChart><c:grouping val="$grouping"/><c:varyColors val="0"/>');
       for (var i = 0; i < series.length; i++) {
         b.write(ser(i, series[i], line: true));
       }
-      b.write('<c:marker val="1"/><c:axId val="$catAxId"/><c:axId val="$valAxId"/></c:lineChart>');
+      b.write('$dl<c:marker val="1"/><c:axId val="$catAxId"/><c:axId val="$valAxId"/></c:lineChart>');
     case 'area':
-      b.write('<c:areaChart><c:grouping val="standard"/><c:varyColors val="0"/>');
+      b.write('<c:areaChart><c:grouping val="$grouping"/><c:varyColors val="0"/>');
       for (var i = 0; i < series.length; i++) {
         b.write(ser(i, series[i]));
       }
-      b.write('<c:axId val="$catAxId"/><c:axId val="$valAxId"/></c:areaChart>');
+      b.write('$dl<c:axId val="$catAxId"/><c:axId val="$valAxId"/></c:areaChart>');
     case 'scatter':
       b.write('<c:scatterChart><c:scatterStyle val="lineMarker"/><c:varyColors val="0"/>');
       for (var i = 0; i < series.length; i++) {
         b.write(ser(i, series[i], scatter: true));
       }
-      b.write('<c:axId val="$catAxId"/><c:axId val="$valAxId"/></c:scatterChart>');
+      b.write('$dl<c:axId val="$catAxId"/><c:axId val="$valAxId"/></c:scatterChart>');
     default:
       final dir = type == 'bar' ? 'bar' : 'col';
-      b.write('<c:barChart><c:barDir val="$dir"/><c:grouping val="clustered"/><c:varyColors val="0"/>');
+      b.write('<c:barChart><c:barDir val="$dir"/><c:grouping val="${grouping == 'standard' ? 'clustered' : grouping}"/><c:varyColors val="0"/>');
       for (var i = 0; i < series.length; i++) {
         b.write(ser(i, series[i]));
       }
-      b.write('<c:gapWidth val="150"/><c:axId val="$catAxId"/><c:axId val="$valAxId"/></c:barChart>');
+      b.write('$dl<c:gapWidth val="${grouping == 'standard' ? 219 : 150}"/>');
+      if (grouping != 'standard') b.write('<c:overlap val="100"/>');
+      b.write('<c:axId val="$catAxId"/><c:axId val="$valAxId"/></c:barChart>');
   }
-  if (type != 'pie') {
+  if (!pie) {
     final horizontal = type == 'bar';
+    final xTitle = o.xTitle.isEmpty ? '' : _richTitle(o.xTitle);
+    final yTitle = o.yTitle.isEmpty ? '' : _richTitle(o.yTitle);
     if (type == 'scatter') {
       axes.write('<c:valAx><c:axId val="$catAxId"/><c:scaling><c:orientation val="minMax"/></c:scaling>'
-          '<c:delete val="0"/><c:axPos val="b"/><c:numFmt formatCode="General" sourceLinked="1"/>'
+          '<c:delete val="0"/><c:axPos val="b"/>$xTitle<c:numFmt formatCode="General" sourceLinked="1"/>'
           '<c:majorTickMark val="out"/><c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/>'
           '<c:crossAx val="$valAxId"/><c:crosses val="autoZero"/><c:crossBetween val="midCat"/></c:valAx>');
     } else {
       axes.write('<c:catAx><c:axId val="$catAxId"/><c:scaling><c:orientation val="minMax"/></c:scaling>'
-          '<c:delete val="0"/><c:axPos val="${horizontal ? 'l' : 'b'}"/><c:numFmt formatCode="General" sourceLinked="1"/>'
+          '<c:delete val="0"/><c:axPos val="${horizontal ? 'l' : 'b'}"/>$xTitle<c:numFmt formatCode="General" sourceLinked="1"/>'
           '<c:majorTickMark val="out"/><c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/>'
           '<c:crossAx val="$valAxId"/><c:crosses val="autoZero"/><c:auto val="1"/><c:lblAlgn val="ctr"/>'
           '<c:lblOffset val="100"/><c:noMultiLvlLbl val="0"/></c:catAx>');
     }
+    final percent = grouping == 'percentStacked';
     axes.write('<c:valAx><c:axId val="$valAxId"/><c:scaling><c:orientation val="minMax"/></c:scaling>'
-        '<c:delete val="0"/><c:axPos val="${horizontal ? 'b' : 'l'}"/><c:majorGridlines/>'
-        '<c:numFmt formatCode="General" sourceLinked="1"/><c:majorTickMark val="out"/><c:minorTickMark val="none"/>'
+        '<c:delete val="0"/><c:axPos val="${horizontal ? 'b' : 'l'}"/><c:majorGridlines/>$yTitle'
+        '<c:numFmt formatCode="${percent ? '0%' : 'General'}" sourceLinked="${percent ? 0 : 1}"/><c:majorTickMark val="out"/><c:minorTickMark val="none"/>'
         '<c:tickLblPos val="nextTo"/><c:crossAx val="$catAxId"/><c:crosses val="autoZero"/>'
         '<c:crossBetween val="${type == 'scatter' ? 'midCat' : 'between'}"/></c:valAx>');
   }
   b.write(axes);
   b.write('</c:plotArea>');
-  if (series.length > 1 || type == 'pie') b.write('<c:legend><c:legendPos val="r"/><c:overlay val="0"/></c:legend>');
+  final legend = chartLegendPos(o, series.length);
+  if (legend != 'none') b.write('<c:legend><c:legendPos val="$legend"/><c:overlay val="0"/></c:legend>');
   b.write('<c:plotVisOnly val="1"/><c:dispBlanksAs val="gap"/></c:chart></c:chartSpace>');
   return b.toString();
+}
+
+/// The legend position a chart uses: its own, else Excel's default (right
+/// for pies and several series, none for a single series).
+String chartLegendPos(SheetObject o, int seriesCount) {
+  if (o.legendPos.isNotEmpty) return o.legendPos;
+  return seriesCount > 1 || o.chartType == 'pie' || o.chartType == 'doughnut' ? 'r' : 'none';
 }
 
 String _numText(double v) {

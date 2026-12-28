@@ -1339,7 +1339,7 @@ void _writeDrawing(WorkbookModel book, SheetModel sheet, _Package pkg, Map<Strin
       case 'chart':
         final chartPath = pkg.freePath('xl/charts', 'chart', 'xml', takenCharts);
         takenCharts.add(chartPath);
-        pkg.putText(chartPath, chartXml(o.chartType, o.title, _seriesData(book, o)));
+        pkg.putText(chartPath, chartXml(o, _seriesData(book, o)));
         pkg.types.set(chartPath, ctChart);
         drels[relId] = (relChart, relativeTarget(drawingPath, chartPath), '');
         keptTargets.add(chartPath);
@@ -1385,8 +1385,8 @@ List<ChartSeriesData> _seriesData(WorkbookModel book, SheetObject o) {
   return [
     for (final s in o.seriesRefs)
       ChartSeriesData(
-        s[0],
-        s[0].isEmpty ? '' : (resolveRefValues(book, s[0], home).firstOrNull ?? ''),
+        isLiteralSeriesName(s[0]) ? '' : s[0],
+        s[0].isEmpty ? '' : (isLiteralSeriesName(s[0]) ? literalSeriesName(s[0]) : (resolveRefValues(book, s[0], home).firstOrNull ?? '')),
         s[1],
         s[1].isEmpty ? const [] : resolveRefValues(book, s[1], home),
         s[2],
@@ -1579,3 +1579,9 @@ String tableXml(TableModel t) {
   b.write('</table>');
   return b.toString();
 }
+
+
+/// A series name typed in Select Data is kept in double quotes.
+bool isLiteralSeriesName(String ref) => ref.length >= 2 && ref.startsWith('"') && ref.endsWith('"');
+
+String literalSeriesName(String ref) => ref.substring(1, ref.length - 1).replaceAll('""', '"');

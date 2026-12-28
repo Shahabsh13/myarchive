@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../../services/formula_engine.dart';
@@ -1491,7 +1493,7 @@ Future<(String, String, CellRange, bool)?> showChartDialog(BuildContext context,
               TextField(controller: rangeText, decoration: const InputDecoration(labelText: 'Data range'), onChanged: (_) => setState(() {})),
               TextField(controller: title, decoration: const InputDecoration(labelText: 'Chart Title'), onChanged: (_) => setState(() {})),
               SwitchListTile(contentPadding: EdgeInsets.zero, value: byRows, title: const Text('Series in rows'), onChanged: (v) => setState(() => byRows = v)),
-              SizedBox(height: 200, child: ExcelChartView(type: type, title: title.text, data: ChartData.of(book, o, sheet))),
+              SizedBox(height: 200, child: ExcelChartView(type: type, title: title.text, data: ChartData.of(book, o, sheet), options: o)),
             ]),
           ),
         ),
@@ -1665,3 +1667,92 @@ String absoluteA1(CellRange r) {
   String cell(int row, int c) => '\$${columnName(c)}\$${row + 1}';
   return r.isSingle ? cell(r.top, r.left) : '${cell(r.top, r.left)}:${cell(r.bottom, r.right)}';
 }
+
+// ---------------------------------------------------------------------------
+// Charts
+// ---------------------------------------------------------------------------
+
+/// Select Data Source: the chart data range, Switch Row/Column and the
+/// series names. Returns the new series references and orientation.
+Future<(List<List<String>>, bool)?> showSelectDataDialog(BuildContext context, WorkbookModel book, int sheet, SheetObject o) {
+  final current = chartDataRange(o);
+  final dataSheet = current == null ? sheet : math.max(0, book.sheetIndex(current.$1));
+  final rangeText = TextEditingController(text: current == null ? '' : '=${quoteSheetName(book.sheets[dataSheet].name)}!${absoluteA1(current.$2)}');
+  var byRows = o.seriesInRows;
+  final data = ChartData.of(book, o, sheet);
+  final names = [for (final s in data.series) TextEditingController(text: s.$1)];
+  final originalNames = [for (final s in data.series) s.$1];
+  String? error;
+  return showDialog<(List<List<String>>, bool)>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(builder: (ctx, setState) => AlertDialog(
+          title: const Text('Select Data Source'),
+          content: SizedBox(
+            width: 380,
+            child: SingleChildScrollView(
+              child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+                const Text('Chart data range:'),
+                TextField(controller: rangeText, textDirection: TextDirection.ltr, decoration: const InputDecoration(isDense: true)),
+                CheckboxListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  value: byRows,
+                  title: const Text('Switch Row/Column (series in rows)'),
+                  onChanged: (v) => setState(() => byRows = v ?? false),
+                ),
+                _section('Legend Entries (Series)'),
+                for (var i = 0; i < names.length; i++)
+                  TextField(controller: names[i], decoration: InputDecoration(isDense: true, labelText: 'Series ${i + 1} name')),
+                if (error != null) Text(error!, style: const TextStyle(color: Colors.red, fontSize: 12)),
+              ]),
+            ),
+          ),
+          actions: okCancel(ctx, () {
+            var t = rangeText.text.trim();
+            if (t.startsWith('=')) t = t.substring(1);
+            var target = dataSheet;
+            if (t.contains('!')) {
+              final sheetName = t.substring(0, t.lastIndexOf('!')).replaceAll(RegExp(r"^'|'$"), '').replaceAll("''", "'");
+              target = book.sheetIndex(sheetName);
+              t = t.substring(t.lastIndexOf('!') + 1);
+            }
+            final r = CellRange.tryParse(t);
+            if (r == null || target < 0) {
+              setState(() => error = 'The reference isn\'t valid.');
+              return;
+            }
+            final sameRange = current != null && r == current.$2 && target == dataSheet && byRows == o.seriesInRows;
+            final refs = sameRange
+                ? [for (final s in o.seriesRefs) List.of(s)]
+                : seriesRefsForRange(book, target, r.top, r.left, r.bottom, r.right, byRows: byRows);
+            // Typed series names are kept as literal names.
+            for (var i = 0; i < refs.length && i < names.length; i++) {
+              final typed = names[i].text.trim();
+              if (sameRange && typed != originalNames[i] && typed.isNotEmpty) refs[i][0] = '"${typed.replaceAll('"', '""')}"';
+            }
+            Navigator.pop(ctx, (refs, byRows));
+          }),
+        )),
+  );
+}
+
+/// The chart types with subtypes offered by Change Chart Type:
+/// (label, type, grouping, markers).
+const List<(String, String, String, bool)> kChartSubtypes = [
+  ('Clustered Column', 'column', 'standard', false),
+  ('Stacked Column', 'column', 'stacked', false),
+  ('100% Stacked Column', 'column', 'percentStacked', false),
+  ('Clustered Bar', 'bar', 'standard', false),
+  ('Stacked Bar', 'bar', 'stacked', false),
+  ('100% Stacked Bar', 'bar', 'percentStacked', false),
+  ('Line', 'line', 'standard', false),
+  ('Line with Markers', 'line', 'standard', true),
+  ('Stacked Line', 'line', 'stacked', false),
+  ('100% Stacked Line', 'line', 'percentStacked', false),
+  ('Pie', 'pie', 'standard', false),
+  ('Doughnut', 'doughnut', 'standard', false),
+  ('Area', 'area', 'standard', false),
+  ('Stacked Area', 'area', 'stacked', false),
+  ('100% Stacked Area', 'area', 'percentStacked', false),
+  ('Scatter', 'scatter', 'standard', false),
+];
