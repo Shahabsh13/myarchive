@@ -281,6 +281,50 @@ bool _isRtlText(String text) {
   return false;
 }
 
+/// The fill handle square's side in logical pixels at grid [scale]:
+/// about 6.5 px at 100%, growing gently with zoom.
+double fillHandleSide(double scale) => (6.5 * math.sqrt(scale / kBaseScale)).clamp(5.0, 9.0).toDouble();
+
+/// Whether [text] starts with right-to-left script (Persian, Arabic, Hebrew).
+bool isRtlText(String text) => _isRtlText(text);
+
+/// The text style of a cell at [scale], as the grid paints it (without
+/// links and conditional formats): used by the in-cell editor.
+TextStyle editorTextStyle(Map<String, dynamic>? style, double scale) {
+  final pt = (style?['fontSize'] as num?)?.toDouble() ?? 11;
+  return TextStyle(
+    fontSize: pt * scale,
+    height: 1.15,
+    fontFamily: style?['fontFamily'] as String?,
+    color: hexToColor(style?['color']) ?? Colors.black,
+    fontWeight: style?['bold'] == true ? FontWeight.w700 : FontWeight.w400,
+    fontStyle: style?['italic'] == true ? FontStyle.italic : FontStyle.normal,
+    decoration: TextDecoration.combine([
+      if (style?['underline'] == true) TextDecoration.underline,
+      if (style?['strike'] == true) TextDecoration.lineThrough,
+    ]),
+  );
+}
+
+/// Where a cell showing [text] puts it, as the grid does: -1 start (text),
+/// 0 centre (TRUE/FALSE, errors), 1 end (numbers), or the cell's own
+/// horizontal alignment. A formula being typed is text.
+int editorAlignment(String text, Map<String, dynamic>? style, {bool isText = false}) {
+  switch (style?['align']) {
+    case 'left':
+      return -1;
+    case 'center':
+      return 0;
+    case 'right':
+      return 1;
+  }
+  if (isText || text.trimLeft().startsWith('=') || text.startsWith("'")) return -1;
+  final value = parseCellValue(text);
+  if (value is double) return 1;
+  if (value is bool || value is FormulaError) return 0;
+  return -1;
+}
+
 Color? hexToColor(dynamic value) {
   if (value is! String || !RegExp(r'^[0-9A-Fa-f]{6}$').hasMatch(value)) {
     return null;
@@ -935,23 +979,29 @@ class GridPainter extends CustomPainter {
           _dashedRect(canvas, _m(pr), const Color(0xFF555555));
         }
       }
-      if (src.showFillHandle) {
-        final c = Offset(_mx(rect.right), rect.bottom);
-        final sq = Rect.fromCenter(center: c + Offset(_rtl ? -12 : 12, 12), width: 11, height: 11);
-        canvas.drawRect(sq, Paint()..color = Colors.white);
-        canvas.drawRect(sq.deflate(1.5), Paint()..color = kExcelGreen);
-      }
+      final fillHandle = src.showFillHandle;
       if (src.showHandles) {
+        // Round handles centred on the corners; the bottom-right one gives
+        // way to the fill handle when that is shown.
         final fill = Paint()..color = Colors.white;
         final stroke = Paint()
           ..color = kExcelGreen
           ..style = PaintingStyle.stroke
           ..strokeWidth = 2;
-        for (final p in [rect.topLeft, rect.bottomRight]) {
+        for (final p in [rect.topLeft, if (!fillHandle) rect.bottomRight]) {
           final c = Offset(_mx(p.dx), p.dy);
           canvas.drawCircle(c, 6.5, fill);
           canvas.drawCircle(c, 6.5, stroke);
         }
+      }
+      if (fillHandle) {
+        // Excel's fill handle: a small green square centred on the
+        // bottom-right corner with a thin white outline.
+        final c = Offset(_mx(rect.right), rect.bottom);
+        final side = fillHandleSide(l.scale);
+        final sq = Rect.fromCenter(center: c, width: side, height: side);
+        canvas.drawRect(sq.inflate(1), Paint()..color = Colors.white);
+        canvas.drawRect(sq, Paint()..color = kExcelGreen);
       }
     }
     // Trace Precedents / Dependents arrows.

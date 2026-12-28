@@ -258,20 +258,23 @@ class _XlsxViewerState extends State<XlsxViewer>
   GridLayout? _layoutCache;
   Size _viewport = Size.zero;
 
-  // Inline cell editing.
+  // One edit session at a time, like Excel: the in-cell editor and the
+  // formula bar share [_formulaController], so typing in either one shows
+  // live in the other and both edit the same value.
   int? _editingRow;
   int? _editingCol;
-  TextEditingController? _cellController;
-  FocusNode? _cellFocus;
+  int _editingSheet = 0;
   String _editingOriginal = '';
+  final FocusNode _cellFocus = FocusNode();
 
-  // Formula bar.
+  // Formula bar (also the text of the edit session).
   final TextEditingController _formulaController = TextEditingController();
   final FocusNode _formulaFocus = FocusNode();
   String _formulaSyncedRef = '';
   String _formulaSyncedValue = '';
-  String _formulaStartText = '';
-  (int, int, int)? _formulaCell;
+
+  /// The controller of the edit session, or null when nothing is edited.
+  TextEditingController? get _cellController => _editingRow == null ? null : _formulaController;
 
   // Formula typing helpers.
   int? _refStart;
@@ -311,6 +314,7 @@ class _XlsxViewerState extends State<XlsxViewer>
     widget.findNotifier?.addListener(_onFindRequest);
     widget.controller?._state = this;
     _formulaFocus.addListener(_onFormulaFocusChange);
+    _cellFocus.addListener(_onCellFocusChange);
     _formulaController.addListener(_onEditorTextChanged);
     _ticker = createTicker(_onFlingTick);
     _load();
@@ -325,14 +329,12 @@ class _XlsxViewerState extends State<XlsxViewer>
     widget.findNotifier?.removeListener(_onFindRequest);
     if (widget.controller?._state == this) widget.controller!._state = null;
     _commitEdit();
-    _commitFormulaBar();
     _formulaFocus.removeListener(_onFormulaFocusChange);
     _formulaFocus.dispose();
     _formulaController.removeListener(_onEditorTextChanged);
     _formulaController.dispose();
-    _cellFocus?.removeListener(_onCellFocusChange);
-    _cellFocus?.dispose();
-    _cellController?.dispose();
+    _cellFocus.removeListener(_onCellFocusChange);
+    _cellFocus.dispose();
     _autoScrollTimer?.cancel();
     _ticker.dispose();
     _repaint.dispose();
@@ -526,8 +528,9 @@ class _XlsxViewerState extends State<XlsxViewer>
   @override
   String? get highlight => widget.highlight;
 
+  /// Round selection handles; hidden while a cell is being typed in.
   @override
-  bool get showHandles => true;
+  bool get showHandles => _editingRow == null;
 
   @override
   int? get editingRow => _editingRow;
@@ -666,81 +669,85 @@ class _XlsxViewerState extends State<XlsxViewer>
   // ---------------------------------------------------------------------
 
   TextEditingController? get _activeEditor {
-    if (_cellController != null && (_cellFocus?.hasFocus ?? false)) return _cellController;
-    if (_formulaFocus.hasFocus) return _formulaController;
-    return _cellController;
+    if (_editingRow != null || _formulaFocus.hasFocus) return _formulaController;
+    return null;
   }
 
   bool get _formulaTyping {
     final editor = _activeEditor;
     if (editor == null) return false;
-    if (editor == _formulaController && !_formulaFocus.hasFocus) return false;
     return editor.text.trimLeft().startsWith('=');
   }
 
-  void _beginEdit(int row, int column, String value) {
-    if (!widget.editing) return;
-    if (_editingRow == row && _editingCol == column) {
-      _cellFocus?.requestFocus();
+  /// Starts editing a cell with [value]. [focusCell] puts the cursor in the
+  /// cell; the formula bar opens a session without it (and keeps its own
+  /// cursor), so the cell still shows what is typed.
+  void _beginEdit(int row, int column, String value, {bool focusCell = true}) {
+    if (!widget.editing || _book == null) return;
+    if (_editingRow == row && _editingCol == column && _editingSheet == _sheet) {
+      if (focusCell) _cellFocus.requestFocus();
       return;
     }
-    _commitEdit();
-    if (_formulaFocus.hasFocus) {
-      _commitFormulaBar();
-      _formulaFocus.unfocus();
-    }
-    final controller = TextEditingController(text: value);
-    controller.selection = TextSelection.collapsed(offset: value.length);
-    controller.addListener(_onEditorTextChanged);
-    final focus = FocusNode();
-    focus.addListener(_onCellFocusChange);
+    // Keep the keyboard up when moving straight to another cell.
+    _commitEdit(keepFocus: focusCell);
+    final keepSelection = _formulaController.text == value && _formulaController.selection.isValid;
     setState(() {
       _editingRow = row;
       _editingCol = column;
-      _editingOriginal = value;
-      _cellController = controller;
-      _cellFocus = focus;
+      _editingSheet = _sheet;
+      _editingOriginal = sheet.input(row, column);
       _refStart = null;
       _refText = null;
     });
+    if (!keepSelection) {
+      _formulaController.value = TextEditingValue(
+        text: value,
+        selection: TextSelection.collapsed(offset: value.length),
+      );
+    }
     _repaint.value++;
     _onEditorTextChanged();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      if (_cellFocus == focus) focus.requestFocus();
+      if (!mounted || _editingRow != row || _editingCol != column) return;
+      if (focusCell) _cellFocus.requestFocus();
       _ensureVisible(row, column);
     });
   }
 
-  void _onCellFocusChange() {
-    final focus = _cellFocus;
-    if (focus != null && !focus.hasFocus) _commitEdit();
+  void _onCellFocusChange() => _commitIfUnfocused();
+
+  /// Moving the cursor between the cell and the formula bar keeps the edit;
+  /// leaving both commits it.
+  void _commitIfUnfocused() {
+    if (_editingRow == null || _cellFocus.hasFocus || _formulaFocus.hasFocus) return;
+    _commitEdit();
   }
 
-  /// Ends inline typing and saves the cell when its text changed.
-  void _commitEdit() {
-    final controller = _cellController;
+  /// Ends the edit session and saves the cell when its text changed.
+  void _commitEdit({bool keepFocus = false}) {
     final row = _editingRow;
     final column = _editingCol;
-    final focus = _cellFocus;
-    if (controller == null || row == null || column == null) return;
-    final value = controller.text;
+    if (row == null || column == null) return;
+    final value = _formulaController.text;
     final original = _editingOriginal;
-    focus?.removeListener(_onCellFocusChange);
-    controller.removeListener(_onEditorTextChanged);
-    _cellFocus = null;
-    _cellController = null;
+    final sheetIndex = _editingSheet;
     _editingRow = null;
     _editingCol = null;
     _suggestions = const [];
     _refHighlights = const [];
-    focus?.unfocus();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      controller.dispose();
-      focus?.dispose();
-    });
-    if (value != original && _book != null) {
-      _applyInputs(_sheet, {(row, column): value});
+    if (!keepFocus) {
+      if (_cellFocus.hasFocus) _cellFocus.unfocus();
+      if (_formulaFocus.hasFocus) _formulaFocus.unfocus();
+    }
+    if (value != original && _book != null && sheetIndex < _book!.sheets.length) {
+      _applyInputs(sheetIndex, {(row, column): value});
+    }
+    _formulaSyncedRef = '';
+    if (_book != null && !_disposed) {
+      final now = sheet.input(_activeRow, _activeCol);
+      if (_formulaController.text != now) {
+        _formulaController.value = TextEditingValue(text: now, selection: TextSelection.collapsed(offset: now.length));
+      }
     }
     if (mounted && !_disposed) {
       setState(() {});
@@ -748,14 +755,18 @@ class _XlsxViewerState extends State<XlsxViewer>
     }
   }
 
+  /// Kept for the callers that commit "the formula bar": it is the same
+  /// edit session as the cell.
+  void _commitFormulaBar() => _commitEdit();
+
   /// Enter: commit and keep typing in the cell below, like Excel.
   void _commitAndMoveDown() {
     final row = _editingRow;
     final column = _editingCol;
-    _commitEdit();
     if (row == null || column == null) return;
     final merge = sheet.mergeAt(row, column);
     final next = (merge?.bottom ?? row) + 1;
+    _commitEdit(keepFocus: true);
     _selectCell(next, column, reveal: true);
     _beginEdit(_activeRow, _activeCol, sheet.input(_activeRow, _activeCol));
   }
@@ -806,8 +817,7 @@ class _XlsxViewerState extends State<XlsxViewer>
 
   void _syncFormulaBarNow() {
     _formulaSyncedRef = '';
-    _formulaStartText = sheet.input(_activeRow, _activeCol);
-    if (!_formulaFocus.hasFocus) _formulaController.text = _formulaStartText;
+    if (!_formulaFocus.hasFocus && _editingRow == null) _formulaController.text = sheet.input(_activeRow, _activeCol);
     if (mounted) setState(() {});
   }
 
@@ -862,7 +872,7 @@ class _XlsxViewerState extends State<XlsxViewer>
   }
 
   void _syncFormulaBar() {
-    if (_formulaFocus.hasFocus || _book == null) return;
+    if (_formulaFocus.hasFocus || _editingRow != null || _book == null) return;
     final ref = cellName(_activeRow, _activeCol);
     final value = sheet.input(_activeRow, _activeCol);
     if (_formulaSyncedRef == ref && _formulaSyncedValue == value && _formulaController.text == value) {
@@ -871,39 +881,21 @@ class _XlsxViewerState extends State<XlsxViewer>
     _formulaSyncedRef = ref;
     _formulaSyncedValue = value;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _formulaFocus.hasFocus) return;
+      if (!mounted || _formulaFocus.hasFocus || _editingRow != null) return;
       if (_formulaController.text != value) _formulaController.text = value;
     });
   }
 
   void _onFormulaFocusChange() {
     if (_formulaFocus.hasFocus) {
-      _commitEdit();
-      _formulaStartText = _formulaController.text;
-      _formulaCell = (_sheet, _activeRow, _activeCol);
-      _refStart = null;
-      _refText = null;
+      if (_editingRow == null && _book != null) {
+        // The formula bar edits the active cell; the cell shows the text too.
+        _beginEdit(_activeRow, _activeCol, _formulaController.text, focusCell: false);
+      }
       _onEditorTextChanged();
     } else {
-      _commitFormulaBar();
-      if (mounted) {
-        setState(() {
-          _suggestions = const [];
-          _refHighlights = const [];
-        });
-        _repaint.value++;
-      }
+      _commitIfUnfocused();
     }
-  }
-
-  /// Saves the formula bar text into the cell it was opened on.
-  void _commitFormulaBar() {
-    final cell = _formulaCell;
-    if (!widget.editing || cell == null) return;
-    final text = _formulaController.text;
-    if (text == _formulaStartText) return;
-    _formulaStartText = text;
-    _applyInputs(cell.$1, {(cell.$2, cell.$3): text});
   }
 
   void _onEditorTextChanged() {
@@ -995,10 +987,10 @@ class _XlsxViewerState extends State<XlsxViewer>
       text: next,
       selection: TextSelection.collapsed(offset: start + insert.length),
     );
-    if (editor == _cellController) {
-      _cellFocus?.requestFocus();
-    } else {
+    if (_formulaFocus.hasFocus) {
       _formulaFocus.requestFocus();
+    } else {
+      _cellFocus.requestFocus();
     }
   }
 
@@ -1159,7 +1151,7 @@ class _XlsxViewerState extends State<XlsxViewer>
     final dBottom = l.displayAtOrBefore(_range.bottom);
     final topLeft = Offset(_screenX(l.xOf(_range.left, _scrollX)), l.yOf(dTop, _scrollY));
     final bottomRight = Offset(_screenX(l.xOf(_range.right + 1, _scrollX)), l.yOf(dBottom + 1, _scrollY));
-    if ((position - bottomRight).distance <= 24) return 1;
+    if (!showFillHandle && (position - bottomRight).distance <= 24) return 1;
     if ((position - topLeft).distance <= 24) return 0;
     return null;
   }
@@ -1170,8 +1162,8 @@ class _XlsxViewerState extends State<XlsxViewer>
     final l = layout;
     final dBottom = l.displayAtOrBefore(_range.bottom);
     final corner = Offset(_screenX(l.xOf(_range.right + 1, _scrollX)), l.yOf(dBottom + 1, _scrollY));
-    final square = corner + Offset(_sheetRtl ? -12 : 12, 12);
-    return (position - square).distance <= 16 && (position - square).distance < (position - corner).distance;
+    // The square is small; its touch target is a 22 px radius around it.
+    return (position - corner).distance <= 22;
   }
 
   /// The AutoFilter header button under [position]: column, or null.
@@ -1641,7 +1633,9 @@ class _XlsxViewerState extends State<XlsxViewer>
   }
 
   /// Sum / Average / Count of the selection, like Excel's status bar.
-  String? _selectionSummary() {
+  /// Excel's status bar figures for the selection: Count of non-empty
+  /// cells, and Average/Sum when some are numbers. Null for one cell.
+  ({int count, String? average, String? sum})? _selectionSummary() {
     final range = _range;
     if (range.cellCount < 2) return null;
     final s = sheet;
@@ -1667,8 +1661,8 @@ class _XlsxViewerState extends State<XlsxViewer>
     }
     if (count == 0) return null;
     String fmt(double v) => formatCellDisplay(formatNumber(v), null);
-    if (numbers == 0) return 'Count: $count';
-    return 'Average: ${fmt(sum / numbers)}   Count: $count   Sum: ${fmt(sum)}';
+    if (numbers == 0) return (count: count, average: null, sum: null);
+    return (count: count, average: fmt(sum / numbers), sum: fmt(sum));
   }
 
   // ---------------------------------------------------------------------
@@ -1780,22 +1774,24 @@ class _XlsxViewerState extends State<XlsxViewer>
                                 builder: (context, _, __) => Stack(clipBehavior: Clip.none, children: [_cellPopup()]),
                               ),
                             ),
-                            if (_editingRow != null && _cellController != null)
-                              ValueListenableBuilder<int>(
-                                valueListenable: _repaint,
-                                builder: (context, _, __) => _cellEditor(),
+                            if (_editingRow != null)
+                              Positioned.fill(
+                                child: ListenableBuilder(
+                                  listenable: Listenable.merge([_repaint, _formulaController]),
+                                  builder: (context, _) => Stack(clipBehavior: Clip.none, children: [_cellEditor()]),
+                                ),
                               ),
                           ],
                         );
                       },
                     ),
                   ),
-                  _sheetBar(book, summary),
                 ],
               ),
             ),
           ),
-          const SizedBox(height: 4),
+          _sheetBar(book),
+          _statusBar(summary),
         ],
       ),
     );
@@ -1981,67 +1977,155 @@ class _XlsxViewerState extends State<XlsxViewer>
     );
   }
 
+  /// The in-cell editor: drawn exactly like the cell (font, size, colour,
+  /// alignment and padding at the current zoom), over the cell, with only
+  /// the green active-cell border. Long text grows it over empty neighbours
+  /// (to the right, or to the left in a right-to-left sheet), like Excel.
   Widget _cellEditor() {
     final row = _editingRow;
     final column = _editingCol;
     final controller = _cellController;
-    if (row == null || column == null || controller == null || _book == null) {
+    if (row == null || column == null || controller == null || _book == null || _editingSheet != _sheet) {
       return const SizedBox.shrink();
     }
     final l = layout;
-    final merge = sheet.mergeAt(row, column);
+    final s = sheet;
+    final merge = s.mergeAt(row, column);
     final range = merge ?? CellRange.cell(row, column);
     final dTop = l.displayAtOrAfter(range.top);
     final dBottom = l.displayAtOrBefore(range.bottom);
-    final left = l.xOf(range.left, _scrollX);
-    final right = l.xOf(range.right + 1, _scrollX);
+    if (dBottom < dTop) return const SizedBox.shrink();
     final top = l.yOf(dTop, _scrollY);
     final bottom = l.yOf(dBottom + 1, _scrollY);
-    final width = math.max(right - left, 96.0);
-    final height = math.max(bottom - top, 30.0);
-    final screenLeft = _sheetRtl ? _viewport.width - left - width : left;
-    final style = sheet.style(row, column);
-    final pt = (style?['fontSize'] as num?)?.toDouble() ?? 11;
-    return Positioned(
-      left: screenLeft.clamp(0.0, math.max(0.0, _viewport.width - width)),
-      top: top,
-      width: width,
-      height: height,
+    var left = l.xOf(range.left, _scrollX);
+    var right = l.xOf(range.right + 1, _scrollX);
+    final style = s.style(row, column);
+    final scale = l.scale;
+    final text = controller.text;
+    final textStyle = editorTextStyle(style, scale);
+    final pad = 2.5 * scale;
+    final indent = ((style?['indent'] as num?)?.toDouble() ?? 0) * 9 * scale;
+    final wrap = style?['wrap'] == true;
+    final align = editorAlignment(text, style, isText: s.textCells.contains(cellName(row, column)));
+    final direction = isRtlText(text) ? TextDirection.rtl : TextDirection.ltr;
+    final measure = TextPainter(
+      text: TextSpan(text: text.isEmpty ? ' ' : text, style: textStyle),
+      textDirection: direction,
+      maxLines: wrap ? null : 1,
+    )..layout(maxWidth: wrap ? math.max(1.0, right - left - pad * 2 - indent) : double.infinity);
+    if (!wrap && merge == null) {
+      // Grow over empty neighbours while the text does not fit.
+      final need = measure.width + pad * 2 + indent + 2;
+      bool empty(int c) => s.input(row, c).isEmpty && s.mergeAt(row, c) == null;
+      var after = column + 1;
+      var before = column - 1;
+      var grew = true;
+      while (right - left < need && grew) {
+        grew = false;
+        if (align <= 0 && after < l.columnCount && empty(after)) {
+          right = l.xOf(after + 1, _scrollX);
+          after++;
+          grew = true;
+        }
+        if (align >= 0 && right - left < need && before >= 0 && empty(before)) {
+          left = l.xOf(before, _scrollX);
+          before--;
+          grew = true;
+        }
+      }
+    }
+    final cellHeight = bottom - top;
+    final height = wrap ? math.max(cellHeight, measure.height + pad * 1.2) : cellHeight;
+    final width = right - left;
+    final screenLeft = _sheetRtl ? _viewport.width - right : left;
+    // Logical start is the screen left in a left-to-right sheet.
+    final startIsLeft = !_sheetRtl;
+    final TextAlign textAlign;
+    if (align == 0) {
+      textAlign = TextAlign.center;
+    } else if ((align < 0) == startIsLeft) {
+      textAlign = TextAlign.left;
+    } else {
+      textAlign = TextAlign.right;
+    }
+    final padLeft = pad + (textAlign == TextAlign.left ? indent : 0);
+    final padRight = pad + (textAlign == TextAlign.right ? indent : 0);
+    final Alignment vertical;
+    final EdgeInsets vPad;
+    if (!wrap && measure.height > cellHeight) {
+      vertical = Alignment.center;
+      vPad = EdgeInsets.zero;
+    } else {
+      switch (style?['valign']) {
+        case 'top':
+          vertical = Alignment.topCenter;
+          vPad = EdgeInsets.only(top: pad * 0.6);
+        case 'center':
+          vertical = Alignment.center;
+          vPad = EdgeInsets.zero;
+        default:
+          vertical = wrap ? Alignment.topCenter : Alignment.bottomCenter;
+          vPad = wrap ? EdgeInsets.only(top: pad * 0.6) : EdgeInsets.only(bottom: pad * 0.6);
+      }
+    }
+    final fill = hexToColor(style?['fill']) ?? Colors.white;
+    // The 2 px border straddles the cell edge exactly like the painted
+    // active-cell border, so the box is the cell grown by 1 px each side.
+    final editor = Positioned(
+      left: screenLeft - 1 - (_sheetRtl ? 0 : l.headerWidth),
+      top: top - 1 - l.headerHeight,
+      width: width + 2,
+      height: height + 2,
       child: Material(
-        color: Colors.white,
-        child: Container(
-          decoration: BoxDecoration(
-            color: Colors.white,
-            border: Border.all(color: kExcelGreen, width: 2),
-            boxShadow: const [BoxShadow(color: Color(0x33000000), blurRadius: 4)],
-          ),
-          alignment: Alignment.centerLeft,
-          padding: const EdgeInsets.symmetric(horizontal: 4),
-          child: TextField(
-            controller: controller,
-            focusNode: _cellFocus,
-            textInputAction: TextInputAction.next,
-            onSubmitted: (_) => _commitAndMoveDown(),
-            onTapOutside: (_) => _cellFocus?.unfocus(),
-            textAlignVertical: TextAlignVertical.center,
-            style: TextStyle(
-              fontSize: math.max(12, pt * l.scale),
-              fontFamily: style?['fontFamily'] as String?,
-              color: hexToColor(style?['color']) ?? Colors.black,
-              fontWeight: style?['bold'] == true ? FontWeight.w700 : FontWeight.w400,
-              fontStyle: style?['italic'] == true ? FontStyle.italic : FontStyle.normal,
-            ),
-            decoration: const InputDecoration(
-              isDense: true,
-              filled: false,
-              contentPadding: EdgeInsets.zero,
-              border: InputBorder.none,
-              enabledBorder: InputBorder.none,
-              focusedBorder: InputBorder.none,
+        type: MaterialType.transparency,
+        child: DecoratedBox(
+          position: DecorationPosition.foreground,
+          decoration: BoxDecoration(border: Border.all(color: kExcelGreen, width: 2)),
+          child: ColoredBox(
+            color: fill,
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(1 + padLeft, 1, 1 + padRight, 1),
+              child: Align(
+                alignment: vertical,
+                child: Padding(
+                  padding: vPad,
+                  child: TextField(
+                    key: const ValueKey('xlsx-cell-editor'),
+                    controller: controller,
+                    focusNode: _cellFocus,
+                    textInputAction: TextInputAction.next,
+                    onEditingComplete: () {},
+                    onSubmitted: (_) => _commitAndMoveDown(),
+                    textAlign: textAlign,
+                    textDirection: direction,
+                    maxLines: wrap ? null : 1,
+                    cursorWidth: 1.5,
+                    cursorColor: Colors.black,
+                    style: textStyle,
+                    decoration: const InputDecoration(
+                      isDense: true,
+                      isCollapsed: true,
+                      filled: false,
+                      contentPadding: EdgeInsets.zero,
+                      border: InputBorder.none,
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: InputBorder.none,
+                    ),
+                  ),
+                ),
+              ),
             ),
           ),
         ),
       ),
+    );
+    // Clipped to the cell area so it never covers the headings.
+    return Positioned(
+      left: _sheetRtl ? 0 : l.headerWidth,
+      right: _sheetRtl ? l.headerWidth : 0,
+      top: l.headerHeight,
+      bottom: 0,
+      child: ClipRect(child: Stack(clipBehavior: Clip.none, children: [editor])),
     );
   }
 
@@ -2163,76 +2247,151 @@ class _XlsxViewerState extends State<XlsxViewer>
     );
   }
 
-  Widget _sheetBar(WorkbookModel book, String? summary) {
-    final s = sheet;
-    return Container(
-      height: 40,
-      decoration: const BoxDecoration(
-        color: Color(0xFFF3F6F4),
-        border: Border(top: BorderSide(color: kGridLine)),
-      ),
-      child: Row(
-        children: [
-          Expanded(
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: [
-                  for (var i = 0; i < book.sheets.length; i++)
-                    if (book.sheets[i].state == 'visible' || i == _sheet)
-                      _sheetTab(book.sheets[i].name, i == _sheet, () => _switchSheet(i),
-                          color: hexToColor(book.sheets[i].tabColor),
-                          onLongPress: widget.onSheetTabLongPress == null
-                              ? null
-                              : (pos) {
-                                  if (i != _sheet) _switchSheet(i);
-                                  widget.onSheetTabLongPress!(i, pos);
-                                }),
-                ],
-              ),
-            ),
-          ),
-          if (summary != null)
-            Flexible(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                child: Text(
-                  summary,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  textDirection: TextDirection.ltr,
-                  style: const TextStyle(fontSize: 11, color: Color(0xFF44544B)),
+  /// The sheet direction for the bars under the grid: they follow the
+  /// sheet (Sheet Right-to-Left), not the app language, like Excel.
+  TextDirection get _barDirection => _sheetRtl ? TextDirection.rtl : TextDirection.ltr;
+
+  /// Sheet tabs: the "+" first, then the tabs from the start side (left in
+  /// a left-to-right sheet, right in a right-to-left one).
+  Widget _sheetBar(WorkbookModel book) {
+    return Directionality(
+      textDirection: _barDirection,
+      child: Container(
+        key: const ValueKey('xlsx-sheet-tabs'),
+        height: 34,
+        margin: const EdgeInsets.only(top: 4),
+        decoration: const BoxDecoration(
+          color: Color(0xFFF3F6F4),
+          border: Border(top: BorderSide(color: kGridLine), bottom: BorderSide(color: kGridLine)),
+        ),
+        child: Row(
+          children: [
+            if (widget.onAddSheet != null)
+              InkWell(
+                key: const ValueKey('xlsx-add-sheet'),
+                onTap: () => widget.onAddSheet!.call(),
+                child: Container(
+                  width: 40,
+                  alignment: Alignment.center,
+                  decoration: const BoxDecoration(
+                    border: BorderDirectional(end: BorderSide(color: kGridLine)),
+                  ),
+                  child: const Icon(Icons.add_circle_outline, size: 20, color: kExcelGreen),
                 ),
               ),
-            )
-          else if (widget.onAddSheet == null)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              child: Text(
-                s.total > s.usedRows ? 'Showing ${s.usedRows} of ${s.total} rows' : '${s.usedRows} rows',
-                style: const TextStyle(fontSize: 10.5, color: Color(0xFF7B8A80)),
-              ),
-            ),
-          if (widget.onAddSheet != null)
-            InkWell(
-              onTap: () => widget.onAddSheet!.call(),
-              child: Container(
-                width: 44,
-                alignment: Alignment.center,
-                decoration: const BoxDecoration(
-                  color: Colors.white,
-                  border: Border(left: BorderSide(color: kGridLine)),
+            Expanded(
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    for (var i = 0; i < book.sheets.length; i++)
+                      if (book.sheets[i].state == 'visible' || i == _sheet)
+                        _sheetTab(book.sheets[i].name, i == _sheet, () => _switchSheet(i),
+                            key: ValueKey('xlsx-tab-$i'),
+                            color: hexToColor(book.sheets[i].tabColor),
+                            onLongPress: widget.onSheetTabLongPress == null
+                                ? null
+                                : (pos) {
+                                    if (i != _sheet) _switchSheet(i);
+                                    widget.onSheetTabLongPress!(i, pos);
+                                  }),
+                  ],
                 ),
-                child: const Icon(Icons.add, size: 20, color: kExcelGreen),
               ),
             ),
-        ],
+          ],
+        ),
       ),
     );
   }
 
-  Widget _sheetTab(String label, bool active, VoidCallback onTap, {Color? color, void Function(Offset)? onLongPress}) {
+  /// Excel's status bar: Average, Count and Sum of the selection, and the
+  /// zoom control (-, percentage, +) at the end. It sits above the system
+  /// navigation bar.
+  Widget _statusBar(({int count, String? average, String? sum})? summary) {
+    final safeBottom = widget.height == null ? MediaQuery.paddingOf(context).bottom : 0.0;
+    const style = TextStyle(fontSize: 11, color: Color(0xFF3B4A42));
+    final items = <String>[
+      if (summary?.average != null) 'Average: ${summary!.average}',
+      if (summary != null) 'Count: ${summary.count}',
+      if (summary?.sum != null) 'Sum: ${summary!.sum}',
+    ];
+    return Directionality(
+      textDirection: _barDirection,
+      child: Container(
+        key: const ValueKey('xlsx-status-bar'),
+        padding: EdgeInsets.only(bottom: safeBottom),
+        color: const Color(0xFFE9ECEA),
+        child: SizedBox(
+          height: 26,
+          child: Row(
+            children: [
+              const SizedBox(width: 8),
+              Expanded(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      for (final item in items)
+                        Padding(
+                          padding: const EdgeInsetsDirectional.only(end: 14),
+                          child: Text(item, textDirection: TextDirection.ltr, maxLines: 1, style: style),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              ValueListenableBuilder<int>(
+                valueListenable: _repaint,
+                builder: (context, _, __) => _zoomControl(),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _zoomControl() {
+    final percent = (_zoom * 100).round();
+    Widget button(IconData icon, String tip, double delta, Key key) => InkWell(
+          key: key,
+          onTap: () => _setZoom(((_zoom + delta) * 10).round() / 10),
+          child: Tooltip(
+            message: tip,
+            child: SizedBox(width: 30, height: 26, child: Icon(icon, size: 16, color: const Color(0xFF3B4A42))),
+          ),
+        );
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        button(Icons.remove, 'Zoom Out', -0.1, const ValueKey('xlsx-zoom-out')),
+        PopupMenuButton<double>(
+          key: const ValueKey('xlsx-zoom-menu'),
+          tooltip: 'Zoom',
+          onSelected: (v) => v < 0 ? _zoomToSelection() : _setZoom(v),
+          itemBuilder: (context) => [
+            for (final z in const [200, 150, 125, 100, 75, 50])
+              CheckedPopupMenuItem<double>(value: z / 100, checked: percent == z, child: Text('$z%')),
+            const PopupMenuDivider(),
+            const PopupMenuItem<double>(value: -1, child: Text('Zoom to Selection')),
+          ],
+          child: Container(
+            constraints: const BoxConstraints(minWidth: 44),
+            height: 26,
+            alignment: Alignment.center,
+            child: Text('$percent%', textDirection: TextDirection.ltr, style: const TextStyle(fontSize: 11, color: Color(0xFF3B4A42))),
+          ),
+        ),
+        button(Icons.add, 'Zoom In', 0.1, const ValueKey('xlsx-zoom-in')),
+        const SizedBox(width: 4),
+      ],
+    );
+  }
+
+  Widget _sheetTab(String label, bool active, VoidCallback onTap, {Color? color, void Function(Offset)? onLongPress, Key? key}) {
     return GestureDetector(
+      key: key,
       onTap: onTap,
       onLongPressStart: onLongPress == null ? null : (d) => onLongPress(d.globalPosition),
       onSecondaryTapDown: onLongPress == null ? null : (d) => onLongPress(d.globalPosition),
@@ -2243,8 +2402,10 @@ class _XlsxViewerState extends State<XlsxViewer>
           color: active ? Colors.white : (color?.withValues(alpha: 0.35) ?? Colors.transparent),
           border: Border(
             bottom: BorderSide(color: active ? (color ?? kExcelGreen) : (color ?? Colors.transparent), width: 2.5),
-            left: const BorderSide(color: kGridLine),
           ),
+        ),
+        foregroundDecoration: const BoxDecoration(
+          border: BorderDirectional(end: BorderSide(color: kGridLine)),
         ),
         child: Text(
           label,

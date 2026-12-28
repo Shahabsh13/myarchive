@@ -2467,8 +2467,10 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
           const SizedBox(width: 4),
         ],
       ),
+      // The grid's status bar pads itself above the system navigation bar.
       body: SafeArea(
         top: false,
+        bottom: false,
         child: Column(
           children: [
             if (_editing)
@@ -2497,7 +2499,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
               _banner(Icons.lock_outline, 'This sheet is protected. Locked cells can\'t be changed.', null),
             Expanded(
               child: Padding(
-                padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+                padding: const EdgeInsets.fromLTRB(10, 0, 10, 0),
                 child: XlsxViewer(
                   key: ValueKey('xlsx-${_record.id}'),
                   record: _record,
