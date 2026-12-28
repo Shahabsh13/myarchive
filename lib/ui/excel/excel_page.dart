@@ -99,6 +99,83 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
   SheetModel? get _model => _grid.sheetModel;
   bool get _canEdit => _record.ext == 'xlsx' || _record.ext == 'xlsm';
 
+  /// VIEW > Sheets: every sheet in one list; tap one to go there.
+  Future<void> _sheetList() async {
+    final book = _book;
+    if (book == null) return;
+    final i = await showDialog<int>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: const Text('Sheets'),
+        children: [
+          for (var i = 0; i < book.sheets.length; i++)
+            ListTile(
+              dense: true,
+              enabled: book.sheets[i].state == 'visible',
+              leading: Icon(i == _sheet ? Icons.radio_button_checked : Icons.radio_button_off, size: 18, color: i == _sheet ? _green : null),
+              title: Text(book.sheets[i].name + (book.sheets[i].state == 'visible' ? '' : '  (hidden)'), textDirection: TextDirection.ltr),
+              trailing: book.sheets[i].tabColor == null
+                  ? null
+                  : Container(width: 14, height: 14, decoration: BoxDecoration(color: hexToColor(book.sheets[i].tabColor), borderRadius: BorderRadius.circular(3))),
+              onTap: () => Navigator.pop(ctx, i),
+            ),
+        ],
+      ),
+    );
+    if (i == null || i == _sheet) return;
+    _grid.commitEditing();
+    _grid.showSheet(i);
+  }
+
+  /// VIEW > Cell Content: the active cell's full content (value as shown,
+  /// formula, note, link) in a popup with Copy.
+  Future<void> _cellContent() async {
+    final m = _model;
+    if (m == null) return;
+    _grid.commitEditing();
+    final ref = cellName(_row, _column);
+    final shown = cellDisplayText(m, _row, _column);
+    final formula = m.formula(_row, _column);
+    final note = m.note(_row, _column);
+    final link = m.link(_row, _column);
+    Widget block(String label, String text, {bool ltr = false}) => Padding(
+          padding: const EdgeInsets.only(bottom: 10),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(label, style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: kExcelGreen)),
+            const SizedBox(height: 2),
+            SelectableText(text, textDirection: ltr ? TextDirection.ltr : null, style: const TextStyle(fontSize: 14)),
+          ]),
+        );
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('${m.name}!$ref', textDirection: TextDirection.ltr, style: const TextStyle(fontSize: 16)),
+        content: SizedBox(
+          width: 360,
+          child: SingleChildScrollView(
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+              block('Value', shown.isEmpty ? '(empty)' : shown),
+              if (formula != null) block('Formula', formula, ltr: true),
+              if (note != null) block('Note', note.text),
+              if (link != null && link.isNotEmpty) block('Link', link, ltr: true),
+            ]),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              Clipboard.setData(ClipboardData(text: formula ?? shown));
+              Navigator.pop(ctx);
+              _snack('Copied');
+            },
+            child: const Text('Copy'),
+          ),
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+        ],
+      ),
+    );
+  }
+
   void _setFullScreen(bool on) {
     if (_fullScreen == on) return;
     _grid.commitEditing();
@@ -2556,6 +2633,8 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
         return [
           OfficeGroup(caption: 'Window', children: [
             _big(Icons.fullscreen, 'Full Screen', () => _setFullScreen(true)),
+            _big(Icons.layers_outlined, 'Sheets', _sheetList),
+            _big(Icons.notes, 'Cell Content', _cellContent),
           ]),
           OfficeGroup(caption: 'Show', children: [
             _big(Icons.short_text, 'Formula Bar', () => setState(() => _showFormulaBar = !_showFormulaBar), active: _showFormulaBar),
@@ -3306,11 +3385,18 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
                   await _newFromTemplate();
                 case 'encrypt':
                   await _encryptWithPassword();
+                case 'sheets':
+                  await _sheetList();
+                case 'content':
+                  await _cellContent();
                 case 'print':
                   await _print();
               }
             },
             itemBuilder: (menuContext) => const [
+              PopupMenuItem<String>(value: 'sheets', child: Text('Sheets…')),
+              PopupMenuItem<String>(value: 'content', child: Text('Cell Content…')),
+              PopupMenuDivider(),
               PopupMenuItem<String>(value: 'saveAs', child: Text('Save As…')),
               PopupMenuItem<String>(value: 'csv', child: Text('Save as CSV…')),
               PopupMenuItem<String>(value: 'template', child: Text('New from Template…')),
