@@ -53,7 +53,7 @@ class XlsxPreviewPage extends StatefulWidget {
 class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplaceHost {
   late FileRecord _record = widget.record;
   late bool _editing = widget.startEditing;
-  int _tab = 1;
+  int _tab = 0;
   int _sheet = 0;
   CellRange _range = const CellRange.cell(0, 0);
   int _row = 0;
@@ -2205,10 +2205,11 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
         ],
       );
 
-  /// Ribbon tabs: FILE first like Excel mobile, then the standard tabs and
-  /// the contextual tab of the selected object.
+  /// Ribbon tabs: the standard tabs and the contextual tab of the selected
+  /// object. File commands (Save As, CSV, templates, password, PDF, print)
+  /// live only in the top bar's ⋮ menu to keep the ribbon short.
   List<String> get _tabNames => [
-        'FILE', 'HOME', 'INSERT', 'PAGE LAYOUT', 'FORMULAS', 'DATA', 'REVIEW', 'VIEW', //
+        'HOME', 'INSERT', 'PAGE LAYOUT', 'FORMULAS', 'DATA', 'REVIEW', 'VIEW', //
         ..._contextualTabs,
       ];
 
@@ -2229,7 +2230,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
 
   String get _tabName {
     final names = _tabNames;
-    if (_tab >= names.length) _tab = 1;
+    if (_tab >= names.length) _tab = 0;
     return names[_tab];
   }
 
@@ -2238,14 +2239,8 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
     final s = _activeStyle;
     final protected = m?.protection.on ?? false;
     switch (_tabName) {
-      case 'FILE':
-        return _fileGroups();
       case 'HOME':
         return [
-          OfficeGroup(caption: 'Undo', children: [
-            _big(Icons.undo, 'Undo', _undo.isEmpty ? null : _undoStep),
-            _big(Icons.redo, 'Redo', _redo.isEmpty ? null : _redoStep),
-          ]),
           OfficeGroup(caption: 'Clipboard', children: [
             _menu<String>(Icons.content_paste, 'Paste', () => [
                   _item('all', 'Paste', Icons.content_paste),
@@ -2633,8 +2628,6 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
         return [
           OfficeGroup(caption: 'Window', children: [
             _big(Icons.fullscreen, 'Full Screen', () => _setFullScreen(true)),
-            _big(Icons.layers_outlined, 'Sheets', _sheetList),
-            _big(Icons.notes, 'Cell Content', _cellContent),
           ]),
           OfficeGroup(caption: 'Show', children: [
             _big(Icons.short_text, 'Formula Bar', () => setState(() => _showFormulaBar = !_showFormulaBar), active: _showFormulaBar),
@@ -2659,26 +2652,6 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
         ];
     }
   }
-
-  // -------------------------------------------------------------------------
-  // FILE tab: export, print, save as, templates, protection
-  // -------------------------------------------------------------------------
-
-  List<OfficeGroup> _fileGroups() => [
-        OfficeGroup(caption: 'Save', children: [
-          _big(Icons.save_as_outlined, 'Save As', _saveAs),
-          _big(Icons.table_rows_outlined, 'Save as CSV', _saveCsv),
-          _big(Icons.note_add_outlined, 'New from Template', _newFromTemplate),
-        ]),
-        OfficeGroup(caption: 'Protect', children: [
-          _big(Icons.enhanced_encryption_outlined, _book?.openPassword == null ? 'Encrypt with Password' : 'Password to Open (on)', _encryptWithPassword,
-              active: _book?.openPassword != null),
-        ]),
-        OfficeGroup(caption: 'Export', children: [
-          _big(Icons.picture_as_pdf_outlined, 'Export to PDF', _exportPdf),
-          _big(Icons.print_outlined, 'Print', _print),
-        ]),
-      ];
 
   List<OfficeGroup> _contextGroups() {
     switch (_tabName) {
@@ -2952,7 +2925,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
     final ok = await confirm(context, 'Microsoft Excel', 'Do you want to convert the table to a normal range?', ok: 'Yes');
     if (!ok) return;
     _tableStructure((book, t) => convertTableToRange(book, _sheet, t));
-    setState(() => _tab = 1);
+    setState(() => _tab = 0);
   }
 
   Future<void> _totalsFunction() async {
@@ -3394,19 +3367,19 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
               }
             },
             itemBuilder: (menuContext) => const [
-              PopupMenuItem<String>(value: 'sheets', child: Text('Sheets…')),
-              PopupMenuItem<String>(value: 'content', child: Text('Cell Content…')),
+              PopupMenuItem<String>(value: 'sheets', child: Text('Sheets…', textDirection: TextDirection.ltr)),
+              PopupMenuItem<String>(value: 'content', child: Text('Cell Content…', textDirection: TextDirection.ltr)),
               PopupMenuDivider(),
-              PopupMenuItem<String>(value: 'saveAs', child: Text('Save As…')),
-              PopupMenuItem<String>(value: 'csv', child: Text('Save as CSV…')),
-              PopupMenuItem<String>(value: 'template', child: Text('New from Template…')),
-              PopupMenuItem<String>(value: 'encrypt', child: Text('Encrypt with Password…')),
-              PopupMenuItem<String>(value: 'pdf', child: Text('Export to PDF…')),
-              PopupMenuItem<String>(value: 'print', child: Text('Print…')),
+              PopupMenuItem<String>(value: 'saveAs', child: Text('Save As…', textDirection: TextDirection.ltr)),
+              PopupMenuItem<String>(value: 'csv', child: Text('Save as CSV…', textDirection: TextDirection.ltr)),
+              PopupMenuItem<String>(value: 'template', child: Text('New from Template…', textDirection: TextDirection.ltr)),
+              PopupMenuItem<String>(value: 'encrypt', child: Text('Encrypt with Password…', textDirection: TextDirection.ltr)),
+              PopupMenuItem<String>(value: 'pdf', child: Text('Export to PDF…', textDirection: TextDirection.ltr)),
+              PopupMenuItem<String>(value: 'print', child: Text('Print…', textDirection: TextDirection.ltr)),
               PopupMenuDivider(),
-              PopupMenuItem<String>(value: 'replace', child: Text('Replace File…')),
-              PopupMenuItem<String>(value: 'open', child: Text('Open in Another App')),
-              PopupMenuItem<String>(value: 'project', child: Text('Move to Project…')),
+              PopupMenuItem<String>(value: 'replace', child: Text('Replace File…', textDirection: TextDirection.ltr)),
+              PopupMenuItem<String>(value: 'open', child: Text('Open in Another App', textDirection: TextDirection.ltr)),
+              PopupMenuItem<String>(value: 'project', child: Text('Move to Project…', textDirection: TextDirection.ltr)),
             ],
           ),
           const SizedBox(width: 4),
