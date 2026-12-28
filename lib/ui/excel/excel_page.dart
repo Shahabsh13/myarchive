@@ -23,6 +23,7 @@ import 'file_ops.dart';
 import 'grid_painter.dart' show hexToColor, kExcelGreen;
 import 'pdf_export.dart';
 import 'sheet_ops.dart';
+import 'spell_check.dart';
 import 'table_ops.dart';
 import 'drawing_xml.dart' show kChartPalettes, chartLegendPos;
 import 'xlsx_io.dart';
@@ -1089,6 +1090,92 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
     final rules = await showCfRulesManager(context, book, _sheet, _sel);
     if (rules == null) return;
     _change((book, sheet) => sheet.cfRules = rules, format: true);
+  }
+
+  /// REVIEW > Spelling: walks the sheet's text cells with the device's
+  /// spell checker (system language), like Excel's Spelling dialog.
+  Future<void> _checkSpelling() async {
+    final m = _model;
+    final book = _book;
+    if (m == null || book == null) return;
+    _grid.commitEditing();
+    final locale = WidgetsBinding.instance.platformDispatcher.locale;
+    final cells = spellCheckCells(m, _row, _column);
+    if (cells.isEmpty) {
+      inform(context, 'Microsoft Excel', 'There are no words to check on this sheet.');
+      return;
+    }
+    final ignored = <String>{};
+    final changeAll = <String, String>{};
+    final updates = <(int, int), String>{};
+    var anyResult = false;
+    var cancelled = false;
+    for (final (r, c) in cells) {
+      if (cancelled || !mounted) break;
+      var text = updates[(r, c)] ?? m.value(r, c);
+      // Words already chosen with Change All.
+      changeAll.forEach((from, to) => text = replaceWholeWord(text, from, to));
+      List<SuggestionSpan>? spans;
+      try {
+        spans = await excelSpellCheckService.fetchSpellCheckSuggestions(locale, text);
+      } catch (_) {
+        spans = null;
+      }
+      if (spans == null) continue;
+      anyResult = true;
+      var delta = 0;
+      for (final span in spans) {
+        final start = span.range.start + delta, end = span.range.end + delta;
+        if (start < 0 || end > text.length || start >= end) continue;
+        final word = text.substring(start, end);
+        if (ignored.contains(word.toLowerCase())) continue;
+        if (changeAll.containsKey(word)) continue;
+        _grid.select(CellRange.cell(r, c));
+        final choice = await showSpellingDialog(context, SpellIssue(r, c, start, end, word, span.suggestions), text, cellName(r, c));
+        if (choice == null || choice.$1 == SpellAction.cancel) {
+          cancelled = true;
+          break;
+        }
+        switch (choice.$1) {
+          case SpellAction.ignoreOnce:
+            break;
+          case SpellAction.ignoreAll:
+            ignored.add(word.toLowerCase());
+          case SpellAction.change:
+            text = text.replaceRange(start, end, choice.$2);
+            delta += choice.$2.length - word.length;
+          case SpellAction.changeAll:
+            changeAll[word] = choice.$2;
+            text = text.replaceRange(start, end, choice.$2);
+            delta += choice.$2.length - word.length;
+          case SpellAction.cancel:
+            break;
+        }
+      }
+      if (text != m.value(r, c)) updates[(r, c)] = text;
+    }
+    // Change All also reaches cells checked before the word was chosen.
+    if (changeAll.isNotEmpty) {
+      for (final (r, c) in cells) {
+        var text = updates[(r, c)] ?? m.value(r, c);
+        changeAll.forEach((from, to) => text = replaceWholeWord(text, from, to));
+        if (text != m.value(r, c)) updates[(r, c)] = text;
+      }
+    }
+    if (updates.isNotEmpty) {
+      _change((book, sheet) {
+        for (final e in updates.entries) {
+          // Keep the cell text as text (no number guessing).
+          book.setCells(_sheet, {e.key: e.value}, interpret: false);
+        }
+      });
+    }
+    if (!mounted) return;
+    if (!anyResult) {
+      inform(context, 'Spelling', 'Spell check isn\'t available on this device for the system language (${locale.toLanguageTag()}). Turn on a spell checker in Android Settings > System > Languages & input.');
+    } else if (!cancelled) {
+      inform(context, 'Microsoft Excel', 'The spelling check is complete for the entire sheet.');
+    }
   }
 
   Future<void> _validation() async {
@@ -2419,7 +2506,10 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
         ];
       case 'REVIEW':
         return [
-          OfficeGroup(caption: 'Proofing', children: [_big(Icons.analytics_outlined, 'Workbook Statistics', _workbookStatistics)]),
+          OfficeGroup(caption: 'Proofing', children: [
+            _big(Icons.spellcheck, 'Spelling', _checkSpelling),
+            _big(Icons.analytics_outlined, 'Workbook Statistics', _workbookStatistics),
+          ]),
           OfficeGroup(caption: 'Notes', children: [
             _big(Icons.sticky_note_2_outlined, m?.note(_row, _column) == null ? 'New Note' : 'Edit Note', _editNote),
             _big(Icons.delete_outline, 'Delete Note', m?.note(_row, _column) == null ? null : _deleteNote),

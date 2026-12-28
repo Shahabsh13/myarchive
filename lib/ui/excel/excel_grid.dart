@@ -23,6 +23,9 @@ export 'selection.dart' show CellRange;
 export 'workbook_model.dart';
 
 /// Smallest and largest grid zoom (pinch or the VIEW tab buttons).
+/// One spell checker for the cell editor.
+final SpellCheckService _editorSpellCheck = DefaultSpellCheckService();
+
 const double kMinGridZoom = 0.5;
 const double kMaxGridZoom = 2.0;
 
@@ -2166,6 +2169,14 @@ class _XlsxViewerState extends State<XlsxViewer>
                     controller: controller,
                     focusNode: _cellFocus,
                     textInputAction: TextInputAction.next,
+                    // Underlines misspelled words with the device's spell
+                    // checker (not in formulas).
+                    spellCheckConfiguration: !text.trimLeft().startsWith('=') && WidgetsBinding.instance.platformDispatcher.nativeSpellCheckServiceDefined
+                        ? SpellCheckConfiguration(
+                            spellCheckService: _editorSpellCheck,
+                            misspelledTextStyle: TextField.materialMisspelledTextStyle,
+                          )
+                        : null,
                     onEditingComplete: () {},
                     onSubmitted: (_) => _commitAndMoveDown(),
                     textAlign: textAlign,
