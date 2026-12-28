@@ -301,6 +301,18 @@ const Map<String, String> formulaFunctions = {
   'COUNTIFS': 'Counts cells that meet several conditions',
   'SUMIF': 'Adds cells that meet a condition',
   'SUMIFS': 'Adds cells that meet several conditions',
+  'DSUM': 'Adds the numbers in a field of database records that match the criteria',
+  'DAVERAGE': 'Averages a field of database records that match the criteria',
+  'DCOUNT': 'Counts the cells with numbers in a field of matching database records',
+  'DCOUNTA': 'Counts the nonblank cells in a field of matching database records',
+  'DMAX': 'Largest number in a field of matching database records',
+  'DMIN': 'Smallest number in a field of matching database records',
+  'DGET': 'The single value of a field that matches the criteria',
+  'DPRODUCT': 'Multiplies the numbers in a field of matching database records',
+  'DSTDEV': 'Standard deviation of a sample from a field of matching records',
+  'DSTDEVP': 'Standard deviation of the whole population of matching records',
+  'DVAR': 'Variance of a sample from a field of matching records',
+  'DVARP': 'Variance of the whole population of matching records',
   'AVERAGEIF': 'Averages cells that meet a condition',
   'IF': 'Returns one value if TRUE, another if FALSE',
   'IFS': 'Returns the value of the first TRUE condition',
@@ -1463,6 +1475,123 @@ class _Evaluator {
     };
   }
 
+  // ---- database functions (DSUM, DCOUNT, ...) ----
+
+  /// A database criteria cell: numbers and booleans match exactly, text
+  /// without an operator matches values that begin with it (like Excel's
+  /// Advanced Filter), `=text` matches exactly, and `>5`, `<>x`, wildcards
+  /// work as in COUNTIF.
+  bool Function(Object? v) _dbCriterion(Object? c) {
+    if (c is String) {
+      final t = c;
+      final hasOp = RegExp(r'^(<=|>=|<>|<|>|=)').hasMatch(t);
+      if (!hasOp && parseNumber(t) == null && !t.endsWith('*')) return _criteria('$t*');
+    }
+    return _criteria(c);
+  }
+
+  Object _database(String name, List<_Node> args) {
+    final db = _rangeArg(args[0]);
+    if (db.height < 1 || db.width < 1) return FormulaError.value;
+    final headers = [for (final h in db.rows.first) h == null ? '' : (h is double ? formatNumber(h) : h.toString().trim().toLowerCase())];
+    // Field: a column label or a 1-based column number; DCOUNT/DCOUNTA may
+    // leave it out to count matching records.
+    int? field;
+    var criteriaArg = args.length == 3 ? args[2] : args[1];
+    if (args.length == 3) {
+      final f = eval(args[1]);
+      final fv = f is RangeValue ? f.first : f;
+      if (fv is FormulaError) return fv;
+      if (fv == null || (fv is String && fv.isEmpty)) {
+        if (name != 'DCOUNT' && name != 'DCOUNTA') return FormulaError.value;
+      } else if (fv is double) {
+        field = fv.truncate() - 1;
+        if (field < 0 || field >= db.width) return FormulaError.value;
+      } else {
+        field = headers.indexOf(fv.toString().trim().toLowerCase());
+        if (field < 0) return FormulaError.value;
+      }
+    }
+    final criteria = _rangeArg(criteriaArg);
+    if (criteria.height < 1) return FormulaError.value;
+    // Each criteria row is an AND of its cells; rows are ORed.
+    final rows = <List<(int, bool Function(Object?))>>[];
+    for (var r = 1; r < criteria.height; r++) {
+      final conds = <(int, bool Function(Object?))>[];
+      for (var c = 0; c < criteria.width; c++) {
+        final value = criteria.at(r, c);
+        if (value == null || (value is String && value.isEmpty)) continue;
+        final label = criteria.at(0, c);
+        final key = label == null ? '' : (label is double ? formatNumber(label) : label.toString().trim().toLowerCase());
+        final col = headers.indexOf(key);
+        if (col < 0) {
+          // A label that is not a database column (computed criteria) is
+          // not supported: it matches nothing, like a bad label in Excel.
+          conds.add((-1, (_) => false));
+          continue;
+        }
+        conds.add((col, _dbCriterion(value)));
+      }
+      rows.add(conds);
+    }
+    bool matches(int r) {
+      if (rows.isEmpty) return true;
+      for (final conds in rows) {
+        if (conds.every((c) => c.$1 >= 0 && c.$2(db.at(r, c.$1)))) return true;
+      }
+      return false;
+    }
+
+    final numbers = <double>[];
+    final found = <Object?>[];
+    var records = 0;
+    var nonBlank = 0;
+    for (var r = 1; r < db.height; r++) {
+      if (!matches(r)) continue;
+      records++;
+      if (field == null) continue;
+      final v = db.at(r, field);
+      found.add(v);
+      if (v != null && !(v is String && v.isEmpty)) nonBlank++;
+      if (v is FormulaError && name != 'DCOUNT' && name != 'DCOUNTA' && name != 'DGET') return v;
+      if (v is double) numbers.add(v);
+    }
+    double variance(bool sample) {
+      final mean = numbers.reduce((a, b) => a + b) / numbers.length;
+      final ss = numbers.fold<double>(0, (a, x) => a + (x - mean) * (x - mean));
+      return ss / (sample ? numbers.length - 1 : numbers.length);
+    }
+
+    switch (name) {
+      case 'DSUM':
+        return numbers.fold<double>(0, (a, b) => a + b);
+      case 'DAVERAGE':
+        return numbers.isEmpty ? FormulaError.div0 : numbers.reduce((a, b) => a + b) / numbers.length;
+      case 'DCOUNT':
+        return field == null ? records.toDouble() : numbers.length.toDouble();
+      case 'DCOUNTA':
+        return field == null ? records.toDouble() : nonBlank.toDouble();
+      case 'DMAX':
+        return numbers.isEmpty ? 0.0 : numbers.reduce(math.max);
+      case 'DMIN':
+        return numbers.isEmpty ? 0.0 : numbers.reduce(math.min);
+      case 'DPRODUCT':
+        return numbers.isEmpty ? 0.0 : numbers.fold<double>(1, (a, b) => a * b);
+      case 'DGET':
+        if (found.isEmpty) return FormulaError.value;
+        if (found.length > 1) return FormulaError.num;
+        return found.first ?? 0.0;
+      case 'DSTDEV':
+        return numbers.length < 2 ? FormulaError.div0 : math.sqrt(variance(true));
+      case 'DSTDEVP':
+        return numbers.isEmpty ? FormulaError.div0 : math.sqrt(variance(false));
+      case 'DVAR':
+        return numbers.length < 2 ? FormulaError.div0 : variance(true);
+      default:
+        return numbers.isEmpty ? FormulaError.div0 : variance(false);
+    }
+  }
+
   // ---- helpers for aggregate functions ----
 
   /// Numbers of all arguments: numbers inside ranges only, scalars coerced.
@@ -1574,6 +1703,9 @@ class _Evaluator {
             }
           }
           return total;
+        case 'DSUM' || 'DAVERAGE' || 'DCOUNT' || 'DCOUNTA' || 'DMAX' || 'DMIN' || 'DGET' || 'DPRODUCT' || 'DSTDEV' || 'DSTDEVP' || 'DVAR' || 'DVARP':
+          need(name == 'DCOUNT' || name == 'DCOUNTA' ? 2 : 3, 3);
+          return _database(name, args);
         case 'COUNTIF':
           need(2, 2);
           final test = _criteria(eval(args[1]));

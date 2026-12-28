@@ -1397,6 +1397,7 @@ Future<String?> askNewPassword(BuildContext context, String title, {String note 
 // ---------------------------------------------------------------------------
 
 const Map<String, List<String>> kFunctionCategories = {
+  'Database': ['DAVERAGE', 'DCOUNT', 'DCOUNTA', 'DGET', 'DMAX', 'DMIN', 'DPRODUCT', 'DSTDEV', 'DSTDEVP', 'DSUM', 'DVAR', 'DVARP'],
   'Financial': ['PMT', 'IPMT', 'PPMT', 'FV', 'PV', 'NPV', 'XNPV', 'IRR', 'XIRR', 'RATE', 'NPER', 'SLN', 'SYD', 'DB', 'DDB', 'EFFECT', 'NOMINAL'],
   'Logical': ['IF', 'IFS', 'IFERROR', 'IFNA', 'AND', 'OR', 'NOT', 'XOR', 'SWITCH', 'TRUE', 'FALSE'],
   'Text': ['CONCAT', 'CONCATENATE', 'TEXTJOIN', 'LEFT', 'RIGHT', 'MID', 'LEN', 'FIND', 'SEARCH', 'REPLACE', 'SUBSTITUTE', 'UPPER', 'LOWER', 'PROPER', 'TRIM', 'CLEAN', 'REPT', 'TEXT', 'VALUE', 'EXACT', 'FIXED', 'DOLLAR', 'CHAR', 'CODE', 'T'],

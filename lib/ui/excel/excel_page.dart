@@ -2438,7 +2438,7 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
             _autoSumMenu(),
             for (final c in const [('Financial', Icons.account_balance_outlined), ('Logical', Icons.rule), ('Text', Icons.text_snippet_outlined), ('Date & Time', Icons.event_outlined), ('Lookup & Reference', Icons.manage_search), ('Math & Trig', Icons.calculate_outlined)])
               _big(c.$2, c.$1, () => _insertFunction(category: c.$1)),
-            _menu<String>(Icons.more_horiz, 'More Functions', () => [_item('Statistical', 'Statistical'), _item('Information', 'Information')], (v) => _insertFunction(category: v)),
+            _menu<String>(Icons.more_horiz, 'More Functions', () => [_item('Statistical', 'Statistical'), _item('Information', 'Information'), _item('Database', 'Database')], (v) => _insertFunction(category: v)),
           ]),
           OfficeGroup(caption: 'Defined Names', children: [
             _big(Icons.label_outline, 'Define Name', () => _defineName()),
