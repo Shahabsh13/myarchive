@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:printing/printing.dart';
 
 import '../../core/services.dart';
@@ -1407,19 +1408,37 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
     _change((book, sheet) => sheet.objects.add(SheetObject(kind: 'textbox', anchor: _anchorBesideSelection(3, 4), text: text)));
   }
 
-  Future<void> _insertPicture() async {
-    final picked = await FilePicker.pickFiles(type: FileType.image);
-    if (picked.isEmpty) return;
-    final file = picked.first;
-    final path = file.path;
-    if (path == null) return;
-    final bytes = await File(path).readAsBytes();
-    var ext = file.name.split('.').last.toLowerCase();
-    if (ext == 'jpg') ext = 'jpeg';
-    if (!const ['png', 'jpeg', 'gif', 'bmp'].contains(ext)) {
-      _snack('This picture format isn\'t supported (use PNG or JPEG).');
-      return;
+  Future<void> _insertPicture({bool camera = false}) async {
+    Uint8List bytes;
+    String ext;
+    if (camera) {
+      // The system camera app takes the photo; no extra permission needed.
+      XFile? shot;
+      try {
+        shot = await ImagePicker().pickImage(source: ImageSource.camera, maxWidth: 2048, maxHeight: 2048, imageQuality: 85);
+      } catch (_) {
+        _snack('The camera isn\'t available.');
+        return;
+      }
+      if (shot == null) return;
+      bytes = await shot.readAsBytes();
+      ext = shot.name.split('.').last.toLowerCase();
+      if (ext == 'jpg' || !const ['png', 'jpeg', 'gif', 'bmp'].contains(ext)) ext = 'jpeg';
+    } else {
+      final picked = await FilePicker.pickFiles(type: FileType.image);
+      if (picked.isEmpty) return;
+      final file = picked.first;
+      final path = file.path;
+      if (path == null) return;
+      bytes = await File(path).readAsBytes();
+      ext = file.name.split('.').last.toLowerCase();
+      if (ext == 'jpg') ext = 'jpeg';
+      if (!const ['png', 'jpeg', 'gif', 'bmp'].contains(ext)) {
+        _snack('This picture format isn\'t supported (use PNG or JPEG).');
+        return;
+      }
     }
+    if (!mounted) return;
     // Size from the image header when possible (default 4 x 12 cells).
     var cols = 4, rows = 12;
     try {
@@ -2285,7 +2304,10 @@ class _XlsxPreviewPageState extends State<XlsxPreviewPage> implements FindReplac
       case 'INSERT':
         return [
           OfficeGroup(caption: 'Tables', children: [_big(Icons.table_chart_outlined, 'Table', () => _insertTable(style: 'TableStyleMedium2'))]),
-          OfficeGroup(caption: 'Illustrations', children: [_big(Icons.image_outlined, 'Pictures', _insertPicture)]),
+          OfficeGroup(caption: 'Illustrations', children: [
+            _big(Icons.image_outlined, 'Pictures', _insertPicture),
+            _big(Icons.photo_camera_outlined, 'Camera', () => _insertPicture(camera: true)),
+          ]),
           OfficeGroup(caption: 'Charts', children: [
             for (final t in kChartTypes) _big(t.$3, t.$2, () => _insertChart(t.$1)),
           ]),
